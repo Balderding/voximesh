@@ -1,5 +1,4 @@
 //! One model -> one result row; batches over worker threads; report writers.
-#![allow(dead_code)]
 
 use crate::check::{front_matches, meshcheck};
 use crate::flat::{detect, slab};
@@ -102,13 +101,40 @@ pub fn item_number(p: &Path) -> Result<String, String> {
     Ok(format!("{:0>3}", d))
 }
 
+/// Blender output names: anything outside [A-Za-z0-9._-] becomes `_`, so the stem is safe as a file name
+/// and inside the unquoted `mtllib` / `o` lines of the OBJ.
+pub fn sanitize_stem(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect()
+}
+
+/// Output file names of a target for `stem`.
+fn output_names(stem: &str, target: Target) -> Vec<String> {
+    let mut v = vec![format!("{stem}.obj"), format!("{stem}.mtl")];
+    if target == Target::Blender {
+        v.push(format!("{stem}.glb"));
+    }
+    v
+}
+
+/// Removes the exact files this model would write, so a row that writes nothing never sits beside an old result.
+fn clear_outputs(out_dir: &Path, stem: &str, target: Target) -> Result<(), String> {
+    for n in output_names(stem, target) {
+        match std::fs::remove_file(out_dir.join(&n)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot remove old {n}: {e}")),
+        }
+    }
+    Ok(())
+}
+
 /// The output stem a job would use (uwr: NNN, Blender: the file stem).
 fn out_stem(p: &Path, target: Target) -> Result<String, String> {
     match target {
         Target::Uwr => item_number(p),
         Target::Blender => {
             let s = stem_of(p);
-            if s.is_empty() { Err("empty file name".into()) } else { Ok(s) }
+            if s.is_empty() { Err("empty file name".into()) } else { Ok(sanitize_stem(&s)) }
         }
     }
 }
@@ -133,6 +159,13 @@ pub fn run_one(input: &Path, out_dir: &Path, target: Target, budget: &Budget) ->
 
 fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget) -> JobResult {
     let mut r = JobResult::new(input, "error", "");
+    // stale results of an earlier run go first, whatever this run ends up writing
+    if let Ok(stem) = out_stem(input, target) {
+        if let Err(e) = clear_outputs(out_dir, &stem, target) {
+            r.reason = e;
+            return r;
+        }
+    }
     let model = match vox::read(input) {
         Ok(m) => m,
         Err(e) => {
@@ -194,13 +227,13 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget) -> JobRes
             }
             let header = uwr_header(&stem, &m, rep.open_edges);
             write_obj(out_dir, &stem, &m, true, &header)
-                .map(|_| vec![format!("{stem}.obj"), format!("{stem}.mtl")])
+                .map(|_| output_names(&stem, target))
         }
         Target::Blender => {
             let m = to_blender_space(&mesh);
             write_obj(out_dir, &stem, &m, false, &[])
                 .and_then(|_| write_glb(&out_dir.join(format!("{stem}.glb")), &m))
-                .map(|_| vec![format!("{stem}.obj"), format!("{stem}.mtl"), format!("{stem}.glb")])
+                .map(|_| output_names(&stem, target))
         }
     };
     match written {
@@ -349,7 +382,8 @@ pub fn write_reports(out_dir: &Path, rs: &[JobResult], jobs: usize) -> Result<()
     Ok(())
 }
 
-/// Folder -> every `*.vox` sorted by name; otherwise a list file (one path per line, `#` comments).
+/// Folder -> every `*.vox` sorted by name; otherwise a list file (one path per line, `#` comments;
+/// relative paths resolve against the list file's folder).
 pub fn collect_inputs(src: &Path) -> Result<Vec<PathBuf>, String> {
     if src.is_dir() {
         let mut v: Vec<PathBuf> = std::fs::read_dir(src)
@@ -364,7 +398,14 @@ pub fn collect_inputs(src: &Path) -> Result<Vec<PathBuf>, String> {
         Ok(t.lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(PathBuf::from)
+            .map(|l| {
+                // relative paths are relative to the list file's folder, not the working directory
+                let p = PathBuf::from(l);
+                match src.parent() {
+                    Some(dir) if !p.is_absolute() && !p.has_root() => dir.join(p),
+                    _ => p,
+                }
+            })
             .collect())
     }
 }
@@ -386,6 +427,22 @@ mod tests {
         assert_eq!(resolve_jobs(Some(40), 36), 18);
         assert_eq!(resolve_jobs(None, 36), 16);
         assert_eq!(resolve_jobs(None, 4), 4);
+    }
+
+    #[test]
+    fn stems_are_sanitised() {
+        assert_eq!(sanitize_stem("my item (2)"), "my_item__2_");
+        assert_eq!(sanitize_stem("a.b-c_D9"), "a.b-c_D9");
+        assert_eq!(out_stem(Path::new("x/my item.vox"), Target::Blender).unwrap(), "my_item");
+    }
+
+    #[test]
+    fn list_paths_resolve_against_the_list_file() {
+        let d = crate::testutil::tmp("job_list");
+        std::fs::write(d.join("list.txt"), "# c\nsub/a.vox\n\n/abs/b.vox\n").unwrap();
+        let v = collect_inputs(&d.join("list.txt")).unwrap();
+        assert_eq!(v[0], d.join("sub/a.vox"));
+        assert_eq!(v[1], PathBuf::from("/abs/b.vox"));
     }
 
     #[test]

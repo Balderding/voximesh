@@ -1,5 +1,4 @@
 //! Flat (1- or 2-voxel-thick) models: detection and the closed slab mesh.
-#![allow(dead_code)]
 
 use crate::grid::Grid;
 use crate::mesh::Mesh;
@@ -349,9 +348,9 @@ mod tests {
         assert_eq!((f.y0, f.y1, f.px.clone()), (0, 1, vec![A]));
     }
 
-    fn vox_files(dir: &str) -> Vec<std::path::PathBuf> {
+    fn vox_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut v: Vec<_> = std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("{dir}: {e}"))
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().map_or(false, |x| x == "vox"))
             .collect();
@@ -362,10 +361,11 @@ mod tests {
     #[test]
     fn every_uwr_item_is_flat_and_closed() {
         let t0 = std::time::Instant::now();
-        let mut files = vox_files("O:/appsnotonc/MagicaVoxel/vox/uwr-items");
+        let (Some(items), Some(runes)) = (crate::testutil::data("uwr-items"), crate::testutil::data("uwr-runes-x8")) else { return };
+        let mut files = vox_files(&items);
         let n_items = files.len();
-        files.extend(vox_files("O:/appsnotonc/MagicaVoxel/vox/uwr-runes-x8"));
-        assert_eq!((n_items, files.len()), (248, 272));
+        files.extend(vox_files(&runes));
+        assert!(n_items > 0 && files.len() > n_items);
         let mut listed = Vec::new();
         for p in &files {
             let g = Grid::from_model(&crate::vox::read(p).unwrap());

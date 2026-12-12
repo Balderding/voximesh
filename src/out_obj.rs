@@ -1,5 +1,4 @@
 //! OBJ/MTL writer plus the uwr and Blender coordinate spaces.
-#![allow(dead_code)]
 
 use crate::mesh::Mesh;
 use std::collections::BTreeMap;
@@ -117,11 +116,7 @@ pub mod tests {
     use crate::grid::Grid;
     use crate::vox::VoxModel;
 
-    pub fn tmp(name: &str) -> std::path::PathBuf {
-        let d = std::path::PathBuf::from("L:/tmp/voximesh/tests").join(name);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::testutil::{data, tmp};
 
     pub fn plate_mesh() -> Mesh {
         let mut palette = [[0u8; 4]; 256];
@@ -142,7 +137,8 @@ pub mod tests {
 
     #[test]
     fn uwr_dagger_bounds() {
-        let g = Grid::from_model(&crate::vox::read(Path::new("O:/appsnotonc/MagicaVoxel/vox/uwr-items/003-dagger.vox")).unwrap());
+        let Some(d) = data("uwr-items") else { return };
+        let g = Grid::from_model(&crate::vox::read(&d.join("003-dagger.vox")).unwrap());
         let f = detect(&g).unwrap();
         let m = slab(&g, &f);
         let y_mid = (f.y0 + f.y1 + 1) as f64 / 2.0;

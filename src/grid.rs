@@ -1,5 +1,4 @@
 //! Dense voxel grid built from a `VoxModel`.
-#![allow(dead_code)]
 
 use crate::vox::VoxModel;
 

@@ -1,5 +1,4 @@
 //! MagicaVoxel `.vox` reader and writer (format version 150, first model only).
-#![allow(dead_code)]
 
 use std::path::Path;
 
@@ -64,8 +63,9 @@ struct Parse {
     palette: Option<[[u8; 4]; 256]>,
 }
 
-/// Walk the chunks in `b[start..end]`; recurse into MAIN's children, skip everything else.
-fn walk(b: &[u8], start: usize, end: usize, p: &mut Parse) -> Result<(), String> {
+/// Walk the chunks in `b[start..end]`; recurse into the top-level MAIN's children, skip everything else.
+/// MAIN is only valid at the top (depth 0): a nested MAIN is an error, so crafted files cannot recurse deeply.
+fn walk(b: &[u8], start: usize, end: usize, depth: usize, p: &mut Parse) -> Result<(), String> {
     let mut pos = start;
     while pos < end {
         if end - pos < 12 {
@@ -82,7 +82,12 @@ fn walk(b: &[u8], start: usize, end: usize, p: &mut Parse) -> Result<(), String>
         }
         let c = &b[cstart..cend];
         match id {
-            b"MAIN" => walk(b, cend, kend, p)?,
+            b"MAIN" => {
+                if depth > 0 {
+                    return Err("vox file has a nested MAIN chunk".into());
+                }
+                walk(b, cend, kend, depth + 1, p)?
+            }
             b"SIZE" => {
                 if c.len() < 12 {
                     return Err("vox SIZE chunk truncated".into());
@@ -127,7 +132,7 @@ pub fn parse(b: &[u8]) -> Result<VoxModel, String> {
         return Err("not a .vox file (missing VOX header)".into());
     }
     let mut p = Parse { sizes: vec![], models: vec![], palette: None };
-    walk(b, 8, b.len(), &mut p)?;
+    walk(b, 8, b.len(), 0, &mut p)?;
     if p.models.is_empty() {
         return Err("vox file has no model (no XYZI chunk)".into());
     }
@@ -148,6 +153,7 @@ pub fn parse(b: &[u8]) -> Result<VoxModel, String> {
     Ok(VoxModel { size, voxels, palette: p.palette.unwrap_or(DEFAULT_PALETTE), warnings })
 }
 
+#[cfg(test)]
 fn chunk(out: &mut Vec<u8>, id: &[u8; 4], content: &[u8]) {
     out.extend_from_slice(id);
     out.extend_from_slice(&(content.len() as u32).to_le_bytes());
@@ -155,6 +161,7 @@ fn chunk(out: &mut Vec<u8>, id: &[u8; 4], content: &[u8]) {
     out.extend_from_slice(content);
 }
 
+#[cfg(test)]
 pub fn to_bytes(m: &VoxModel) -> Result<Vec<u8>, String> {
     if m.size.iter().any(|&s| s > 256) {
         return Err(format!("model size {:?} exceeds 256 per axis", m.size));
@@ -181,6 +188,7 @@ pub fn to_bytes(m: &VoxModel) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn write(path: &Path, m: &VoxModel) -> Result<(), String> {
     let b = to_bytes(m)?;
     std::fs::write(path, b).map_err(|e| format!("cannot write {}: {}", path.display(), e))
@@ -189,13 +197,7 @@ pub fn write(path: &Path, m: &VoxModel) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn tmp(name: &str) -> PathBuf {
-        let d = PathBuf::from("L:/tmp/voximesh/tests");
-        std::fs::create_dir_all(&d).unwrap();
-        d.join(name)
-    }
+    use crate::testutil::{chunk, data, nested_main, tmp, wrap_main};
 
     fn sample() -> VoxModel {
         let mut palette = [[0u8; 4]; 256];
@@ -211,24 +213,23 @@ mod tests {
     }
 
     fn raw_chunk(id: &[u8; 4], content: &[u8]) -> Vec<u8> {
-        let mut v = id.to_vec();
-        v.extend_from_slice(&(content.len() as u32).to_le_bytes());
-        v.extend_from_slice(&0u32.to_le_bytes());
-        v.extend_from_slice(content);
+        let mut v = Vec::new();
+        chunk(&mut v, id, content);
         v
     }
 
     #[test]
     fn round_trip() {
         let m = sample();
-        let f = tmp("round_trip.vox");
+        let f = tmp("vox_round_trip").join("a.vox");
         write(&f, &m).unwrap();
         assert_eq!(read(&f).unwrap(), m);
     }
 
     #[test]
     fn reads_uwr_item() {
-        let m = read(Path::new("O:/appsnotonc/MagicaVoxel/vox/uwr-items/003-dagger.vox")).unwrap();
+        let Some(d) = data("uwr-items") else { return };
+        let m = read(&d.join("003-dagger.vox")).unwrap();
         assert_eq!(m.size, [16, 16, 16]);
         assert!(!m.voxels.is_empty());
         assert!(m.voxels.iter().all(|v| v[1] == 8));
@@ -251,15 +252,7 @@ mod tests {
         kids.extend(&size);
         kids.extend(&xyzi);
         kids.extend(&rgba);
-        let mut out = b"VOX ".to_vec();
-        out.extend(150u32.to_le_bytes());
-        out.extend(b"MAIN");
-        out.extend(0u32.to_le_bytes());
-        out.extend((kids.len() as u32).to_le_bytes());
-        out.extend(&kids);
-        let f = tmp("unknown_chunks.vox");
-        std::fs::write(&f, &out).unwrap();
-        let r = read(&f).unwrap();
+        let r = parse(&wrap_main(&kids)).unwrap();
         assert_eq!(r.voxels, m.voxels);
         assert_eq!(r.palette, m.palette);
         assert!(r.warnings.iter().any(|w| w == "2 models in file, using the first"));
@@ -268,7 +261,7 @@ mod tests {
     #[test]
     fn rejects_truncated() {
         let b = to_bytes(&sample()).unwrap();
-        let f = tmp("truncated.vox");
+        let f = tmp("vox_truncated").join("a.vox");
         std::fs::write(&f, &b[..30]).unwrap();
         let e = read(&f).unwrap_err();
         assert!(e.contains("truncated"), "{}", e);
@@ -284,14 +277,16 @@ mod tests {
         xyzi.extend_from_slice(&[0, 0, 0, 1]);
         let mut kids = raw_chunk(b"SIZE", &size);
         kids.extend(raw_chunk(b"XYZI", &xyzi));
-        let mut out = b"VOX ".to_vec();
-        out.extend(150u32.to_le_bytes());
-        out.extend(b"MAIN");
-        out.extend(0u32.to_le_bytes());
-        out.extend((kids.len() as u32).to_le_bytes());
-        out.extend(&kids);
-        let e = parse(&out).unwrap_err();
+        let e = parse(&wrap_main(&kids)).unwrap_err();
         assert!(e.contains("size"), "{}", e);
+    }
+
+    #[test]
+    fn rejects_nested_main() {
+        let e = parse(&nested_main(10_000)).unwrap_err();
+        assert!(e.contains("nested MAIN"), "{}", e);
+        // one MAIN inside the top one is already an error
+        assert!(parse(&nested_main(2)).unwrap_err().contains("nested MAIN"));
     }
 
     #[test]

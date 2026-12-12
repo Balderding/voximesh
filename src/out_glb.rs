@@ -1,5 +1,4 @@
 //! glTF 2.0 binary writer.
-#![allow(dead_code)]
 
 use crate::mesh::Mesh;
 use std::path::Path;
@@ -119,7 +118,7 @@ mod tests {
     #[test]
     fn glb_valid() {
         let m = crate::out_obj::tests::plate_mesh();
-        let dir = crate::out_obj::tests::tmp("glb");
+        let dir = crate::testutil::tmp("glb");
         let path = dir.join("a.glb");
         write_glb(&path, &m).unwrap();
         let b = std::fs::read(&path).unwrap();
@@ -157,7 +156,7 @@ mod tests {
     #[test]
     fn glb_linear_colour() {
         let m = crate::out_obj::tests::plate_mesh();
-        let dir = crate::out_obj::tests::tmp("glb_lin");
+        let dir = crate::testutil::tmp("glb_lin");
         let p = dir.join("c.glb");
         write_glb(&p, &m).unwrap();
         let b = std::fs::read(&p).unwrap();

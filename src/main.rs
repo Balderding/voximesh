@@ -7,6 +7,10 @@ mod out_glb;
 mod out_obj;
 mod vox;
 
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod testutil;
+
 use job::Budget;
 use out_obj::Target;
 use std::path::{Path, PathBuf};

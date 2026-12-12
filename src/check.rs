@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use crate::flat::Flat;
 use crate::grid::Grid;
 use crate::mesh::Mesh;
@@ -230,13 +229,14 @@ mod tests {
     fn every_uwr_item_front_matches() {
         let t0 = std::time::Instant::now();
         let mut files = Vec::new();
-        for dir in ["O:/appsnotonc/MagicaVoxel/vox/uwr-items", "O:/appsnotonc/MagicaVoxel/vox/uwr-runes-x8"] {
-            let mut v: Vec<_> = std::fs::read_dir(dir)
-                .unwrap_or_else(|e| panic!("{dir}: {e}"))
+        for sub in ["uwr-items", "uwr-runes-x8"] {
+            let Some(dir) = crate::testutil::data(sub) else { return };
+            let mut v: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
                 .map(|e| e.unwrap().path())
                 .filter(|p| p.extension().map_or(false, |x| x == "vox"))
                 .collect();
-            assert!(!v.is_empty(), "{dir}");
+            assert!(!v.is_empty(), "{}", dir.display());
             v.sort();
             files.extend(v);
         }

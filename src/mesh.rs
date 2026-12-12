@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use std::collections::BTreeMap;
 
 /// Planar polygon, counter-clockwise seen from outside. Faces must be convex (the
@@ -31,6 +30,7 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 impl Mesh {
+    #[cfg(test)]
     pub fn add_vert(&mut self, p: [f64; 3]) -> u32 {
         self.add_vert_tagged(p, 0)
     }
