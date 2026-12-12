@@ -32,7 +32,7 @@ shape the voxels *mean*, not their stair steps.
 Rust (target `x86_64-pc-windows-gnu`), standard library only, no crates.io dependencies.
 
 Run `build.cmd` (release build, 4 jobs). The exe is `target/x86_64-pc-windows-gnu/release/voximesh.exe`.
-`test.cmd` runs the tests. Tested with stable 1.99.1; MinGW gcc is the linker. No dependencies.
+`test.cmd` runs the tests. Pinned to Rust 1.99.1; MinGW gcc is the linker. No dependencies.
 
 ## Licence
 
