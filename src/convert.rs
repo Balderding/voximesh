@@ -80,7 +80,9 @@ fn smooth(so: &Solid, r: &Recipe, tri_budget: usize) -> Smoothed {
     }
     let triangles_before = lm.tris.len();
 
-    // one band and outward field over the whole solid (bodies are apart by empty voxels)
+    // One band and outward field over the whole solid. Bodies are mostly apart by empty voxels,
+    // but two bodies can touch at a pixel corner (bodies are 4-connected front pieces); there and
+    // across narrow gaps the fields also see the other body. Contact is reported by `touching`.
     let all = Occ { w: so.w, d: so.d, h: so.h, label: so.part.clone() };
     let reached = {
         let band = BandField::new(&all, p.band);
@@ -136,12 +138,113 @@ fn rest(m: &mut Mesh, vb: &[u16], bodies: usize, y_mid: f64, floor_deg: f64) -> 
     Ok(())
 }
 
+/// Contact distance: a vertex this close to another body's surface counts as touching it.
+const TOUCH: f64 = 1.0 / 512.0;
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Squared distance from p to triangle abc (closest point by Voronoi regions).
+fn point_tri_dist2(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let (ab, ac, ap) = (sub3(b, a), sub3(c, a), sub3(p, a));
+    let at = |s: f64, t: f64| {
+        let q = [0, 1, 2].map(|k| a[k] + ab[k] * s + ac[k] * t);
+        let d = sub3(p, q);
+        dot3(d, d)
+    };
+    let (d1, d2) = (dot3(ab, ap), dot3(ac, ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return dot3(ap, ap);
+    }
+    let bp = sub3(p, b);
+    let (d3, d4) = (dot3(ab, bp), dot3(ac, bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return dot3(bp, bp);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return at(d1 / (d1 - d3), 0.0);
+    }
+    let cp = sub3(p, c);
+    let (d5, d6) = (dot3(ab, cp), dot3(ac, cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return dot3(cp, cp);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return at(0.0, d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return at(1.0 - w, w);
+    }
+    let den = 1.0 / (va + vb + vc);
+    at(vb * den, vc * den)
+}
+
+/// The first pair of bodies (K < J, ascending) where a vertex of one lies within `TOUCH` of the
+/// other's surface. Bounding boxes (grown by `TOUCH`) prefilter body pairs, vertices and triangles.
+fn touching(m: &Mesh, vb: &[u16], bodies: usize) -> Option<(usize, usize)> {
+    type Bx = ([f64; 3], [f64; 3]);
+    let grow = |p: [f64; 3], bx: &mut Bx| {
+        for k in 0..3 {
+            bx.0[k] = bx.0[k].min(p[k]);
+            bx.1[k] = bx.1[k].max(p[k]);
+        }
+    };
+    let near = |p: [f64; 3], bx: &Bx| (0..3).all(|k| p[k] >= bx.0[k] - TOUCH && p[k] <= bx.1[k] + TOUCH);
+    let empty: Bx = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let mut bbox = vec![empty; bodies + 1];
+    let mut verts: Vec<Vec<usize>> = vec![Vec::new(); bodies + 1];
+    for (i, (&p, &b)) in m.verts.iter().zip(vb).enumerate() {
+        grow(p, &mut bbox[b as usize]);
+        verts[b as usize].push(i);
+    }
+    // per body: (triangle corners, triangle box)
+    let mut tris: Vec<Vec<([[f64; 3]; 3], Bx)>> = vec![Vec::new(); bodies + 1];
+    for f in &m.faces {
+        let c = [0, 1, 2].map(|k| m.verts[f.v[k] as usize]);
+        let mut bx = empty;
+        for &p in &c {
+            grow(p, &mut bx);
+        }
+        tris[vb[f.v[0] as usize] as usize].push((c, bx));
+    }
+    let overlap = |a: &Bx, b: &Bx| (0..3).all(|k| a.0[k] <= b.1[k] + TOUCH && b.0[k] <= a.1[k] + TOUCH);
+    let hits = |from: usize, to: usize| {
+        verts[from].iter().any(|&i| {
+            let p = m.verts[i];
+            near(p, &bbox[to])
+                && tris[to].iter().any(|(c, bx)| near(p, bx) && point_tri_dist2(p, c[0], c[1], c[2]) < TOUCH * TOUCH)
+        })
+    };
+    for k in 1..=bodies {
+        for j in k + 1..=bodies {
+            if overlap(&bbox[k], &bbox[j]) && (hits(k, j) || hits(j, k)) {
+                return Some((k, j));
+            }
+        }
+    }
+    None
+}
+
 pub fn convert(so: &Solid, r: &Recipe, tri_budget: usize) -> Converted {
     let s = smooth(so, r, tri_budget);
     let mut mesh = s.lm.to_mesh(|l, c| face_colour(&so.parts[s.pairs[l as usize].1 as usize - 1], r.colour, c, so.scale));
     let rest_ok = if r.pieces == Pieces::Separate {
         let vb = vertex_bodies(&s.lm, &s.pairs);
-        rest(&mut mesh, &vb, so.bodies, so.y_mid, r.floor_deg)
+        rest(&mut mesh, &vb, so.bodies, so.y_mid, r.floor_deg).and_then(|()| match touching(&mesh, &vb, so.bodies) {
+            Some((k, j)) => Err(format!(
+                "bodies {k} and {j} touch (corner contact): use \"outline\": \"keep\" or \"pieces\": \"one\""
+            )),
+            None => Ok(()),
+        })
     } else {
         Ok(())
     };
@@ -336,6 +439,48 @@ mod tests {
         }
         for (a, b) in c.mesh.verts.iter().zip(&sm.lm.verts) {
             assert_eq!((a[0], a[2]), (b[0], b[2]));
+        }
+    }
+
+    #[test]
+    fn corner_contact_is_reported() {
+        let sep = r#","pieces":"separate""#;
+        // two 2x2 blocks touching at a pixel corner, depth 3 px: the shared corner edge runs along y
+        let s = sp(&["rr..", "rr..", "..rr", "..rr"]);
+        for shape in [r#""slab","thickness":3"#, r#""box","depth":3"#] {
+            let r = rc(4, sep, &format!(r#"{{"name":"p","rest":true,"recipe":{shape}}}"#));
+            let c = convert(&build(&s, &r).unwrap(), &r, 4096);
+            let e = c.rest_ok.expect_err(shape);
+            assert!(e.contains("touch"), "{e}");
+            assert!(e.starts_with("bodies 1 and 2 touch"), "{e}");
+        }
+        // equal resting shifts (one part pushed back 2 px, floor 45 degrees)
+        let s = sp(&["aa..", "aa..", "..cc", "..cc"]);
+        let parts = r#"{"name":"a","colours":["640000"],"recipe":"slab","thickness":2,"shift":2},
+                       {"name":"c","colours":["c80000"],"recipe":"slab","thickness":2}"#;
+        let r = rc(4, &format!(r#"{sep},"floor_deg":45"#), parts);
+        let c = convert(&build(&s, &r).unwrap(), &r, 4096);
+        let e = c.rest_ok.expect_err("equal shifts");
+        assert!(e.contains("touch"), "{e}");
+        // the same sprites apart by a transparent row: no contact
+        let s = sp(&["rr...", "rr...", ".....", "...rr", "...rr"]);
+        let r = rc(4, sep, r#"{"name":"p","rest":true,"recipe":"slab","thickness":3}"#);
+        let c = convert(&build(&s, &r).unwrap(), &r, 4096);
+        assert!(c.rest_ok.is_ok(), "{:?}", c.rest_ok);
+    }
+
+    #[test]
+    fn point_triangle_distance() {
+        let (a, b, c) = ([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]);
+        for (p, want) in [
+            ([0.5, 0.5, 1.0], 1.0),   // over the face
+            ([-1.0, -1.0, 0.0], 2.0), // corner a
+            ([3.0, 0.0, 0.0], 1.0),   // corner b
+            ([1.0, -2.0, 0.0], 4.0),  // edge ab
+            ([2.0, 2.0, 0.0], 2.0),   // edge bc
+            ([-3.0, 1.0, 0.0], 9.0),  // edge ca
+        ] {
+            assert!((point_tri_dist2(p, a, b, c) - want).abs() < 1e-12, "{p:?}");
         }
     }
 
