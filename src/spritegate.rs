@@ -1,10 +1,11 @@
 //! Sprite gate: the mesh (uwr space) seen from the sprite camera against the sprite's silhouette
-//! and colours. Mirrors uwr's sprite_match.py (flat face colours, no lighting); only the sprite's
-//! outline network (`outline_mask`) is ignored both ways, including in the model's colour mean.
-//! Every other opaque pixel, black or not, is body.
+//! and colours. Mirrors uwr's sprite_match.py (flat face colours, no lighting); every black sprite
+//! pixel (opaque, r+g+b == 0) is ignored both ways, including in the model's colour mean. This is
+//! parity with sprite_match.py, where `care = ~blk` and `body = body & care` drop all black pixels
+//! (outline, interior and separator lines alike).
 
 use crate::mesh::Mesh;
-use crate::sprite::{outline_mask, Sprite};
+use crate::sprite::Sprite;
 
 pub const SIL_MIN: f64 = 0.95;
 pub const COL_MAX: f64 = 90.0;
@@ -22,7 +23,6 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
     if s.w == 0 || s.h == 0 {
         return SpriteScore { silhouette: 0.0, colour: 999.0 };
     }
-    let outline = outline_mask(s);
     let sx = 32.0 / s.h as f64;
     let cols = ((sx * s.w as f64).round() as usize).max(1);
     let rows = 32usize;
@@ -36,10 +36,10 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
             let syp = (((r as f64 + 0.5) / sx).floor() as usize).min(s.h - 1);
             let p = s.px[sxp + syp * s.w];
             let opaque = p[3] > 0;
-            let out = outline[sxp + syp * s.w];
+            let black = opaque && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0;
             let i = x + r * cols;
-            care[i] = !out;
-            body[i] = opaque && !out;
+            care[i] = !black; // sprite_match.py: care = ~blk
+            body[i] = opaque && !black;
             sprite_rgb[i] = [p[0] as f64, p[1] as f64, p[2] as f64];
         }
     }
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn interior_black_counts() {
+    fn interior_black_ignored() {
         let s = interior_sprite();
         let with = sprite_match(&uwr_slab(&s), &s);
         assert_eq!(with, SpriteScore { silhouette: 1.0, colour: 0.0 });
@@ -269,8 +269,7 @@ mod tests {
             hole.px[x + y * 16] = C;
         }
         let without = sprite_match(&uwr_slab(&hole), &s);
-        assert!(without.silhouette < with.silhouette, "{without:?}");
-        assert!(without.silhouette < 0.95, "{without:?}");
+        assert_eq!(without.silhouette, 1.0, "{without:?}");
     }
 
     fn l_sprite() -> Sprite {
