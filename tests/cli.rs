@@ -48,6 +48,20 @@ fn vox_bytes(size: [u32; 3], voxels: &[[u8; 4]]) -> Vec<u8> {
     out
 }
 
+fn two_model_vox() -> Vec<u8> {
+    let one = vox_bytes([1, 1, 1], &[[0, 0, 0, 1]]);
+    let body = &one[20..]; // SIZE + XYZI chunks after the 20-byte header and MAIN
+    let mut kids = body.to_vec();
+    kids.extend_from_slice(body);
+    let mut out = b"VOX ".to_vec();
+    out.extend_from_slice(&150u32.to_le_bytes());
+    out.extend_from_slice(b"MAIN");
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(kids.len() as u32).to_le_bytes());
+    out.extend_from_slice(&kids);
+    out
+}
+
 fn rows(dir: &Path) -> Vec<String> {
     let t = std::fs::read_to_string(dir.join("report.json")).unwrap();
     t.lines().filter(|l| l.trim_start().starts_with('{')).map(|s| s.to_string()).collect()
@@ -184,4 +198,39 @@ fn bad_arguments() {
     assert_eq!(run(&[]).0, 1);
     assert_eq!(run(&["x.vox"]).0, 1);
     assert_eq!(run(&["x.vox", "-o", "L:/tmp/voximesh/tests/cli/none", "--budget", "zero"]).0, 1);
+}
+
+#[test]
+fn warns_on_several_models() {
+    let d = tmp("warn");
+    let f = d.join("001-two.vox");
+    std::fs::write(&f, two_model_vox()).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&f), "-o", &s(&out)]);
+    assert_eq!(code, 0);
+    let r = &rows(&out)[0];
+    assert!(r.contains("\"status\": \"ok\""), "{r}");
+    assert!(r.contains("\"warnings\": [\"2 models in file, using the first\"]"), "{r}");
+    let txt = std::fs::read_to_string(out.join("report.txt")).unwrap();
+    assert!(txt.contains("  warning: 2 models in file, using the first"), "{txt}");
+}
+
+#[test]
+fn duplicate_name_case_insensitive() {
+    let d = tmp("case");
+    let a = d.join("A.vox");
+    let b = d.join("sub-a").join("a.vox");
+    std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+    std::fs::write(&a, vox_bytes([1, 1, 1], &[[0, 0, 0, 1]])).unwrap();
+    std::fs::write(&b, vox_bytes([1, 1, 1], &[[0, 0, 0, 1]])).unwrap();
+    let list = d.join("list.txt");
+    std::fs::write(&list, format!("{}\n{}\n", s(&a), s(&b))).unwrap();
+    for n in 0..2 {
+        let out = d.join(format!("out{n}"));
+        let (code, _) = run(&["--batch", &s(&list), "-o", &s(&out), "--target", "blender", "--jobs", "4"]);
+        assert_eq!(code, 2);
+        let r = rows(&out);
+        assert!(r[0].contains("\"status\": \"ok\""), "{}", r[0]);
+        assert!(r[1].contains("\"status\": \"error\"") && r[1].contains("duplicate output name"), "{}", r[1]);
+    }
 }

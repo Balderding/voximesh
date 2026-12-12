@@ -64,6 +64,8 @@ pub struct JobResult {
     /// "slab (unconverted)" for flat-slab output, "" otherwise
     pub stage: String,
     pub reason: String,
+    /// notes from reading the file (several models, ...); never change the status
+    pub warnings: Vec<String>,
     pub faces: usize,
     pub triangles: usize,
     pub pieces: usize,
@@ -77,6 +79,7 @@ impl JobResult {
             status: status.into(),
             stage: String::new(),
             reason: reason.into(),
+            warnings: vec![],
             faces: 0,
             triangles: 0,
             pieces: 0,
@@ -137,6 +140,7 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget) -> JobRes
             return r;
         }
     };
+    r.warnings = model.warnings.clone();
     let g = Grid::from_model(&model);
     // decided before any writer runs: an empty mesh never reaches a writer
     if g.count() == 0 {
@@ -244,6 +248,8 @@ pub fn run_batch(inputs: &[PathBuf], out_dir: &Path, target: Target, budget: &Bu
     let mut dup: Vec<Option<String>> = vec![None; inputs.len()];
     for (i, p) in inputs.iter().enumerate() {
         if let Ok(s) = out_stem(p, target) {
+            // Windows file names are case-insensitive
+            let s = s.to_lowercase();
             if seen.insert(s.clone(), i).is_some() {
                 dup[i] = Some(match target {
                     Target::Uwr => format!("duplicate item number {s}"),
@@ -295,11 +301,12 @@ pub fn report_json(rs: &[JobResult]) -> String {
     for (i, r) in rs.iter().enumerate() {
         let outs: Vec<String> = r.outputs.iter().map(|s| json_str(s)).collect();
         o.push_str(&format!(
-            "  {{\"input\": {}, \"status\": {}, \"stage\": {}, \"reason\": {}, \"faces\": {}, \"triangles\": {}, \"pieces\": {}, \"outputs\": [{}]}}{}\n",
+            "  {{\"input\": {}, \"status\": {}, \"stage\": {}, \"reason\": {}, \"warnings\": [{}], \"faces\": {}, \"triangles\": {}, \"pieces\": {}, \"outputs\": [{}]}}{}\n",
             json_str(&r.input),
             json_str(&r.status),
             json_str(&r.stage),
             json_str(&r.reason),
+            r.warnings.iter().map(|w| json_str(w)).collect::<Vec<_>>().join(", "),
             r.faces,
             r.triangles,
             r.pieces,
@@ -321,6 +328,9 @@ pub fn report_txt(rs: &[JobResult], jobs: usize) -> String {
             o.push_str(&format!("  [{}]", r.stage));
         }
         o.push('\n');
+        for w in &r.warnings {
+            o.push_str(&format!("  warning: {w}\n"));
+        }
     }
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for r in rs {
