@@ -24,6 +24,18 @@ impl Grid {
         Grid { w, d, h, cells, palette: m.palette }
     }
 
+    /// Empty grid with the given palette.
+    pub fn new(w: usize, d: usize, h: usize, palette: [[u8; 4]; 256]) -> Grid {
+        Grid { w, d, h, cells: vec![0u8; w * d * h], palette }
+    }
+
+    /// Sets the colour index at (x, y, z); out of range is ignored.
+    pub fn set(&mut self, x: usize, y: usize, z: usize, ci: u8) {
+        if x < self.w && y < self.d && z < self.h {
+            self.cells[x + self.w * (y + self.d * z)] = ci;
+        }
+    }
+
     /// Colour index at (x, y, z); 0 = empty, also for anything out of range.
     pub fn get(&self, x: i32, y: i32, z: i32) -> u8 {
         if x < 0 || y < 0 || z < 0 {

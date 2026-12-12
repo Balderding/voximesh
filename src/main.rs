@@ -7,6 +7,7 @@ mod mesh;
 mod out_glb;
 mod out_obj;
 mod png;
+mod sprite;
 mod vox;
 
 #[cfg(test)]
