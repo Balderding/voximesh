@@ -4,3 +4,5 @@ graphify-out/
 docs/superpowers/
 *.local.md
 .superpowers/
+local-env.cmd
+__pycache__/

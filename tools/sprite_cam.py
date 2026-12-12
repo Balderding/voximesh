@@ -1,11 +1,14 @@
 """Sprite-camera render of uwr OBJs (same camera as uwr's proof_v2.py, identity placement).
   blender -b --factory-startup --python sprite_cam.py -- MODELDIR OUTDIR [ID,ID,...]
-Writes OUTDIR/NNN-512.png. Reads the original sprite size from X:/uwr/data/sprites/objects (read-only)."""
+Writes OUTDIR/NNN-512.png. Reads the original sprite size from $VOXIMESH_UWR/data/sprites/objects (read-only)."""
 import bpy, sys, os
 argv = sys.argv[sys.argv.index('--') + 1:]
 mdir, odir = argv[0], argv[1]
 only = set(argv[2].split(',')) if len(argv) > 2 else None
 os.makedirs(odir, exist_ok=True)
+UWR = os.environ.get('VOXIMESH_UWR')
+if not UWR:
+    raise SystemExit('VOXIMESH_UWR is not set')
 for o in list(bpy.data.objects):
     bpy.data.objects.remove(o, do_unlink=True)
 sc = bpy.context.scene
@@ -34,7 +37,7 @@ for f in sorted(os.listdir(mdir)):
             for m in o.data.materials:
                 if m:
                     m.diffuse_color = (*[srgb(c) for c in m.diffuse_color[:3]], 1.0)
-    im = bpy.data.images.load(f'X:/uwr/data/sprites/objects/{iid}.png', check_existing=False)
+    im = bpy.data.images.load(f'{UWR}/data/sprites/objects/{iid}.png', check_existing=False)
     OW, OH = im.size
     bpy.data.images.remove(im)
     sc.render.resolution_x, sc.render.resolution_y = 32 * OW, 32 * OH
