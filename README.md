@@ -168,6 +168,17 @@ building stage 0, are `error` rows with the reason as printed.
   centred, lowest point at z = 0, Z up, front seen from `-y`. The OBJ keeps quad-dominant polygons; the glb is
   triangulated and y-up (rotation only, no mirror).
 
+## Test set results
+
+`recipes/uwr/` holds hand-written recipes for eight uwr test items (plank 204, scroll 312, box 132, shield 060,
+shortsword 004, and the multi-piece popcorn 183, pile of bones 198 and campfire 298). Run as a batch with
+`--target uwr`, the default budget (`low`, a quarter of the surface cells per sprite pixel squared) gives 3 ok and 5
+gate-fail: 22 to 108 triangles are too few to keep the silhouette at 0.95. With `--budget high` all 8 rows are ok
+(48 to 652 triangles), with `--budget 4096` all 8 are ok at silhouette 0.997 to 1.000, and `--target blender` gives 8
+ok. Two runs give identical reports and OBJ bytes. The numbers pass, but the look does not yet: low budgets are coarse
+facets, high budgets keep the pixel stair steps, and one flat colour per part loses the boards and grain of the
+sprite. None of the eight is a finished uwr item yet.
+
 ## Pictures
 
 `tools/` holds helpers (Python with PIL, run hidden; they only read the uwr files). They take their paths from

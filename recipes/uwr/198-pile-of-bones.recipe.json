@@ -1,0 +1,10 @@
+{
+  "voximesh_recipe": 1,
+  "item": "pile of bones (separate bits, each bone a roll)",
+  "pieces": "separate",
+  "parts": [
+    {"name": "upper bone", "regions": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], "recipe": "roll", "axis": "auto"},
+    {"name": "long bone", "regions": [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 28, 29, 30, 33, 34], "recipe": "roll", "axis": "auto"},
+    {"name": "small bones", "rest": true, "recipe": "roll", "axis": "auto"}
+  ]
+}

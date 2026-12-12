@@ -1,0 +1,8 @@
+{
+  "voximesh_recipe": 1,
+  "item": "scroll (rolled along its long axis; ribbon and spiral end stay regions of the roll)",
+  "outline": "keep",
+  "parts": [
+    {"name": "roll", "rest": true, "recipe": "roll", "axis": "auto"}
+  ]
+}

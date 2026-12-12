@@ -1,0 +1,14 @@
+{
+  "voximesh_recipe": 1,
+  "item": "popcorn (six separate kernels, one ball each)",
+  "scale": 8,
+  "pieces": "separate",
+  "parts": [
+    {"name": "k1", "regions": [1], "recipe": "ball"},
+    {"name": "k2", "regions": [2], "recipe": "ball"},
+    {"name": "k3", "regions": [3], "recipe": "ball"},
+    {"name": "k4", "regions": [4], "recipe": "ball"},
+    {"name": "k5", "regions": [5], "recipe": "ball"},
+    {"name": "k6", "regions": [6], "recipe": "ball"}
+  ]
+}
