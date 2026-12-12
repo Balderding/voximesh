@@ -1,4 +1,5 @@
 mod check;
+mod flat;
 mod grid;
 mod mesh;
 mod vox;
