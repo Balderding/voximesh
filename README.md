@@ -27,15 +27,13 @@ shape the voxels *mean*, not their stair steps.
 - **One exe, three ways to run it:** a desktop window, a headless command line (single model or batch with a
   report), and an MCP server (`voximesh --mcp`, stdio) for AI assistants.
 
-## Build (planned)
+## Build
 
 Rust (target `x86_64-pc-windows-gnu`), standard library only, no crates.io dependencies.
+
+Run `build.cmd` (release build, 4 jobs). The exe is `target/x86_64-pc-windows-gnu/release/voximesh.exe`.
+`test.cmd` runs the tests. Tested with stable 1.99.1; MinGW gcc is the linker. No dependencies.
 
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
-
-## Build
-
-Run `build.cmd` (release build, 4 jobs). The exe is `target/x86_64-pc-windows-gnu/release/voximesh.exe`.
-`test.cmd` runs the tests. Tested with stable 1.99.1; MinGW gcc is the linker. No dependencies.
