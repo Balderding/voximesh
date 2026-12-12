@@ -1,9 +1,10 @@
 //! Sprite gate: the mesh (uwr space) seen from the sprite camera against the sprite's silhouette
-//! and colours. Mirrors uwr's sprite_match.py (flat face colours, no lighting); black sprite
-//! pixels are ignored both ways, including in the model's colour mean.
+//! and colours. Mirrors uwr's sprite_match.py (flat face colours, no lighting); only the sprite's
+//! outline network (`outline_mask`) is ignored both ways, including in the model's colour mean.
+//! Every other opaque pixel, black or not, is body.
 
 use crate::mesh::Mesh;
-use crate::sprite::Sprite;
+use crate::sprite::{outline_mask, Sprite};
 
 pub const SIL_MIN: f64 = 0.95;
 pub const COL_MAX: f64 = 90.0;
@@ -18,6 +19,10 @@ const SUB: usize = 4;
 
 /// Scores `m` (uwr space: 1 unit = 1 pixel of the 32-row picture, x - 16, z up) against `s`.
 pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
+    if s.w == 0 || s.h == 0 {
+        return SpriteScore { silhouette: 0.0, colour: 999.0 };
+    }
+    let outline = outline_mask(s);
     let sx = 32.0 / s.h as f64;
     let cols = ((sx * s.w as f64).round() as usize).max(1);
     let rows = 32usize;
@@ -31,10 +36,10 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
             let syp = (((r as f64 + 0.5) / sx).floor() as usize).min(s.h - 1);
             let p = s.px[sxp + syp * s.w];
             let opaque = p[3] > 0;
-            let black = opaque && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0;
+            let out = outline[sxp + syp * s.w];
             let i = x + r * cols;
-            care[i] = !black;
-            body[i] = opaque && !black;
+            care[i] = !out;
+            body[i] = opaque && !out;
             sprite_rgb[i] = [p[0] as f64, p[1] as f64, p[2] as f64];
         }
     }
@@ -234,6 +239,83 @@ mod tests {
         assert_eq!(sc.silhouette, 1.0);
         assert!(sc.colour > 90.0, "{sc:?}");
         assert!(gate(&sc).unwrap_err().contains("colour"));
+    }
+
+    fn merged(a: &Mesh, b: &Mesh) -> Mesh {
+        let mut m = a.clone();
+        let off = m.verts.len() as u32;
+        m.verts.extend(b.verts.iter().copied());
+        for f in &b.faces {
+            m.faces.push(crate::mesh::Face { v: f.v.iter().map(|i| i + off).collect(), colour: f.colour });
+        }
+        m
+    }
+
+    fn interior_sprite() -> Sprite {
+        let mut s = square();
+        for (x, y) in [(7, 7), (8, 7), (7, 8), (8, 8)] {
+            s.px[x + y * 16] = K;
+        }
+        s
+    }
+
+    #[test]
+    fn interior_black_counts() {
+        let s = interior_sprite();
+        let with = sprite_match(&uwr_slab(&s), &s);
+        assert_eq!(with, SpriteScore { silhouette: 1.0, colour: 0.0 });
+        let mut hole = Sprite { w: s.w, h: s.h, px: s.px.clone() };
+        for (x, y) in [(7, 7), (8, 7), (7, 8), (8, 8)] {
+            hole.px[x + y * 16] = C;
+        }
+        let without = sprite_match(&uwr_slab(&hole), &s);
+        assert!(without.silhouette < with.silhouette, "{without:?}");
+        assert!(without.silhouette < 0.95, "{without:?}");
+    }
+
+    fn l_sprite() -> Sprite {
+        let mut px = vec![C; 256];
+        for y in 2..13 {
+            for x in 3..6 {
+                px[x + y * 16] = R;
+            }
+        }
+        for y in 10..13 {
+            for x in 6..13 {
+                px[x + y * 16] = [0, 255, 0, 255];
+            }
+        }
+        Sprite { w: 16, h: 16, px }
+    }
+
+    #[test]
+    fn asymmetric_l_and_flips() {
+        let s = l_sprite();
+        let m = uwr_slab(&s);
+        let sc = sprite_match(&m, &s);
+        assert_eq!(sc, SpriteScore { silhouette: 1.0, colour: 0.0 });
+        let zf = m.map_verts(|p| [p[0], p[1], 32.0 - p[2]]);
+        assert!(gate(&sprite_match(&zf, &s)).is_err());
+        let xm = m.map_verts(|p| [-p[0], p[1], p[2]]);
+        assert!(gate(&sprite_match(&xm, &s)).is_err());
+    }
+
+    #[test]
+    fn front_colour_wins_over_back() {
+        let s = square();
+        let front = uwr_slab(&s);
+        let mut back = front.map_verts(|p| [p[0], p[1] + 5.0, p[2]]);
+        for f in back.faces.iter_mut() {
+            f.colour = [0, 0, 255];
+        }
+        let sc = sprite_match(&merged(&front, &back), &s);
+        assert_eq!(sc, SpriteScore { silhouette: 1.0, colour: 0.0 });
+    }
+
+    #[test]
+    fn zero_size_sprite() {
+        let s = Sprite { w: 0, h: 0, px: vec![] };
+        assert!(gate(&sprite_match(&Mesh::default(), &s)).is_err());
     }
 
     #[test]
