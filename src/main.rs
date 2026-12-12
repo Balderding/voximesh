@@ -1,4 +1,5 @@
 mod check;
+mod dc;
 mod flat;
 mod grid;
 mod inflate;

@@ -1,0 +1,744 @@
+//! Dual contouring of a labelled voxel grid with crease-aware normals: flat runs stay sharp,
+//! one-voxel stairs become smooth slopes. Voxel v spans [v, v+1] on each axis.
+
+use crate::mesh::LabeledMesh;
+use std::collections::BTreeMap;
+
+/// Labelled occupancy, index `x + w*(y + d*z)`; label 0 = empty.
+pub struct Occ {
+    pub w: usize,
+    pub d: usize,
+    pub h: usize,
+    pub label: Vec<u16>,
+}
+
+impl Occ {
+    /// Label at (x, y, z); out of range = 0.
+    pub fn get(&self, x: i32, y: i32, z: i32) -> u16 {
+        if x < 0 || y < 0 || z < 0 || x >= self.w as i32 || y >= self.d as i32 || z >= self.h as i32 {
+            return 0;
+        }
+        self.label[x as usize + self.w * (y as usize + self.d * z as usize)]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmoothParams {
+    pub crease_run: usize,
+    pub normal_radius: usize,
+    pub band: f64,
+}
+
+impl SmoothParams {
+    pub fn for_scale(scale: usize, band_px: f64) -> SmoothParams {
+        SmoothParams { crease_run: 2 * scale, normal_radius: 2 * scale, band: band_px * scale as f64 }
+    }
+}
+
+/// True when the cube `[q - band, q + band]` overlaps (with positive volume) at least one filled
+/// and one empty voxel; outside the grid counts as empty.
+pub fn in_band(o: &Occ, q: [f64; 3], band: f64) -> bool {
+    let mut lo = [0i32; 3];
+    let mut hi = [0i32; 3];
+    for k in 0..3 {
+        // voxel v overlaps (q-band, q+band) strictly when v < q+band and v+1 > q-band
+        lo[k] = (q[k] - band).floor() as i32;
+        if (lo[k] + 1) as f64 <= q[k] - band {
+            lo[k] += 1;
+        }
+        hi[k] = (q[k] + band).ceil() as i32 - 1;
+        if (hi[k] as f64) >= q[k] + band {
+            hi[k] -= 1;
+        }
+    }
+    let (mut filled, mut empty) = (false, false);
+    for z in lo[2]..=hi[2] {
+        for y in lo[1]..=hi[1] {
+            for x in lo[0]..=hi[0] {
+                if o.get(x, y, z) != 0 {
+                    filled = true;
+                } else {
+                    empty = true;
+                }
+                if filled && empty {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Direction d: axis d / 2, sign + for even d.
+const DIRS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+
+#[derive(Clone, Copy)]
+struct Crossing {
+    a: [i32; 3],
+    dir: usize,
+    label: u16,
+}
+
+impl Crossing {
+    fn axis(&self) -> usize {
+        self.dir / 2
+    }
+    fn n0(&self) -> [f64; 3] {
+        let d = DIRS[self.dir];
+        [d[0] as f64, d[1] as f64, d[2] as f64]
+    }
+    /// Face centre: midpoint of the centres of a and b.
+    fn p(&self) -> [f64; 3] {
+        let d = DIRS[self.dir];
+        let mut p = [0.0; 3];
+        for k in 0..3 {
+            p[k] = self.a[k] as f64 + 0.5 + 0.5 * d[k] as f64;
+        }
+        p
+    }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Component id (lowest corner index in it) of every filled corner of a cell, 6-connected
+/// along the cube's edges; 255 for empty corners. Corner c = dx + 2*dy + 4*dz.
+fn cell_components(filled: [bool; 8]) -> [u8; 8] {
+    let mut comp = [255u8; 8];
+    for c in 0..8 {
+        if !filled[c] || comp[c] != 255 {
+            continue;
+        }
+        comp[c] = c as u8;
+        let mut stack = vec![c];
+        while let Some(x) = stack.pop() {
+            for bit in [1usize, 2, 4] {
+                let y = x ^ bit;
+                if filled[y] && comp[y] == 255 {
+                    comp[y] = c as u8;
+                    stack.push(y);
+                }
+            }
+        }
+    }
+    comp
+}
+
+/// Filled flags of the 8 corners (voxels) of cell `cell`; corner c = dx + 2*dy + 4*dz.
+fn cell_filled(o: &Occ, cell: [i32; 3]) -> [bool; 8] {
+    let mut filled = [false; 8];
+    for (corner, f) in filled.iter_mut().enumerate() {
+        let off = [(corner & 1) as i32, ((corner >> 1) & 1) as i32, ((corner >> 2) & 1) as i32];
+        *f = o.get(cell[0] + off[0], cell[1] + off[1], cell[2] + off[2]) != 0;
+    }
+    filled
+}
+
+fn uf_find(p: &mut [u8; 64], mut x: u8) -> u8 {
+    while p[x as usize] != x {
+        p[x as usize] = p[p[x as usize] as usize];
+        x = p[x as usize];
+    }
+    x
+}
+
+/// Surface patches of a cell: for every cell edge (key min*8 + max of its corner indices) whose
+/// corners differ, the id of the patch it belongs to; 255 for the other keys. Patches are the
+/// crossings joined by the surface arcs on the cell's six faces (as in marching cubes). A face
+/// with one or three filled corners, or two adjacent, has one arc. An ambiguous face (filled
+/// corners diagonal) has two arcs: around its filled corners, except when BOTH cells sharing the
+/// face connect that filled pair inside themselves (6-connected): then around its empty corners.
+/// Both cells see the same face decision, so each arc maps to one mesh edge used by exactly two
+/// quads. For faces without that double connection this equals the brief's "one vertex per
+/// 6-connected component of the filled corners" whenever the filled corners of a component
+/// bound one patch; it differs only where a filled pair is linked from both sides of a face
+/// (the diagonal-layer case), which would otherwise give an edge shared by four quads.
+fn cell_patches(o: &Occ, cell: [i32; 3]) -> [u8; 64] {
+    let filled = cell_filled(o, cell);
+    let comp = cell_components(filled);
+    let mut parent = [0u8; 64];
+    for (i, p) in parent.iter_mut().enumerate() {
+        *p = i as u8;
+    }
+    let key = |a: usize, b: usize| (a.min(b) * 8 + a.max(b)) as u8;
+    for k in 0..3 {
+        let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+        for t in 0..2usize {
+            let base = t << k;
+            let cyc = [base, base | 1 << u, base | 1 << u | 1 << v, base | 1 << v];
+            let edge = |i: usize| key(cyc[i % 4], cyc[(i + 1) % 4]);
+            let cut: Vec<usize> = (0..4).filter(|&i| filled[cyc[i]] != filled[cyc[(i + 1) % 4]]).collect();
+            match cut.len() {
+                2 => {
+                    let (a, b) = (uf_find(&mut parent, edge(cut[0])), uf_find(&mut parent, edge(cut[1])));
+                    parent[a.max(b) as usize] = a.min(b);
+                }
+                4 => {
+                    let (fa, fb) = if filled[cyc[0]] { (cyc[0], cyc[2]) } else { (cyc[1], cyc[3]) };
+                    let mut nb = cell;
+                    nb[k] += 2 * t as i32 - 1;
+                    let ncomp = cell_components(cell_filled(o, nb));
+                    let bit = 1 << k;
+                    let flip = comp[fa] == comp[fb] && ncomp[fa ^ bit] == ncomp[fb ^ bit];
+                    // arcs around the corners at cycle positions s and s + 2
+                    let s = if filled[cyc[0]] != flip { 0 } else { 1 };
+                    for i in [s, s + 2] {
+                        // corner cyc[i] lies between edges i - 1 and i
+                        let (a, b) = (uf_find(&mut parent, edge(i + 3)), uf_find(&mut parent, edge(i)));
+                        parent[a.max(b) as usize] = a.min(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = [255u8; 64];
+    for a in 0..8 {
+        for bitn in 0..3 {
+            let b = a ^ (1 << bitn);
+            if a < b && filled[a] != filled[b] {
+                out[key(a, b) as usize] = uf_find(&mut parent, key(a, b));
+            }
+        }
+    }
+    out
+}
+
+/// Smallest-eigenvalue eigenvector of a symmetric 3x3 matrix (cyclic Jacobi, 32 sweeps).
+fn smallest_eigvec(m: [[f64; 3]; 3]) -> [f64; 3] {
+    let mut a = m;
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..32 {
+        for (p, q) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            if a[p][q].abs() < 1e-300 {
+                continue;
+            }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+            let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+            let t = if theta == 0.0 { 1.0 } else { t };
+            let c = 1.0 / (t * t + 1.0).sqrt();
+            let s = t * c;
+            // A' = J^T A J with J the rotation in plane (p, q)
+            for k in 0..3 {
+                let (akp, akq) = (a[k][p], a[k][q]);
+                a[k][p] = c * akp - s * akq;
+                a[k][q] = s * akp + c * akq;
+            }
+            for k in 0..3 {
+                let (apk, aqk) = (a[p][k], a[q][k]);
+                a[p][k] = c * apk - s * aqk;
+                a[q][k] = s * apk + c * aqk;
+            }
+            for k in 0..3 {
+                let (vkp, vkq) = (v[k][p], v[k][q]);
+                v[k][p] = c * vkp - s * vkq;
+                v[k][q] = s * vkp + c * vkq;
+            }
+        }
+    }
+    let mut best = 0;
+    for k in 1..3 {
+        if a[k][k] < a[best][best] {
+            best = k;
+        }
+    }
+    let e = [v[0][best], v[1][best], v[2][best]];
+    let l = dot(e, e).sqrt();
+    [e[0] / l, e[1] / l, e[2] / l]
+}
+
+/// Solves A x = b by Gaussian elimination with partial pivoting.
+fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> [f64; 3] {
+    for col in 0..3 {
+        let mut piv = col;
+        for r in col + 1..3 {
+            if a[r][col].abs() > a[piv][col].abs() {
+                piv = r;
+            }
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        for r in col + 1..3 {
+            let f = a[r][col] / a[col][col];
+            for c in col..3 {
+                a[r][c] -= f * a[col][c];
+            }
+            b[r] -= f * b[col];
+        }
+    }
+    let mut x = [0.0; 3];
+    for r in (0..3).rev() {
+        let mut s = b[r];
+        for c in r + 1..3 {
+            s -= a[r][c] * x[c];
+        }
+        x[r] = s / a[r][r];
+    }
+    x
+}
+
+/// Triangles of a quad along its shorter diagonal (tie: v0-v2).
+fn split_quad(q: [u32; 4], verts: &[[f64; 3]]) -> [[u32; 3]; 2] {
+    let p = |i: u32| verts[i as usize];
+    let d02 = sub(p(q[2]), p(q[0]));
+    let d13 = sub(p(q[3]), p(q[1]));
+    if dot(d02, d02) <= dot(d13, d13) {
+        [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]
+    } else {
+        [[q[0], q[1], q[3]], [q[1], q[2], q[3]]]
+    }
+}
+
+fn tri_normal(t: [u32; 3], verts: &[[f64; 3]]) -> [f64; 3] {
+    let p = |i: u32| verts[i as usize];
+    cross(sub(p(t[1]), p(t[0])), sub(p(t[2]), p(t[0])))
+}
+
+struct Dc {
+    mesh: LabeledMesh,
+    /// Per triangle: index of the crossing it came from.
+    tri_crossing: Vec<usize>,
+    crossings: Vec<Crossing>,
+    normals: Vec<[f64; 3]>,
+}
+
+fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
+    // crossings, in voxel order (z, y, x) then direction
+    let mut crossings: Vec<Crossing> = Vec::new();
+    let mut cross_at: BTreeMap<([i32; 3], usize), usize> = BTreeMap::new();
+    for z in 0..o.h as i32 {
+        for y in 0..o.d as i32 {
+            for x in 0..o.w as i32 {
+                let l = o.get(x, y, z);
+                if l == 0 {
+                    continue;
+                }
+                for (dir, d) in DIRS.iter().enumerate() {
+                    if o.get(x + d[0], y + d[1], z + d[2]) == 0 {
+                        cross_at.insert(([x, y, z], dir), crossings.len());
+                        crossings.push(Crossing { a: [x, y, z], dir, label: l });
+                    }
+                }
+            }
+        }
+    }
+
+    // quads: one vertex per (cell, surface patch holding the crossing)
+    let mut vert_of: BTreeMap<([i32; 3], u8), u32> = BTreeMap::new();
+    let mut vert_cell: Vec<[i32; 3]> = Vec::new();
+    let mut vert_cross: Vec<Vec<usize>> = Vec::new();
+    let mut quads: Vec<[u32; 4]> = Vec::with_capacity(crossings.len());
+    for (ci, c) in crossings.iter().enumerate() {
+        let k = c.axis();
+        let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+        let d = DIRS[c.dir];
+        let base_k = c.a[k].min(c.a[k] + d[k]);
+        // cyclic order in the (u, v) plane gives normal +k
+        let offs = [(-1, -1), (0, -1), (0, 0), (-1, 0)];
+        let mut q = [0u32; 4];
+        for (n, &(du, dv)) in offs.iter().enumerate() {
+            let mut cell = [0i32; 3];
+            cell[k] = base_k;
+            cell[u] = c.a[u] + du;
+            cell[v] = c.a[v] + dv;
+            let ac = ((c.a[0] - cell[0]) + 2 * (c.a[1] - cell[1]) + 4 * (c.a[2] - cell[2])) as usize;
+            let bc = ac ^ (1 << k);
+            let patch = cell_patches(o, cell)[ac.min(bc) * 8 + ac.max(bc)];
+            debug_assert!(patch != 255);
+            let key = (cell, patch);
+            let vi = match vert_of.get(&key) {
+                Some(&i) => i,
+                None => {
+                    let i = vert_cell.len() as u32;
+                    vert_of.insert(key, i);
+                    vert_cell.push(cell);
+                    vert_cross.push(Vec::new());
+                    i
+                }
+            };
+            vert_cross[vi as usize].push(ci);
+            q[n] = vi;
+        }
+        if d[k] < 0 {
+            q.reverse();
+        }
+        quads.push(q);
+    }
+
+    // adjacency: crossings whose quads share an edge
+    let mut edge_quads: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    for (ci, q) in quads.iter().enumerate() {
+        for n in 0..4 {
+            let (a, b) = (q[n], q[(n + 1) % 4]);
+            edge_quads.entry((a.min(b), a.max(b))).or_default().push(ci);
+        }
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); crossings.len()];
+    for list in edge_quads.values() {
+        for i in 0..list.len() {
+            for j in 0..list.len() {
+                if list[i] != list[j] {
+                    adj[list[i]].push(list[j]);
+                }
+            }
+        }
+    }
+    for a in adj.iter_mut() {
+        a.sort_unstable();
+        a.dedup();
+    }
+
+    // runs and creases
+    let run = |f: usize, t: usize| -> usize {
+        let c = crossings[f];
+        let mut n = 1;
+        for s in [1i32, -1] {
+            let mut m = 1;
+            loop {
+                let mut a = c.a;
+                a[t] += s * m;
+                if cross_at.contains_key(&(a, c.dir)) {
+                    n += 1;
+                    m += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        n
+    };
+    let crease = |f: usize, g: usize| -> bool {
+        let (kf, kg) = (crossings[f].axis(), crossings[g].axis());
+        kf != kg && run(f, kg) >= sp.crease_run && run(g, kf) >= sp.crease_run
+    };
+
+    // normals
+    let mut normals: Vec<[f64; 3]> = Vec::with_capacity(crossings.len());
+    let mut stamp = vec![usize::MAX; crossings.len()];
+    for f in 0..crossings.len() {
+        let mut reached = vec![f];
+        stamp[f] = f;
+        let mut frontier = vec![f];
+        for _ in 0..sp.normal_radius {
+            let mut next = Vec::new();
+            for &x in &frontier {
+                for &y in &adj[x] {
+                    if stamp[y] != f && !crease(x, y) {
+                        stamp[y] = f;
+                        reached.push(y);
+                        next.push(y);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        let n0 = crossings[f].n0();
+        if reached.iter().all(|&g| crossings[g].dir == crossings[f].dir) {
+            normals.push(n0);
+            continue;
+        }
+        let cnt = reached.len() as f64;
+        let mut mean = [0.0; 3];
+        for &g in &reached {
+            let p = crossings[g].p();
+            for k in 0..3 {
+                mean[k] += p[k] / cnt;
+            }
+        }
+        let mut cov = [[0.0; 3]; 3];
+        for &g in &reached {
+            let p = sub(crossings[g].p(), mean);
+            for r in 0..3 {
+                for c in 0..3 {
+                    cov[r][c] += p[r] * p[c];
+                }
+            }
+        }
+        let mut n = smallest_eigvec(cov);
+        if dot(n, n0) < 0.0 {
+            n = [-n[0], -n[1], -n[2]];
+        }
+        normals.push(if dot(n, n0) < 0.3 { n0 } else { n });
+    }
+
+    // vertices
+    let solve_vertex = |vi: usize, clamp: f64| -> [f64; 3] {
+        let list = &vert_cross[vi];
+        let cell = vert_cell[vi];
+        // Deliberate deviation from the brief (controller ruling 2026-12-12): the 0.05
+        // regulariser pulls toward the cell point P = cell + 1, not the mean m of the face
+        // centres. With m, edge and corner vertices of flat runs sink ~0.016 into the solid
+        // (m mixes in face centres of the other axes); P lies exactly on a box's face, edge or
+        // corner, so flat runs stay sharp (box_is_sharp needs 1e-9).
+        let m = [(cell[0] + 1) as f64, (cell[1] + 1) as f64, (cell[2] + 1) as f64];
+        let mut a = [[0.0; 3]; 3];
+        let mut b = [0.0; 3];
+        for &g in list {
+            let n = normals[g];
+            let np = dot(n, crossings[g].p());
+            for r in 0..3 {
+                for c in 0..3 {
+                    a[r][c] += n[r] * n[c];
+                }
+                b[r] += n[r] * np;
+            }
+        }
+        for k in 0..3 {
+            a[k][k] += 0.05;
+            b[k] += 0.05 * m[k];
+        }
+        let x = solve3(a, b);
+        let mut out = [0.0; 3];
+        for k in 0..3 {
+            let pk = (cell[k] + 1) as f64;
+            out[k] = x[k].clamp(pk - clamp, pk + clamp);
+        }
+        out
+    };
+    let mut verts: Vec<[f64; 3]> = (0..vert_cell.len()).map(|vi| solve_vertex(vi, sp.band)).collect();
+
+    // fold guard, twice
+    for _ in 0..2 {
+        let mut bad = vec![false; verts.len()];
+        let mut any = false;
+        for (ci, q) in quads.iter().enumerate() {
+            let n0 = crossings[ci].n0();
+            let tris = split_quad(*q, &verts);
+            if tris.iter().any(|&t| dot(tri_normal(t, &verts), n0) <= 0.0) {
+                for &vi in q {
+                    bad[vi as usize] = true;
+                }
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+        for vi in 0..verts.len() {
+            if bad[vi] {
+                verts[vi] = solve_vertex(vi, 0.5);
+            }
+        }
+    }
+
+    let mut mesh = LabeledMesh { verts, tris: Vec::new(), label: Vec::new() };
+    let mut tri_crossing = Vec::new();
+    for (ci, q) in quads.iter().enumerate() {
+        for t in split_quad(*q, &mesh.verts) {
+            mesh.tris.push(t);
+            mesh.label.push(crossings[ci].label);
+            tri_crossing.push(ci);
+        }
+    }
+    Dc { mesh, tri_crossing, crossings, normals }
+}
+
+/// Dual contouring in voxel units; triangles CCW from outside, one label per triangle.
+pub fn dual_contour(o: &Occ, p: &SmoothParams) -> LabeledMesh {
+    run_dc(o, p).mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::meshcheck;
+
+    fn occ(w: usize, d: usize, h: usize, f: impl Fn(i32, i32, i32) -> u16) -> Occ {
+        let mut label = vec![0u16; w * d * h];
+        for z in 0..h {
+            for y in 0..d {
+                for x in 0..w {
+                    label[x + w * (y + d * z)] = f(x as i32, y as i32, z as i32);
+                }
+            }
+        }
+        Occ { w, d, h, label }
+    }
+
+    fn check(m: &LabeledMesh) -> crate::check::CheckReport {
+        meshcheck(&m.to_mesh(|_, _| [128, 128, 128]))
+    }
+
+    fn unit(n: [f64; 3]) -> [f64; 3] {
+        let l = dot(n, n).sqrt();
+        [n[0] / l, n[1] / l, n[2] / l]
+    }
+
+    fn axis_aligned(n: [f64; 3]) -> bool {
+        let n = unit(n);
+        (0..3).any(|k| (n[k].abs() - 1.0).abs() <= 1e-6)
+    }
+
+    fn sphere() -> Occ {
+        occ(16, 16, 16, |x, y, z| {
+            let c = |v: i32| v as f64 + 0.5 - 8.0;
+            (c(x) * c(x) + c(y) * c(y) + c(z) * c(z) <= 36.0) as u16
+        })
+    }
+
+    #[test]
+    fn box_is_sharp() {
+        let o = occ(12, 12, 12, |x, y, z| ((1..11).contains(&x) && (1..11).contains(&y) && (1..11).contains(&z)) as u16);
+        let m = dual_contour(&o, &SmoothParams::for_scale(1, 0.5));
+        let r = check(&m);
+        assert_eq!((r.open_edges, r.nonmanifold_edges, r.pieces), (0, 0, 1), "{r:?}");
+        for v in &m.verts {
+            assert!(v.iter().all(|&c| (1.0 - 1e-9..=11.0 + 1e-9).contains(&c)), "{v:?} outside");
+            assert!(
+                v.iter().any(|&c| (c - 1.0).abs() <= 1e-9 || (c - 11.0).abs() <= 1e-9),
+                "{v:?} off the surface"
+            );
+        }
+        for corner in 0..8 {
+            let want = [1.0 + 10.0 * (corner & 1) as f64, 1.0 + 10.0 * ((corner >> 1) & 1) as f64, 1.0 + 10.0 * ((corner >> 2) & 1) as f64];
+            assert!(
+                m.verts.iter().any(|v| (0..3).all(|k| (v[k] - want[k]).abs() <= 1e-9)),
+                "corner {want:?} missing"
+            );
+        }
+    }
+
+    #[test]
+    fn single_voxel() {
+        let o = occ(1, 1, 1, |_, _, _| 1);
+        let r = check(&dual_contour(&o, &SmoothParams::for_scale(1, 0.5)));
+        assert_eq!((r.open_edges, r.nonmanifold_edges, r.pieces), (0, 0, 1), "{r:?}");
+    }
+
+    #[test]
+    fn sphere_is_smooth() {
+        let o = sphere();
+        let m = dual_contour(&o, &SmoothParams::for_scale(1, 0.5));
+        let r = check(&m);
+        assert_eq!((r.open_edges, r.nonmanifold_edges), (0, 0), "{r:?}");
+        for v in &m.verts {
+            assert!(in_band(&o, *v, 0.5), "{v:?} out of band");
+            let d = dot(sub(*v, [8.0; 3]), sub(*v, [8.0; 3])).sqrt();
+            assert!((5.0..=7.0).contains(&d), "{v:?} at distance {d}");
+        }
+        let flat = m.tris.iter().filter(|t| axis_aligned(tri_normal(**t, &m.verts))).count();
+        assert!(flat * 5 < m.tris.len(), "{flat} of {} axis-aligned", m.tris.len());
+    }
+
+    #[test]
+    fn stair_is_smoothed() {
+        let o = occ(8, 8, 8, |x, _, z| (z <= x) as u16);
+        let dc = run_dc(&o, &SmoothParams::for_scale(1, 0.5));
+        let m = &dc.mesh;
+        let r = check(m);
+        assert_eq!((r.open_edges, r.nonmanifold_edges), (0, 0), "{r:?}");
+        let (mut slope, mut flat) = (0, 0);
+        for (ti, t) in m.tris.iter().enumerate() {
+            let c = dc.crossings[dc.tri_crossing[ti]];
+            let n = tri_normal(*t, &m.verts);
+            assert!(dot(n, c.n0()) > 0.0, "triangle {ti} faces against its crossing");
+            // sloped part: step tops (+z) and risers (-x) away from the ends and the sides
+            let on_slope = (c.dir == 4 || c.dir == 1) && (2..6).contains(&c.a[0]) && (2..6).contains(&c.a[1]);
+            if on_slope {
+                slope += 1;
+                if axis_aligned(n) {
+                    flat += 1;
+                }
+            }
+        }
+        assert!(slope > 0);
+        assert!(flat * 5 < slope, "{flat} of {slope} slope triangles axis-aligned");
+    }
+
+    #[test]
+    fn pinches_stay_manifold() {
+        let p = SmoothParams::for_scale(1, 0.5);
+        let edge = occ(2, 2, 1, |x, y, _| (x == y) as u16);
+        let corner = occ(2, 2, 2, |x, y, z| ((x, y, z) == (0, 0, 0) || (x, y, z) == (1, 1, 1)) as u16);
+        for o in [edge, corner] {
+            let r = check(&dual_contour(&o, &p));
+            assert_eq!((r.open_edges, r.nonmanifold_edges, r.pieces), (0, 0, 2), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn labels_follow_parts() {
+        let o = occ(4, 2, 2, |x, _, _| if x < 2 { 1 } else { 2 });
+        let m = dual_contour(&o, &SmoothParams::for_scale(1, 0.5));
+        assert!(m.label.contains(&1) && m.label.contains(&2));
+        for (t, &l) in m.tris.iter().zip(&m.label) {
+            let cx = t.iter().map(|&i| m.verts[i as usize][0]).sum::<f64>() / 3.0;
+            if cx < 1.99 {
+                assert_eq!(l, 1, "centroid x {cx}");
+            }
+            if cx > 2.01 {
+                assert_eq!(l, 2, "centroid x {cx}");
+            }
+        }
+    }
+
+    #[test]
+    fn dc_deterministic() {
+        let p = SmoothParams::for_scale(1, 0.5);
+        let a = dual_contour(&sphere(), &p);
+        let b = dual_contour(&sphere(), &p);
+        assert_eq!(a.verts, b.verts);
+        assert_eq!(a.tris, b.tris);
+    }
+
+    #[test]
+    fn hole_diagonal_layer_manifold() {
+        // full layers at z = 0 and z = 2, the middle layer only a diagonal pair (both diagonals)
+        let p = SmoothParams::for_scale(1, 0.5);
+        for diag in [0, 1] {
+            let o = occ(2, 2, 3, |x, y, z| (z != 1 || (x == y) == (diag == 0)) as u16);
+            let r = check(&dual_contour(&o, &p));
+            assert_eq!((r.open_edges, r.nonmanifold_edges), (0, 0), "diag {diag}: {r:?}");
+        }
+    }
+
+    fn assert_manifold(o: &Occ, what: &str) {
+        let r = check(&dual_contour(o, &SmoothParams::for_scale(1, 0.5)));
+        assert_eq!((r.open_edges, r.nonmanifold_edges), (0, 0), "{what}: {r:?}");
+    }
+
+    #[test]
+    fn all_small_configs_manifold() {
+        // every 2x2x2 occupancy in a 4x4x4 grid, every 2x2x3 occupancy in a 4x4x5 grid (offset 1)
+        for bits in 0u32..256 {
+            let o = occ(4, 4, 4, |x, y, z| {
+                let inside = (1..3).contains(&x) && (1..3).contains(&y) && (1..3).contains(&z);
+                (inside && bits >> ((x - 1) + 2 * (y - 1) + 4 * (z - 1)) & 1 == 1) as u16
+            });
+            assert_manifold(&o, &format!("2x2x2 {bits:#010b}"));
+        }
+        for bits in 0u32..4096 {
+            let o = occ(4, 4, 5, |x, y, z| {
+                let inside = (1..3).contains(&x) && (1..3).contains(&y) && (1..4).contains(&z);
+                (inside && bits >> ((x - 1) + 2 * (y - 1) + 4 * (z - 1)) & 1 == 1) as u16
+            });
+            assert_manifold(&o, &format!("2x2x3 {bits:#014b}"));
+        }
+    }
+
+    #[test]
+    fn random_grids_manifold() {
+        // beyond the brief: noise grids mix every cell and face configuration
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        for seed in 0..300 {
+            let n = 7 * 7 * 7;
+            let mut label = vec![0u16; n];
+            for l in label.iter_mut() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *l = ((s >> 33) % 100 < 45 + (seed % 3) * 5) as u16;
+            }
+            let o = Occ { w: 7, d: 7, h: 7, label };
+            assert_manifold(&o, &format!("seed {seed}"));
+        }
+    }
+}

@@ -16,6 +16,32 @@ pub struct Mesh {
     index: BTreeMap<([i64; 3], u32), u32>,
 }
 
+/// Triangle mesh with one label per triangle, CCW from outside.
+#[derive(Debug, Clone, Default)]
+pub struct LabeledMesh {
+    pub verts: Vec<[f64; 3]>,
+    pub tris: Vec<[u32; 3]>,
+    pub label: Vec<u16>,
+}
+
+impl LabeledMesh {
+    /// One face per triangle, colour from label + centroid; vertices copied 1:1, no welding.
+    pub fn to_mesh(&self, colour: impl Fn(u16, [f64; 3]) -> [u8; 3]) -> Mesh {
+        let mut m = Mesh::default();
+        m.verts = self.verts.clone();
+        for (t, &l) in self.tris.iter().zip(&self.label) {
+            let mut c = [0.0; 3];
+            for &i in t {
+                for k in 0..3 {
+                    c[k] += self.verts[i as usize][k] / 3.0;
+                }
+            }
+            m.faces.push(Face { v: t.to_vec(), colour: colour(l, c) });
+        }
+        m
+    }
+}
+
 const SCALE: f64 = 1024.0;
 const EPS: f64 = 1e-9;
 
