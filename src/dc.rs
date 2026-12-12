@@ -306,6 +306,52 @@ fn tri_normal(t: [u32; 3], verts: &[[f64; 3]]) -> [f64; 3] {
     cross(sub(p(t[1]), p(t[0])), sub(p(t[2]), p(t[0])))
 }
 
+/// Smallest per-axis gap kept between distinct vertices: twice Mesh's 1/1024 weld step.
+const MIN_SEP: f64 = 1.0 / 512.0;
+/// How far a too-close vertex moves toward its cell point.
+const NEAR_STEP: f64 = 1.0 / 128.0;
+
+/// Moves one vertex of every pair closer than MIN_SEP on every axis NEAR_STEP toward its own cell
+/// point (the one farther from its point). Pairs are found by a sweep in x order (ties by index),
+/// so the result is deterministic. Returns whether anything moved.
+fn separate_close(verts: &mut [[f64; 3]], vert_cell: &[[i32; 3]]) -> bool {
+    let mut order: Vec<usize> = (0..verts.len()).collect();
+    order.sort_by(|&a, &b| verts[a][0].total_cmp(&verts[b][0]).then(a.cmp(&b)));
+    let mut pairs = Vec::new();
+    for (n, &i) in order.iter().enumerate() {
+        for &j in &order[n + 1..] {
+            if verts[j][0] - verts[i][0] >= MIN_SEP {
+                break;
+            }
+            if (0..3).all(|k| (verts[i][k] - verts[j][k]).abs() < MIN_SEP) {
+                pairs.push((i.min(j), i.max(j)));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let mut moved = false;
+    for (i, j) in pairs {
+        if !(0..3).all(|k| (verts[i][k] - verts[j][k]).abs() < MIN_SEP) {
+            continue;
+        }
+        let to_p = |v: usize, verts: &[[f64; 3]]| -> [f64; 3] {
+            let c = vert_cell[v];
+            sub([(c[0] + 1) as f64, (c[1] + 1) as f64, (c[2] + 1) as f64], verts[v])
+        };
+        let (di, dj) = (to_p(i, verts), to_p(j, verts));
+        let (v, d) = if dot(dj, dj) >= dot(di, di) { (j, dj) } else { (i, di) };
+        let l = dot(d, d).sqrt();
+        if l <= NEAR_STEP {
+            continue; // both already at their cell points: only same-cell pinch vertices
+        }
+        for k in 0..3 {
+            verts[v][k] += NEAR_STEP * d[k] / l;
+        }
+        moved = true;
+    }
+    moved
+}
+
 struct Dc {
     mesh: LabeledMesh,
     /// Per triangle: index of the crossing it came from.
@@ -339,6 +385,7 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
     let mut vert_cell: Vec<[i32; 3]> = Vec::new();
     let mut vert_cross: Vec<Vec<usize>> = Vec::new();
     let mut quads: Vec<[u32; 4]> = Vec::with_capacity(crossings.len());
+    let mut patch_cache: BTreeMap<[i32; 3], [u8; 64]> = BTreeMap::new();
     for (ci, c) in crossings.iter().enumerate() {
         let k = c.axis();
         let (u, v) = ((k + 1) % 3, (k + 2) % 3);
@@ -354,7 +401,8 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
             cell[v] = c.a[v] + dv;
             let ac = ((c.a[0] - cell[0]) + 2 * (c.a[1] - cell[1]) + 4 * (c.a[2] - cell[2])) as usize;
             let bc = ac ^ (1 << k);
-            let patch = cell_patches(o, cell)[ac.min(bc) * 8 + ac.max(bc)];
+            let patches = patch_cache.entry(cell).or_insert_with(|| cell_patches(o, cell));
+            let patch = patches[ac.min(bc) * 8 + ac.max(bc)];
             debug_assert!(patch != 255);
             let key = (cell, patch);
             let vi = match vert_of.get(&key) {
@@ -399,28 +447,37 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
         a.dedup();
     }
 
-    // runs and creases
-    let run = |f: usize, t: usize| -> usize {
-        let c = crossings[f];
-        let mut n = 1;
-        for s in [1i32, -1] {
-            let mut m = 1;
+    // runs and creases; runs[f][t] = length of the line of same-direction crossings through f
+    // along axis t, found once per line from its first crossing
+    let mut runs: Vec<[usize; 3]> = vec![[0; 3]; crossings.len()];
+    for t in 0..3 {
+        for f in 0..crossings.len() {
+            let c = crossings[f];
+            if t == c.axis() {
+                continue;
+            }
+            let mut prev = c.a;
+            prev[t] -= 1;
+            if cross_at.contains_key(&(prev, c.dir)) {
+                continue;
+            }
+            let mut line = vec![f];
+            let mut a = c.a;
             loop {
-                let mut a = c.a;
-                a[t] += s * m;
-                if cross_at.contains_key(&(a, c.dir)) {
-                    n += 1;
-                    m += 1;
-                } else {
-                    break;
+                a[t] += 1;
+                match cross_at.get(&(a, c.dir)) {
+                    Some(&g) => line.push(g),
+                    None => break,
                 }
             }
+            for &g in &line {
+                runs[g][t] = line.len();
+            }
         }
-        n
-    };
+    }
     let crease = |f: usize, g: usize| -> bool {
         let (kf, kg) = (crossings[f].axis(), crossings[g].axis());
-        kf != kg && run(f, kg) >= sp.crease_run && run(g, kf) >= sp.crease_run
+        kf != kg && runs[f][kg] >= sp.crease_run && runs[g][kf] >= sp.crease_run
     };
 
     // normals
@@ -482,6 +539,46 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
         *per_cell.entry(*cell).or_insert(0) += 1;
     }
     let shared: Vec<bool> = vert_cell.iter().map(|c| per_cell[c] > 1).collect();
+    // Separation direction of a vertex in a multi-vertex cell: its patch mean (mean of its
+    // crossings' face centres) minus the mean of all that cell's patch means. The vertices of
+    // one cell are pushed apart along these, so even symmetric pinches separate (two patches
+    // get exactly opposite directions).
+    let patch_mean: Vec<[f64; 3]> = vert_cross
+        .iter()
+        .map(|list| {
+            let mut c = [0.0; 3];
+            for &g in list {
+                let p = crossings[g].p();
+                for k in 0..3 {
+                    c[k] += p[k] / list.len() as f64;
+                }
+            }
+            c
+        })
+        .collect();
+    let mut cell_sum: BTreeMap<[i32; 3], [f64; 3]> = BTreeMap::new();
+    for (vi, cell) in vert_cell.iter().enumerate() {
+        let e = cell_sum.entry(*cell).or_insert([0.0; 3]);
+        for k in 0..3 {
+            e[k] += patch_mean[vi][k];
+        }
+    }
+    let sep_dir: Vec<[f64; 3]> = (0..vert_cell.len())
+        .map(|vi| {
+            let cell = vert_cell[vi];
+            if !shared[vi] {
+                return [0.0; 3];
+            }
+            let n = per_cell[&cell] as f64;
+            let cm = cell_sum[&cell];
+            let mut d = [0.0; 3];
+            for k in 0..3 {
+                d[k] = patch_mean[vi][k] - cm[k] / n;
+            }
+            let l = dot(d, d).sqrt();
+            if l > 1e-12 { [d[0] / l, d[1] / l, d[2] / l] } else { [0.0; 3] }
+        })
+        .collect();
     let solve_vertex = |vi: usize, clamp: f64| -> [f64; 3] {
         let list = &vert_cross[vi];
         let cell = vert_cell[vi];
@@ -513,8 +610,9 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
         // * The clamp box is P +- (clamp - SEP_CLAMP): at band 0.5 the boxes of neighbouring
         //   cells no longer touch, so two vertices can't both land on their shared corner.
         // * A vertex of a cell that holds several vertices (pinch split) is clamped SEP_PATCH
-        //   tighter and then moved SEP_PATCH toward its own patch (the mean of its crossings'
-        //   face centres), so the cell's vertices separate instead of all sitting at the pinch.
+        //   tighter and then moved SEP_PATCH along its `sep_dir` (fix round 2: away from the
+        //   cell's other patches), so the cell's vertices separate instead of all sitting at
+        //   the pinch.
         // P itself is never moved for a single-vertex cell, so the box corners stay exact.
         let tight = if shared[vi] { SEP_CLAMP + SEP_PATCH } else { SEP_CLAMP };
         let mut out = [0.0; 3];
@@ -522,48 +620,83 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
             let pk = (cell[k] + 1) as f64;
             out[k] = x[k].clamp(pk - (clamp - tight), pk + (clamp - tight));
         }
-        if shared[vi] {
-            let mut c = [0.0; 3];
-            for &g in list {
-                let p = crossings[g].p();
-                for k in 0..3 {
-                    c[k] += p[k] / list.len() as f64;
-                }
-            }
-            let d = sub(c, m);
-            let l = dot(d, d).sqrt();
-            if l > 1e-12 {
-                for k in 0..3 {
-                    out[k] += SEP_PATCH * d[k] / l;
-                }
-            }
+        for k in 0..3 {
+            out[k] += SEP_PATCH * sep_dir[vi][k];
         }
         out
     };
-    let mut verts: Vec<[f64; 3]> = (0..vert_cell.len()).map(|vi| solve_vertex(vi, sp.band)).collect();
-
-    // fold guard, twice
-    for _ in 0..2 {
-        let mut bad = vec![false; verts.len()];
-        let mut any = false;
+    // Fallback position: the cell point P (plus the same pinch separation). A quad whose four
+    // vertices all sit there is the flat unit square of its voxel face, facing n0.
+    let fallback = |vi: usize| -> [f64; 3] {
+        let cell = vert_cell[vi];
+        let mut out = [0.0; 3];
+        for k in 0..3 {
+            out[k] = (cell[k] + 1) as f64 + SEP_PATCH * sep_dir[vi][k];
+        }
+        out
+    };
+    let folded = |verts: &[[f64; 3]]| -> Vec<usize> {
+        let mut bad = Vec::new();
         for (ci, q) in quads.iter().enumerate() {
             let n0 = crossings[ci].n0();
-            let tris = split_quad(*q, &verts);
-            if tris.iter().any(|&t| dot(tri_normal(t, &verts), n0) <= 0.0) {
-                for &vi in q {
-                    bad[vi as usize] = true;
-                }
-                any = true;
+            let tris = split_quad(*q, verts);
+            if tris.iter().any(|&t| dot(tri_normal(t, verts), n0) <= 0.0) {
+                bad.push(ci);
             }
         }
-        if !any {
+        bad
+    };
+    let mut verts: Vec<[f64; 3]> = (0..vert_cell.len()).map(|vi| solve_vertex(vi, sp.band)).collect();
+
+    // fold guard, twice (the brief's): re-solve the vertices of folded quads with clamp 0.5
+    for _ in 0..2 {
+        let bad = folded(&verts);
+        if bad.is_empty() {
             break;
         }
+        let mut redo = vec![false; verts.len()];
+        for ci in bad {
+            for &vi in &quads[ci] {
+                redo[vi as usize] = true;
+            }
+        }
         for vi in 0..verts.len() {
-            if bad[vi] {
+            if redo[vi] {
                 verts[vi] = solve_vertex(vi, 0.5);
             }
         }
+    }
+    // Beyond the brief (fix round 2): quads still folded after the guard move their vertices to
+    // the fallback point, repeated until none is folded. A quad with all four vertices at their
+    // fallback points is never folded, and every round moves at least one more vertex there, so
+    // this ends within verts.len() rounds.
+    let mut at_fallback = vec![false; verts.len()];
+    let unfold = |verts: &mut Vec<[f64; 3]>, at_fallback: &mut Vec<bool>| {
+        for _ in 0..=verts.len() {
+            let bad = folded(verts);
+            if bad.is_empty() {
+                break;
+            }
+            for ci in bad {
+                for &vi in &quads[ci] {
+                    if !at_fallback[vi as usize] {
+                        at_fallback[vi as usize] = true;
+                        verts[vi as usize] = fallback(vi as usize);
+                    }
+                }
+            }
+        }
+    };
+    unfold(&mut verts, &mut at_fallback);
+    // Beyond the brief (fix round 2): when band > 0.5 the clamp boxes of neighbouring cells
+    // overlap, so two vertices can still land within the weld step. Of each pair closer than
+    // MIN_SEP on every axis, the one farther from its own cell point P moves NEAR_STEP toward
+    // it (P is inside its clamp box, so it stays there); then folds are fixed again.
+    for _ in 0..3 {
+        if !separate_close(&mut verts, &vert_cell) {
+            break;
+        }
+        unfold(&mut verts, &mut at_fallback);
     }
 
     let mut mesh = LabeledMesh { verts, tris: Vec::new(), label: Vec::new() };
@@ -787,7 +920,7 @@ mod tests {
     }
 
     /// Problems a position weld (step 1/1024, as Mesh's weld key) or shading would hit:
-    /// two distinct vertices within 1/1024 on every axis, or a triangle with area < 1e-9.
+    /// two distinct vertices closer than 1/512 on every axis, or a triangle with area < 1e-9.
     fn degenerate(m: &LabeledMesh) -> Vec<String> {
         let mut bad = Vec::new();
         for (ti, t) in m.tris.iter().enumerate() {
@@ -799,7 +932,7 @@ mod tests {
         }
         let mut order: Vec<usize> = (0..m.verts.len()).collect();
         order.sort_by(|&a, &b| m.verts[a][0].total_cmp(&m.verts[b][0]));
-        let step = 1.0 / 1024.0;
+        let step = 1.0 / 512.0;
         for (n, &i) in order.iter().enumerate() {
             for &j in &order[n + 1..] {
                 if m.verts[j][0] - m.verts[i][0] >= step {
@@ -813,26 +946,95 @@ mod tests {
         bad
     }
 
+    /// Cases at one scale (beyond the brief's scale-1 shapes): the r = 6*scale sphere, the stair
+    /// and a 2-voxel-thick diagonal blade upscaled into scale^3 blocks, and 7^3 noise grids both
+    /// raw and upscaled (sprite-like blocks).
+    fn scaled_cases(scale: usize, seeds: u64) -> Vec<(String, Occ)> {
+        let sc = scale as i32;
+        let r = 6.0 * scale as f64;
+        let n = (2.0 * r) as usize + 4;
+        let c0 = n as f64 / 2.0;
+        let mut out: Vec<(String, Occ)> = vec![
+            (
+                format!("sphere x{scale}"),
+                occ(n, n, n, |x, y, z| {
+                    let c = |v: i32| v as f64 + 0.5 - c0;
+                    (c(x) * c(x) + c(y) * c(y) + c(z) * c(z) <= r * r) as u16
+                }),
+            ),
+            (format!("stair x{scale}"), occ(8 * scale, 8 * scale, 8 * scale, |x, _, z| (z / sc <= x / sc) as u16)),
+            (
+                format!("blade x{scale}"),
+                occ(20 * scale, 4 * scale, 20 * scale, |x, y, z| {
+                    let (x, y, z) = (x / sc, y / sc, z / sc);
+                    ((1..3).contains(&y) && (x - z).abs() <= 2 && x > 0 && x < 19 && z > 0) as u16
+                }),
+            ),
+        ];
+        let mut s: u64 = 0x1234_5678_9abc_def1;
+        for seed in 0..seeds {
+            let mut label = vec![0u16; 7 * 7 * 7];
+            for l in label.iter_mut() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *l = ((s >> 33) % 100 < 30 + (seed % 5) * 10) as u16;
+            }
+            let small = Occ { w: 7, d: 7, h: 7, label };
+            let up = occ(7 * scale, 7 * scale, 7 * scale, |x, y, z| small.get(x / sc, y / sc, z / sc));
+            out.push((format!("rand {seed} x{scale}"), small));
+            out.push((format!("randup {seed} x{scale}"), up));
+        }
+        out
+    }
+
+    /// (scale, cases) for the scale 1, 2, 4 checks.
+    fn all_scales() -> Vec<(usize, Vec<(String, Occ)>)> {
+        vec![(1, scaled_cases(1, 40)), (2, scaled_cases(2, 40)), (4, scaled_cases(4, 40))]
+    }
+
     #[test]
     fn no_degenerate_or_coincident() {
-        let p = SmoothParams::for_scale(1, 0.5);
-        let mut cases: Vec<(String, Occ)> = vec![
-            ("sphere".into(), sphere()),
-            ("stair".into(), occ(8, 8, 8, |x, _, z| (z <= x) as u16)),
+        let mut runs: Vec<(usize, Vec<(String, Occ)>)> = all_scales();
+        let mut s1: Vec<(String, Occ)> = vec![
             (
                 "box".into(),
                 occ(12, 12, 12, |x, y, z| ((1..11).contains(&x) && (1..11).contains(&y) && (1..11).contains(&z)) as u16),
             ),
         ];
-        cases.extend(small_configs());
-        cases.extend(random_grids());
-        let mut failed = Vec::new();
-        for (what, o) in &cases {
-            let bad = degenerate(&dual_contour(o, &p));
-            if !bad.is_empty() {
-                failed.push(format!("{what}: {} problems, first {}", bad.len(), bad[0]));
+        s1.extend(small_configs());
+        s1.extend(random_grids());
+        runs.push((1, s1));
+        let (mut failed, mut total) = (Vec::new(), 0);
+        for (scale, cases) in &runs {
+            let p = SmoothParams::for_scale(*scale, 0.5);
+            for (what, o) in cases {
+                total += 1;
+                let bad = degenerate(&dual_contour(o, &p));
+                if !bad.is_empty() {
+                    failed.push(format!("scale {scale} {what}: {} problems, first {}", bad.len(), bad[0]));
+                }
             }
         }
-        assert!(failed.is_empty(), "{} of {} cases fail:\n{}", failed.len(), cases.len(), failed[..failed.len().min(20)].join("\n"));
+        assert!(failed.is_empty(), "{} of {total} cases fail:\n{}", failed.len(), failed[..failed.len().min(20)].join("\n"));
+    }
+
+    #[test]
+    fn no_folded_triangles() {
+        let (mut failed, mut total) = (Vec::new(), 0);
+        for (scale, cases) in all_scales() {
+            let p = SmoothParams::for_scale(scale, 0.5);
+            for (what, o) in &cases {
+                total += 1;
+                let dc = run_dc(o, &p);
+                let m = &dc.mesh;
+                let flips = (0..m.tris.len())
+                    .filter(|&ti| dot(tri_normal(m.tris[ti], &m.verts), dc.crossings[dc.tri_crossing[ti]].n0()) <= 0.0)
+                    .count();
+                let r = check(m);
+                if flips > 0 || r.open_edges + r.nonmanifold_edges > 0 {
+                    failed.push(format!("scale {scale} {what}: {flips} folded, {r:?}"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{} of {total} cases fail:\n{}", failed.len(), failed[..failed.len().min(20)].join("\n"));
     }
 }
