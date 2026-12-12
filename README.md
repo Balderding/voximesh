@@ -34,3 +34,8 @@ Rust (target `x86_64-pc-windows-gnu`), standard library only, no crates.io depen
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
+
+## Build
+
+Run `build.cmd` (release build, 4 jobs). The exe is `target/x86_64-pc-windows-gnu/release/voximesh.exe`.
+`test.cmd` runs the tests. Tested with stable 1.99.1; MinGW gcc is the linker. No dependencies.
