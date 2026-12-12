@@ -3,3 +3,4 @@ work/
 graphify-out/
 docs/superpowers/
 *.local.md
+.superpowers/
