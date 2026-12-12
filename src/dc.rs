@@ -35,9 +35,8 @@ impl SmoothParams {
     }
 }
 
-/// True when the cube `[q - band, q + band]` overlaps (with positive volume) at least one filled
-/// and one empty voxel; outside the grid counts as empty.
-pub fn in_band(o: &Occ, q: [f64; 3], band: f64) -> bool {
+/// Inclusive range of the voxels the open cube (q - band, q + band) overlaps with positive volume.
+fn band_window(q: [f64; 3], band: f64) -> ([i32; 3], [i32; 3]) {
     let mut lo = [0i32; 3];
     let mut hi = [0i32; 3];
     for k in 0..3 {
@@ -51,6 +50,14 @@ pub fn in_band(o: &Occ, q: [f64; 3], band: f64) -> bool {
             hi[k] -= 1;
         }
     }
+    (lo, hi)
+}
+
+/// True when the cube `[q - band, q + band]` overlaps (with positive volume) at least one filled
+/// and one empty voxel; outside the grid counts as empty. Reference scan; `BandField` gives the
+/// same answers in O(1) per call.
+pub fn in_band(o: &Occ, q: [f64; 3], band: f64) -> bool {
+    let (lo, hi) = band_window(q, band);
     let (mut filled, mut empty) = (false, false);
     for z in lo[2]..=hi[2] {
         for y in lo[1]..=hi[1] {
@@ -69,10 +76,96 @@ pub fn in_band(o: &Occ, q: [f64; 3], band: f64) -> bool {
     false
 }
 
-/// Outward direction of the solid near `q`: minus the sum of (voxel centre - q) over the filled
-/// voxels whose centres lie within radius + 0.5 of q on every axis (a (2*radius+1)^3-ish window,
-/// symmetric about q), normalised. None where that sum is ~0 (no direction).
-pub fn outward(o: &Occ, q: [f64; 3], radius: usize) -> Option<[f64; 3]> {
+/// 3D prefix sums over a grid: per corner (x, y, z) the sums of `f` over voxels below it.
+struct SummedVolume<const N: usize> {
+    dims: [usize; 3],
+    table: Vec<[i64; N]>,
+}
+
+impl<const N: usize> SummedVolume<N> {
+    fn new(o: &Occ, f: impl Fn(usize, usize, usize, u16) -> [i64; N]) -> Self {
+        let (w, d, h) = (o.w, o.d, o.h);
+        let at = |x: usize, y: usize, z: usize| x + (w + 1) * (y + (d + 1) * z);
+        let mut table = vec![[0i64; N]; (w + 1) * (d + 1) * (h + 1)];
+        for z in 1..=h {
+            for y in 1..=d {
+                for x in 1..=w {
+                    let own = f(x - 1, y - 1, z - 1, o.label[(x - 1) + w * ((y - 1) + d * (z - 1))]);
+                    let mut v = [0i64; N];
+                    for k in 0..N {
+                        v[k] = own[k] + table[at(x - 1, y, z)][k] + table[at(x, y - 1, z)][k] + table[at(x, y, z - 1)][k]
+                            - table[at(x - 1, y - 1, z)][k]
+                            - table[at(x - 1, y, z - 1)][k]
+                            - table[at(x, y - 1, z - 1)][k]
+                            + table[at(x - 1, y - 1, z - 1)][k];
+                    }
+                    table[at(x, y, z)] = v;
+                }
+            }
+        }
+        SummedVolume { dims: [w, d, h], table }
+    }
+
+    /// Sums over the inclusive voxel range lo..=hi clipped to the grid (outside adds nothing).
+    fn sum(&self, lo: [i32; 3], hi: [i32; 3]) -> [i64; N] {
+        let mut a = [0usize; 3];
+        let mut b = [0usize; 3];
+        for k in 0..3 {
+            let dim = self.dims[k] as i64;
+            a[k] = (lo[k] as i64).clamp(0, dim) as usize;
+            b[k] = (hi[k] as i64 + 1).clamp(0, dim) as usize;
+            if a[k] >= b[k] {
+                return [0; N];
+            }
+        }
+        let (w, d) = (self.dims[0], self.dims[1]);
+        let t = |x: usize, y: usize, z: usize| self.table[x + (w + 1) * (y + (d + 1) * z)];
+        let mut v = [0i64; N];
+        for (corner, sign) in [
+            ([b[0], b[1], b[2]], 1),
+            ([a[0], b[1], b[2]], -1),
+            ([b[0], a[1], b[2]], -1),
+            ([b[0], b[1], a[2]], -1),
+            ([a[0], a[1], b[2]], 1),
+            ([a[0], b[1], a[2]], 1),
+            ([b[0], a[1], a[2]], 1),
+            ([a[0], a[1], a[2]], -1),
+        ] {
+            let c = t(corner[0], corner[1], corner[2]);
+            for k in 0..N {
+                v[k] += sign * c[k];
+            }
+        }
+        v
+    }
+}
+
+/// `in_band` for one grid and band from a summed-volume table: O(1) per call, identical
+/// answers (in band = the window holds some filled voxels but is not all filled).
+pub struct BandField {
+    band: f64,
+    sv: SummedVolume<1>,
+}
+
+impl BandField {
+    pub fn new(o: &Occ, band: f64) -> BandField {
+        BandField { band, sv: SummedVolume::new(o, |_, _, _, l| [(l != 0) as i64]) }
+    }
+
+    pub fn get(&self, q: [f64; 3]) -> bool {
+        let (lo, hi) = band_window(q, self.band);
+        if (0..3).any(|k| lo[k] > hi[k]) {
+            return false;
+        }
+        let volume: i64 = (0..3).map(|k| (hi[k] - lo[k] + 1) as i64).product();
+        let filled = self.sv.sum(lo, hi)[0];
+        filled > 0 && filled < volume
+    }
+}
+
+/// Inclusive voxel window of `outward`: voxels whose centres lie within radius + 0.5 of q on
+/// every axis.
+fn outward_window(q: [f64; 3], radius: usize) -> ([i32; 3], [i32; 3]) {
     let r = radius as f64 + 0.5;
     let mut lo = [0i32; 3];
     let mut hi = [0i32; 3];
@@ -81,20 +174,61 @@ pub fn outward(o: &Occ, q: [f64; 3], radius: usize) -> Option<[f64; 3]> {
         lo[k] = (q[k] - r - 0.5).ceil() as i32;
         hi[k] = (q[k] + r - 0.5).floor() as i32;
     }
-    let mut g = [0.0; 3];
+    (lo, hi)
+}
+
+/// Direction from the filled voxel count n and the sums s of their integer coordinates in the
+/// window: minus the sum of (voxel centre - q), normalised; None when ~0.
+fn outward_from_sums(n: i64, s: [i64; 3], q: [f64; 3]) -> Option<[f64; 3]> {
+    let nf = n as f64;
+    let g = [0, 1, 2].map(|k| s[k] as f64 + 0.5 * nf - q[k] * nf);
+    let l = dot(g, g).sqrt();
+    if l < 1e-6 { None } else { Some([-g[0] / l, -g[1] / l, -g[2] / l]) }
+}
+
+/// Outward direction of the solid near `q`: minus the sum of (voxel centre - q) over the filled
+/// voxels whose centres lie within radius + 0.5 of q on every axis (a (2*radius+1)^3-ish window,
+/// symmetric about q), normalised. None where that sum is ~0 (no direction). Reference scan;
+/// `OutwardField` gives the same values in O(1) per call.
+pub fn outward(o: &Occ, q: [f64; 3], radius: usize) -> Option<[f64; 3]> {
+    let (lo, hi) = outward_window(q, radius);
+    let (mut n, mut s) = (0i64, [0i64; 3]);
     for z in lo[2]..=hi[2] {
         for y in lo[1]..=hi[1] {
             for x in lo[0]..=hi[0] {
                 if o.get(x, y, z) != 0 {
-                    g[0] += x as f64 + 0.5 - q[0];
-                    g[1] += y as f64 + 0.5 - q[1];
-                    g[2] += z as f64 + 0.5 - q[2];
+                    n += 1;
+                    s[0] += x as i64;
+                    s[1] += y as i64;
+                    s[2] += z as i64;
                 }
             }
         }
     }
-    let l = dot(g, g).sqrt();
-    if l < 1e-6 { None } else { Some([-g[0] / l, -g[1] / l, -g[2] / l]) }
+    outward_from_sums(n, s, q)
+}
+
+/// `outward` for one grid and radius from a summed-volume table (3D prefix sums of the filled
+/// count and of x, y, z over filled voxels): O(1) per call, identical results (integer sums).
+pub struct OutwardField {
+    radius: usize,
+    sv: SummedVolume<4>,
+}
+
+impl OutwardField {
+    pub fn new(o: &Occ, radius: usize) -> OutwardField {
+        let sv = SummedVolume::new(o, |x, y, z, l| {
+            let f = (l != 0) as i64;
+            [f, f * x as i64, f * y as i64, f * z as i64]
+        });
+        OutwardField { radius, sv }
+    }
+
+    pub fn get(&self, q: [f64; 3]) -> Option<[f64; 3]> {
+        let (lo, hi) = outward_window(q, self.radius);
+        let v = self.sv.sum(lo, hi);
+        outward_from_sums(v[0], [v[1], v[2], v[3]], q)
+    }
 }
 
 /// The vertex clamp box is shrunk by this much (1/512) so neighbouring cells' boxes never touch.

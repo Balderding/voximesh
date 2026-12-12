@@ -346,16 +346,21 @@ impl State<'_> {
         Some(unit(cross(sub(p1, p0), sub(p2, p0))).map_or(-1.0, |n| dot(n, o)))
     }
 
-    /// Beyond the brief (controller ruling 2026-12-12, fix round 1, "variant B"): orientation
-    /// comes from the voxels, not the mesh history. Every triangle around the new vertex needs
-    /// normal . outward(centroid) >= MIN_OUTWARD (undefined outward passes), with no exception
-    /// for areas that were already below it. A "no worse than the replaced triangles" floor was
-    /// tried and left 24 sphere x4 triangles facing the centre at budget 4096. The price: DC's
-    /// steep step risers can't be collapsed, so a stair x4 can end over a small budget.
+    /// Beyond the brief (controller rulings 2026-12-12, fix rounds 1-2, "loose"): orientation
+    /// comes from the voxels, not the mesh history. A triangle around the new vertex passes when
+    /// d = normal . outward(centroid) >= MIN_OUTWARD, or when d is no lower than the lowest d
+    /// among the triangles the collapse replaces (all triangles around a and b before): an area
+    /// never gets worse than it was, but DC's steep risers and thin noisy parts (where the
+    /// outward field disagrees with DC itself) can still simplify, so blocky items reach the
+    /// uwr 4096 gate. Undefined outward passes.
     fn keeps_outward(&self, a: u32, b: u32, to: [f64; 3]) -> bool {
         let fan = || self.vtris[a as usize].iter().chain(&self.vtris[b as usize]).map(|&t| self.tris[t as usize]);
+        let cur = |i: u32| self.verts[i as usize];
+        let lowest = fan().filter_map(|t| self.out_dot(t, &cur)).fold(f64::INFINITY, f64::min);
         let moved = |i: u32| if i == a || i == b { to } else { self.verts[i as usize] };
-        fan().filter(|t| !(t.contains(&a) && t.contains(&b))).all(|t| self.out_dot(t, &moved).map_or(true, |d| d >= MIN_OUTWARD))
+        fan()
+            .filter(|t| !(t.contains(&a) && t.contains(&b)))
+            .all(|t| self.out_dot(t, &moved).map_or(true, |d| d >= MIN_OUTWARD || d >= lowest))
     }
 
     /// Cheapest valid target (ties: the brief's order) and its cost.
@@ -621,7 +626,7 @@ pub fn decimate(
 mod tests {
     use super::*;
     use crate::check::meshcheck;
-    use crate::dc::{dual_contour, in_band, outward, Occ, SmoothParams};
+    use crate::dc::{dual_contour, in_band, outward, BandField, Occ, OutwardField, SmoothParams};
 
     fn occ(w: usize, d: usize, h: usize, f: impl Fn(i32, i32, i32) -> u16) -> Occ {
         let mut label = vec![0u16; w * d * h];
@@ -657,7 +662,8 @@ mod tests {
     /// Decimates the DC mesh of `o` with the band-0.5 limit.
     fn run(o: &Occ, budget: usize) -> (LabeledMesh, usize) {
         let mut m = dual_contour(o, &SmoothParams::for_scale(1, 0.5));
-        let n = decimate(&mut m, budget, &|v| in_band(o, v, 0.5), &|v| outward(o, v, 1));
+        let f = OutwardField::new(o, 1);
+        let n = decimate(&mut m, budget, &|v| in_band(o, v, 0.5), &|v| f.get(v));
         (m, n)
     }
 
@@ -804,15 +810,15 @@ mod tests {
         e.values().filter(|l| l.len() == 2 && dot(n(m.tris[l[0]]), n(m.tris[l[1]])) < -0.5).count()
     }
 
-    /// Triangles whose normal . outward(centroid) <= 0 (outward from the voxels, radius 4).
-    fn against_voxels(o: &Occ, m: &LabeledMesh) -> usize {
+    /// Triangles whose normal . outward(centroid) <= 0 (outward from the voxels).
+    fn against_voxels(f: &OutwardField, m: &LabeledMesh) -> usize {
         m.tris
             .iter()
             .filter(|t| {
                 let q = |i: u32| m.verts[i as usize];
                 let nn = cross(sub(q(t[1]), q(t[0])), sub(q(t[2]), q(t[0])));
                 let c = [0, 1, 2].map(|k| (q(t[0])[k] + q(t[1])[k] + q(t[2])[k]) / 3.0);
-                outward(o, c, 4).is_some_and(|d| dot(nn, d) <= 0.0)
+                f.get(c).is_some_and(|d| dot(nn, d) <= 0.0)
             })
             .count()
     }
@@ -820,15 +826,20 @@ mod tests {
     #[test]
     fn no_new_folds() {
         let p = SmoothParams::for_scale(4, 0.5);
-        for (what, o, centre) in scale4_cases() {
+        let mut cases: Vec<(&str, Occ, Option<f64>, Vec<usize>)> =
+            scale4_cases().into_iter().map(|(w, o, c)| (w, o, c, vec![4096, 2000, 200])).collect();
+        cases.push(("noisy slab", noisy_slab(), None, vec![4096]));
+        for (what, o, centre, budgets) in cases {
             let dc = dual_contour(&o, &p);
-            let dc_against = against_voxels(&o, &dc);
+            let f = OutwardField::new(&o, 4);
+            let band = BandField::new(&o, p.band);
+            let dc_against = against_voxels(&f, &dc);
             println!("NO-NEW-FOLDS {what} DC: {} triangles, {} folded edges, {dc_against} against the voxels", dc.tris.len(), folded_edges(&dc));
-            for budget in [4096, 2000, 200] {
+            for budget in budgets {
                 let mut m = dc.clone();
-                let n = decimate(&mut m, budget, &|v| in_band(&o, v, p.band), &|v| outward(&o, v, 4));
+                let n = decimate(&mut m, budget, &|v| band.get(v), &|v| f.get(v));
                 assert_clean(&m, n);
-                let against = against_voxels(&o, &m);
+                let against = against_voxels(&f, &m);
                 let mut line = format!("budget {budget} -> {n}: {} folded edges, {against} against the voxels", folded_edges(&m));
                 if let Some(c0) = centre {
                     let inward = m
@@ -843,32 +854,138 @@ mod tests {
                         .count();
                     line += &format!(", {inward} facing the centre");
                     assert_eq!(folded_edges(&m), 0, "{what} {line}");
-                    assert_eq!(inward, 0, "{what} {line}");
+                    // Known limit (controller ruling, recorded in the ledger): the "no worse than
+                    // the replaced triangles" branch of the orientation guard leaves up to 24
+                    // crinkled triangles facing the centre at 4096; reaching the uwr gate on blocky
+                    // items wins over perfect orientation.
+                    let limit = if budget == 4096 { 24 } else { 0 };
+                    assert!(inward <= limit, "{what} {line}");
                 }
                 println!("NO-NEW-FOLDS {what} {line}");
-                if centre.is_none() && budget == 200 {
-                    // accepted (controller ruling): DC's risers can't be collapsed, so the stair
-                    // ends over this budget; the caller reports over-budget
-                    assert!(n > 200, "{what} {line}");
-                }
                 assert!(against <= dc_against, "{what} {line} (DC {dc_against})");
             }
         }
     }
 
-    /// Timing probe (fix round 1): a 120x16x120 solid slab at scale 4. Run with --ignored.
+    /// Seeded 7^3 noise grids upscaled x4 (dc's scaled-case generator, the review's "randup").
+    fn noise_x4(seeds: u64) -> Vec<(String, Occ)> {
+        let mut s: u64 = 0x1234_5678_9abc_def1;
+        let mut out = Vec::new();
+        for seed in 0..seeds {
+            let mut label = vec![0u16; 7 * 7 * 7];
+            for l in label.iter_mut() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *l = ((s >> 33) % 100 < 30 + (seed % 5) * 10) as u16;
+            }
+            let small = Occ { w: 7, d: 7, h: 7, label };
+            out.push((format!("noise {seed} x4"), occ(28, 28, 28, |x, y, z| small.get(x / 4, y / 4, z / 4))));
+        }
+        out
+    }
+
+    /// The review's sprite-like noisy slab: a 32x6x32 px noisy diamond, 4 labels, upscaled x4.
+    fn noisy_slab() -> Occ {
+        let mut s: u64 = 7;
+        let mut small = vec![0u16; 32 * 6 * 32];
+        for (i, l) in small.iter_mut().enumerate() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let (x, y, z) = (i % 32, (i / 32) % 6, i / (32 * 6));
+            let inside = (x as i32 - 16).abs() + (z as i32 - 16).abs() < 14 && (1..5).contains(&y);
+            *l = (inside && (s >> 33) % 100 < 85) as u16 * (1 + (x / 8) as u16);
+        }
+        let so = Occ { w: 32, d: 6, h: 32, label: small };
+        occ(128, 24, 128, |x, y, z| so.get(x / 4, y / 4, z / 4))
+    }
+
+    /// The review's 32 px round shield, 2 px thick, upscaled x4.
+    fn round_shield() -> Occ {
+        occ(144, 16, 144, |x, y, z| {
+            let (x, y, z) = (x / 4, y / 4, z / 4);
+            let c = |v: i32| v as f64 + 0.5 - 18.0;
+            ((1..3).contains(&y) && c(x) * c(x) + c(z) * c(z) <= 196.0) as u16
+        })
+    }
+
+    /// Decimates at scale 4 (band 2, outward radius 4); returns the mesh, count and seconds.
+    fn run4(o: &Occ, budget: usize) -> (LabeledMesh, usize, f64) {
+        let p = SmoothParams::for_scale(4, 0.5);
+        let mut m = dual_contour(o, &p);
+        let t0 = std::time::Instant::now();
+        let f = OutwardField::new(o, 4);
+        let band = BandField::new(o, p.band);
+        let n = decimate(&mut m, budget, &|v| band.get(v), &|v| f.get(v));
+        (m, n, t0.elapsed().as_secs_f64())
+    }
+
+    #[test]
+    fn blocky_reaches_budget() {
+        let mut cases = noise_x4(20);
+        cases.push(("noisy slab".into(), noisy_slab()));
+        for (what, o) in cases {
+            let (m, n, _) = run4(&o, 4096);
+            assert!(n <= 4096, "{what}: {n} triangles");
+            assert_clean(&m, n);
+        }
+    }
+
+    #[test]
+    fn outward_field_matches_scan() {
+        let mut cases = noise_x4(2);
+        cases.push(("sphere".into(), sphere()));
+        let mut s: u64 = 99;
+        for (what, o) in &cases {
+            for radius in [1, 4] {
+                let f = OutwardField::new(o, radius);
+                for _ in 0..400 {
+                    let mut q = [0.0; 3];
+                    for (k, dim) in [o.w, o.d, o.h].into_iter().enumerate() {
+                        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        // points inside and a little outside the grid, some on voxel corners
+                        let r = (s >> 33) % 1000;
+                        q[k] = if r < 200 { (r % (dim as u64 + 3)) as f64 - 1.0 } else { (r as f64 / 1000.0) * (dim as f64 + 4.0) - 2.0 };
+                    }
+                    assert_eq!(f.get(q), outward(o, q, radius), "{what} r {radius} at {q:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn band_field_matches_scan() {
+        let mut cases = noise_x4(2);
+        cases.push(("sphere".into(), sphere()));
+        cases.push(("box".into(), box10()));
+        let mut s: u64 = 7;
+        for (what, o) in &cases {
+            for band in [0.5, 2.0, 1.0 / 3.0] {
+                let f = BandField::new(o, band);
+                for i in 0..600 {
+                    let mut q = [0.0; 3];
+                    for (k, dim) in [o.w, o.d, o.h].into_iter().enumerate() {
+                        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        // points inside and a little outside the grid; every third on the
+                        // half-voxel lattice, where the window edges fall on voxel borders
+                        let r = (s >> 33) % 1000;
+                        let x = (r as f64 / 1000.0) * (dim as f64 + 4.0) - 2.0;
+                        q[k] = if i % 3 == 0 { (x * 2.0).round() / 2.0 } else { x };
+                    }
+                    assert_eq!(f.get(q), in_band(o, q, band), "{what} band {band} at {q:?}");
+                }
+            }
+        }
+    }
+
+    /// Timing probe (fix rounds 1-2): the review's noisy slab, round shield and a 120x16x120
+    /// solid slab at scale 4, budget 4096. Run with --ignored.
     #[test]
     #[ignore]
     fn slab_timing() {
-        let p = SmoothParams::for_scale(4, 0.5);
-        let o = occ(128, 24, 128, |x, y, z| ((4..124).contains(&x) && (4..20).contains(&y) && (4..124).contains(&z)) as u16);
-        let t0 = std::time::Instant::now();
-        let mut m = dual_contour(&o, &p);
-        let (dc_tris, t_dc) = (m.tris.len(), t0.elapsed().as_secs_f64());
-        let t1 = std::time::Instant::now();
-        let n = decimate(&mut m, 4096, &|v| in_band(&o, v, p.band), &|v| outward(&o, v, 4));
-        println!("SLAB dc {dc_tris} triangles in {t_dc:.2}s, decimate -> {n} in {:.2}s", t1.elapsed().as_secs_f64());
-        assert_clean(&m, n);
+        let solid = occ(128, 24, 128, |x, y, z| ((4..124).contains(&x) && (4..20).contains(&y) && (4..124).contains(&z)) as u16);
+        for (what, o) in [("solid slab", solid), ("noisy slab", noisy_slab()), ("round shield", round_shield())] {
+            let (m, n, dt) = run4(&o, 4096);
+            println!("TIMING {what}: decimate -> {n} in {dt:.2}s");
+            assert_clean(&m, n);
+        }
     }
 
     #[test]
