@@ -34,6 +34,13 @@ Rust (target `x86_64-pc-windows-gnu`), standard library only, no crates.io depen
 Run `build.cmd` (release build, 4 jobs). The exe is `target/x86_64-pc-windows-gnu/release/voximesh.exe`.
 `test.cmd` runs the tests. Pinned to Rust 1.99.1; MinGW gcc is the linker. No dependencies.
 
+## Command line
+
+- `voximesh <in.vox> -o <outdir> [--target uwr|blender] [--budget low|high|N]`
+- `voximesh --batch <folder|list.txt> -o <outdir> [--target ...] [--budget ...] [--jobs N]` (default jobs min(16, cores), at most 18)
+- Writes `report.json` and `report.txt` (status, stage, reason, faces, triangles, pieces). Exit 0 = every row ok, 2 = some row not ok, 1 = bad arguments.
+- Flat models come out as slabs. A slab is a pipeline stage (`slab (unconverted)` in the report), not a finished uwr item: it is converted to a real mesh in a later step.
+
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
