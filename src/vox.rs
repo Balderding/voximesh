@@ -136,6 +136,9 @@ pub fn parse(b: &[u8]) -> Result<VoxModel, String> {
         warnings.push(format!("{} models in file, using the first", p.models.len()));
     }
     let size = *p.sizes.first().ok_or("vox file has no SIZE chunk")?;
+    if size.iter().any(|&s| s > 256) {
+        return Err(format!("model size {:?} exceeds 256 per axis", size));
+    }
     let voxels: Vec<[u8; 4]> = p.models.swap_remove(0).into_iter().filter(|v| v[3] != 0).collect();
     for v in &voxels {
         if v[0] as u32 >= size[0] || v[1] as u32 >= size[1] || v[2] as u32 >= size[2] {
@@ -269,6 +272,26 @@ mod tests {
         std::fs::write(&f, &b[..30]).unwrap();
         let e = read(&f).unwrap_err();
         assert!(e.contains("truncated"), "{}", e);
+    }
+
+    #[test]
+    fn rejects_oversized_size() {
+        let mut size = Vec::new();
+        for s in [100000u32, 1, 1] {
+            size.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut xyzi = 1u32.to_le_bytes().to_vec();
+        xyzi.extend_from_slice(&[0, 0, 0, 1]);
+        let mut kids = raw_chunk(b"SIZE", &size);
+        kids.extend(raw_chunk(b"XYZI", &xyzi));
+        let mut out = b"VOX ".to_vec();
+        out.extend(150u32.to_le_bytes());
+        out.extend(b"MAIN");
+        out.extend(0u32.to_le_bytes());
+        out.extend((kids.len() as u32).to_le_bytes());
+        out.extend(&kids);
+        let e = parse(&out).unwrap_err();
+        assert!(e.contains("size"), "{}", e);
     }
 
     #[test]
