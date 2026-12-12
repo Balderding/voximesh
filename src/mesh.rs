@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 use std::collections::BTreeMap;
 
-/// Planar polygon, counter-clockwise seen from outside.
+/// Planar polygon, counter-clockwise seen from outside. Faces must be convex (the
+/// centre fan and the fan from vertex 0 flip triangles on concave polygons).
 #[derive(Debug, Clone)]
 pub struct Face {
     pub v: Vec<u32>,
@@ -58,6 +59,8 @@ impl Mesh {
     /// ordered along the edge. Deterministic: vertices are visited in index order.
     pub fn weld_tjunctions(&mut self) {
         let verts = self.verts.clone();
+        let mut by_x: Vec<(f64, u32)> = verts.iter().enumerate().map(|(i, p)| (p[0], i as u32)).collect();
+        by_x.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)));
         for fi in 0..self.faces.len() {
             let old = self.faces[fi].v.clone();
             let n = old.len();
@@ -75,9 +78,18 @@ impl Mesh {
                 }
                 let len = len2.sqrt();
                 let mut inside: Vec<(f64, u32)> = Vec::new();
-                for (i, &p) in verts.iter().enumerate() {
-                    let i = i as u32;
+                let lo = [pa[0].min(pb[0]) - EPS, pa[1].min(pb[1]) - EPS, pa[2].min(pb[2]) - EPS];
+                let hi = [pa[0].max(pb[0]) + EPS, pa[1].max(pb[1]) + EPS, pa[2].max(pb[2]) + EPS];
+                let start = by_x.partition_point(|&(x, _)| x < lo[0]);
+                for &(x, i) in &by_x[start..] {
+                    if x > hi[0] {
+                        break;
+                    }
                     if i == a || i == b {
+                        continue;
+                    }
+                    let p = verts[i as usize];
+                    if p[1] < lo[1] || p[1] > hi[1] || p[2] < lo[2] || p[2] > hi[2] {
                         continue;
                     }
                     let w = sub(p, pa);
@@ -119,6 +131,7 @@ impl Mesh {
             if n < 3 {
                 continue;
             }
+            let first = m.faces.len();
             if n > 3 && self.has_collinear(f) {
                 let mut c = [0.0; 3];
                 for &i in &f.v {
@@ -136,8 +149,31 @@ impl Mesh {
                     m.faces.push(Face { v: vec![f.v[0], f.v[k], f.v[k + 1]], colour: f.colour });
                 }
             }
+            #[cfg(debug_assertions)]
+            {
+                let fnorm = self.newell(&f.v);
+                for t in &m.faces[first..] {
+                    let p = |i: u32| m.verts[i as usize];
+                    let tn = cross(sub(p(t.v[1]), p(t.v[0])), sub(p(t.v[2]), p(t.v[0])));
+                    debug_assert!(dot(tn, fnorm) > 0.0, "fan triangle flips or is degenerate: faces must be convex");
+                }
+            }
+            let _ = first;
         }
         m
+    }
+
+    /// Newell normal (unnormalised) of a polygon given by vertex indices.
+    pub fn newell(&self, v: &[u32]) -> [f64; 3] {
+        let mut n = [0.0; 3];
+        for k in 0..v.len() {
+            let p = self.verts[v[k] as usize];
+            let q = self.verts[v[(k + 1) % v.len()] as usize];
+            n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+            n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+            n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+        }
+        n
     }
 
     pub fn tri_count(&self) -> usize {
@@ -239,5 +275,66 @@ pub mod tests {
         assert!(t.faces.iter().all(|f| f.v.len() == 3));
         // top becomes a 6-gon with collinear points: centre fan = 6 triangles; other 8 quads = 16
         assert_eq!(w.tri_count(), 22);
+    }
+
+    #[test]
+    fn fan_keeps_winding() {
+        let mut m = Mesh::default();
+        let pts = [[0., 0., 0.], [1., 0., 0.], [2., 0., 0.], [3., 0., 0.], [3., 1., 0.], [0., 1., 0.]];
+        let v: Vec<u32> = pts.iter().map(|p| m.add_vert(*p)).collect();
+        m.add_face(v.clone(), C);
+        let fnorm = m.newell(&v);
+        assert!(fnorm[2] > 0.0);
+        let t = m.triangulated();
+        assert_eq!(t.faces.len(), 6);
+        for f in &t.faces {
+            let p = |i: u32| t.verts[i as usize];
+            let n = cross(sub(p(f.v[1]), p(f.v[0])), sub(p(f.v[2]), p(f.v[0])));
+            assert!(n[2] > 1e-9, "non-positive area");
+            let (a, b) = (dot(n, fnorm), (dot(n, n) * dot(fnorm, fnorm)).sqrt());
+            assert!((a - b).abs() < 1e-9, "normal differs from face normal");
+        }
+    }
+
+    #[test]
+    fn weld_tjunctions_large_is_fast() {
+        // 128x128 unit quads on z=0 (normal -z), one big quad at z=1, four big side walls.
+        let n = 128usize;
+        let mut m = Mesh::default();
+        for y in 0..n {
+            for x in 0..n {
+                let (x, y) = (x as f64, y as f64);
+                let v = vec![
+                    m.add_vert([x, y, 0.0]),
+                    m.add_vert([x, y + 1.0, 0.0]),
+                    m.add_vert([x + 1.0, y + 1.0, 0.0]),
+                    m.add_vert([x + 1.0, y, 0.0]),
+                ];
+                m.add_face(v, C);
+            }
+        }
+        let k = n as f64;
+        let back = [[0., 0., 1.], [k, 0., 1.], [k, k, 1.], [0., k, 1.]];
+        let v: Vec<u32> = back.iter().map(|p| m.add_vert(*p)).collect();
+        m.add_face(v, C);
+        let corners = [[0., 0.], [k, 0.], [k, k], [0., k]];
+        for i in 0..4 {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            let v = vec![
+                m.add_vert([a[0], a[1], 0.0]),
+                m.add_vert([b[0], b[1], 0.0]),
+                m.add_vert([b[0], b[1], 1.0]),
+                m.add_vert([a[0], a[1], 1.0]),
+            ];
+            m.add_face(v, C);
+        }
+        assert!(m.verts.len() > 16000);
+        let t0 = std::time::Instant::now();
+        m.weld_tjunctions();
+        let el = t0.elapsed().as_secs_f64();
+        assert!(el < 2.0, "weld took {el}s");
+        let r = crate::check::meshcheck(&m);
+        assert_eq!(r.open_edges, 0);
+        assert_eq!(r.nonmanifold_edges, 0);
     }
 }
