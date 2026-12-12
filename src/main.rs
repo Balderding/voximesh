@@ -2,6 +2,8 @@ mod check;
 mod flat;
 mod grid;
 mod mesh;
+mod out_glb;
+mod out_obj;
 mod vox;
 
 fn main() {

@@ -176,6 +176,19 @@ impl Mesh {
         n
     }
 
+    /// Copy every vertex and face 1:1 with each position mapped through `f`; vertex identity
+    /// (including tags) is kept, nothing is re-welded.
+    pub fn map_verts(&self, f: impl Fn([f64; 3]) -> [f64; 3]) -> Mesh {
+        let verts: Vec<[f64; 3]> = self.verts.iter().map(|&p| f(p)).collect();
+        let mut index = BTreeMap::new();
+        for (&(_, tag), &i) in &self.index {
+            let p = verts[i as usize];
+            let key = [(p[0] * SCALE).round() as i64, (p[1] * SCALE).round() as i64, (p[2] * SCALE).round() as i64];
+            index.insert((key, tag), i);
+        }
+        Mesh { verts, faces: self.faces.clone(), index }
+    }
+
     pub fn tri_count(&self) -> usize {
         self.faces
             .iter()
@@ -261,6 +274,21 @@ pub mod tests {
         assert_eq!(b, c);
         assert_eq!(a, d);
         assert_eq!(m.verts.len(), 2);
+    }
+
+    #[test]
+    fn map_verts_keeps_identity() {
+        let mut m = Mesh::default();
+        let a = m.add_vert_tagged([1.0, 2.0, 3.0], 0);
+        let b = m.add_vert_tagged([1.0, 2.0, 3.0], 5);
+        let c = m.add_vert([4.0, 2.0, 3.0]);
+        m.add_face(vec![a, b, c], C);
+        let mut t = m.map_verts(|p| [p[0] * 2.0 + 1.0, p[1], p[2]]);
+        assert_eq!(t.verts, vec![[3.0, 2.0, 3.0], [3.0, 2.0, 3.0], [9.0, 2.0, 3.0]]);
+        assert_eq!(t.faces[0].v, vec![0, 1, 2]);
+        assert_eq!(t.add_vert_tagged([3.0, 2.0, 3.0], 5), b);
+        assert_eq!(t.add_vert([9.0, 2.0, 3.0]), c);
+        assert_eq!(t.verts.len(), 3);
     }
 
     #[test]
