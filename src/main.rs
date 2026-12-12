@@ -11,6 +11,7 @@ mod mesh;
 mod out_glb;
 mod out_obj;
 mod png;
+mod quads;
 mod recipe;
 mod sprite;
 mod spritegate;

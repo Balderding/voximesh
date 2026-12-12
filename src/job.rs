@@ -6,6 +6,7 @@ use crate::flat::{detect, slab};
 use crate::grid::Grid;
 use crate::out_glb::write_glb;
 use crate::out_obj::{to_blender_space, to_uwr_space, uwr_header, write_obj, Target};
+use crate::quads::tris_to_quads;
 use crate::recipe::{self, Recipe};
 use crate::sprite::{flat_grid, region_map, Sprite};
 use crate::spritegate::{gate, sprite_match};
@@ -414,8 +415,9 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         }
     }
     r.stage = STAGE_CONVERTED.into();
-    r.faces = c.mesh.faces.len();
-    r.triangles = c.mesh.tri_count();
+    let out_mesh = if target == Target::Blender { tris_to_quads(&c.mesh) } else { c.mesh.clone() };
+    r.faces = out_mesh.faces.len();
+    r.triangles = out_mesh.tri_count();
     r.pieces = rep.pieces;
     r.bodies = c.bodies;
     let fail_stage = |r: &mut JobResult, reason: String| {
@@ -437,7 +439,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             write_obj(out_dir, &stem, &um, true, &header)
         }
         Target::Blender => {
-            let m = to_blender_space(&c.mesh);
+            let m = to_blender_space(&out_mesh);
             write_obj(out_dir, &stem, &m, false, &[]).and_then(|_| write_glb(&out_dir.join(format!("{stem}.glb")), &m))
         }
     };

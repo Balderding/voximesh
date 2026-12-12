@@ -551,7 +551,7 @@ fn converted_over_budget_row() {
 }
 
 #[test]
-fn converted_blender_target() {
+fn blender_converted_row() {
     let d = plank_dir("conv_blender");
     let out = d.join("out");
     let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--target", "blender"]);
@@ -562,4 +562,6 @@ fn converted_blender_target() {
     for n in ["002-plank.obj", "002-plank.mtl", "002-plank.glb"] {
         assert!(out.join(n).exists(), "{n}");
     }
+    let (faces, tris) = (json_field(r, "faces").parse::<usize>().unwrap(), json_field(r, "triangles").parse::<usize>().unwrap());
+    assert!(faces < tris, "faces {faces} triangles {tris}: {r}");
 }
