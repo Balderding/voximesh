@@ -3,8 +3,9 @@
 Turn voxel models (MagicaVoxel `.vox`) and small pixel-art sprites into clean polygon meshes that follow the
 shape the voxels *mean*, not their stair steps.
 
-> **Status:** early. The design is done; the first code (core, flat items, OBJ/glb output, command line and
-> batches) is being written now. Nothing here is usable yet.
+> **Status:** early. Phase 1 works: flat items become closed slab meshes, written as uwr OBJ or Blender OBJ/glb,
+> single or in batches with a report. Smooth surfaces, shape recipes, drawn faces and the window/MCP parts are not
+> built yet (the list below is the plan).
 
 ## What it will do
 
@@ -31,15 +32,56 @@ shape the voxels *mean*, not their stair steps.
 
 Rust (target `x86_64-pc-windows-gnu`), standard library only, no crates.io dependencies.
 
-Run `build.cmd` (release build, 4 jobs). The exe is `target/x86_64-pc-windows-gnu/release/voximesh.exe`.
+Run `build.cmd` (release build). The exe is `target/x86_64-pc-windows-gnu/release/voximesh.exe`.
 `test.cmd` runs the tests. Pinned to Rust 1.99.1; MinGW gcc is the linker. No dependencies.
 
 ## Command line
 
 - `voximesh <in.vox> -o <outdir> [--target uwr|blender] [--budget low|high|N]`
-- `voximesh --batch <folder|list.txt> -o <outdir> [--target ...] [--budget ...] [--jobs N]` (default jobs min(16, cores), at most 18)
-- Writes `report.json` and `report.txt` (status, stage, reason, faces, triangles, pieces). Exit 0 = every row ok, 2 = some row not ok, 1 = bad arguments.
-- Flat models come out as slabs. A slab is a pipeline stage (`slab (unconverted)` in the report), not a finished uwr item: it is converted to a real mesh in a later step.
+- `voximesh --batch <folder|list.txt> -o <outdir> [--target ...] [--budget ...] [--jobs N]` (default jobs
+  min(16, cores), at most 18)
+- Exit code: 0 = every row ok, 2 = some row not ok, 1 = bad arguments.
+- Flat models come out as slabs. **A slab is a pipeline stage, not a finished uwr item**: the report marks it
+  `slab (unconverted)`, and it is converted to a real mesh in a later step. Do not install or review a slab as a
+  finished item.
+
+### Report
+
+Every run writes `report.json` and `report.txt` into the output folder (one row per model):
+
+| field | meaning |
+| --- | --- |
+| `input` | the .vox file |
+| `status` | `ok`, `gate-fail` (written, but a check failed) or `error` (nothing written) |
+| `stage` | how far the model is converted: `slab (unconverted)` |
+| `reason` | why it failed a gate or errored, for example `12 pieces (need 1)` or `23264 triangles > 4096` |
+| `warnings` | problems in the .vox that did not stop the run |
+| `faces`, `triangles`, `pieces` | polygons written, triangles after triangulation, connected pieces |
+| `outputs` | files written (NNN.obj, NNN.mtl, and .glb for the Blender target) |
+
+The uwr gate: closed, manifold, one piece, at most 4096 triangles.
+
+### Output spaces
+
+- **uwr** (`--target uwr`): files `NNN.obj` + `NNN.mtl` (NNN = the item id, first three characters of the file
+  name), flat colour per face, one `c_RRGGBB` material per palette colour. Same space as the in-game 32 px picture:
+  uniform scale 32 / height, x = px - 16, z up along the picture (z = 32 - py), `-y` is the side the sprite
+  camera sees, `+y` the back, 1 unit = one pixel of the 32 px picture. A five-line header describes axes, units
+  and bounds.
+- **Blender** (`--target blender`): `<name>.obj`, `<name>.mtl` and `<name>.glb`. 1 voxel = 1 unit, x and y
+  centred, lowest point at z = 0, Z up, front seen from `-y`. The OBJ keeps quad-dominant polygons; the glb is
+  triangulated and y-up (rotation only, no mirror).
+
+## Pictures
+
+`tools/` holds helpers (Python with PIL, run hidden; they only read the uwr files):
+
+- `tools/sheet.py BATCHDIR OUTPREFIX` renders a uwr batch with `<blender>` and builds the five-column sheets
+  (original 16x16 | 32x32 picture | 3D from the sprite camera | 3D 3/4 front | 3D 3/4 back), 24 items each.
+  It uses the uwr render and collage scripts and `tools/sprite_cam.py`.
+- `tools/blender_sheet.py BATCHDIR OUTPREFIX` makes three-column sheets (original | front | 3/4) for Blender
+  output. `tools/blender_views.py` is its Blender side.
+- `tools/import_check.py` imports OBJ and glb files headless in Blender and prints object and face counts.
 
 ## Licence
 
