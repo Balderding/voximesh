@@ -3,10 +3,12 @@ mod flat;
 mod grid;
 mod inflate;
 mod job;
+mod json;
 mod mesh;
 mod out_glb;
 mod out_obj;
 mod png;
+mod recipe;
 mod sprite;
 mod vox;
 
