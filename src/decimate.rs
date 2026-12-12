@@ -8,8 +8,15 @@ use std::collections::{BTreeMap, BinaryHeap};
 
 /// Phase 1 collapses everything at or below this cost, whatever the budget.
 const FREE_COST: f64 = 1e-9;
-/// Smallest area a triangle around a collapse may keep.
-const MIN_AREA: f64 = 1e-12;
+/// Smallest area a triangle around a collapse may keep. The brief says 1e-12; raised to 1e-9
+/// (controller ruling 2026-12-12, fix round 1) so no output triangle has area < 1e-9.
+const MIN_AREA: f64 = 1e-9;
+/// Beyond the brief (controller ruling, fix round 1): an edge whose two triangles' unit normals
+/// have a dot product below this is a fold (sharper than 120 degrees).
+const FOLD_DOT: f64 = -0.5;
+/// Beyond the brief (controller ruling, fix round 1): smallest dot of a new triangle's unit
+/// normal with the voxels' outward direction at its centroid.
+const MIN_OUTWARD: f64 = 0.2;
 /// Smallest cosine between a triangle's normal before and after a collapse.
 const MIN_COS: f64 = 0.2;
 /// Label-border planes weigh this times the edge length squared.
@@ -122,6 +129,11 @@ struct State<'a> {
     /// Vertices by cell of size MIN_SEP (coincidence lookups only).
     cells: BTreeMap<[i64; 3], Vec<u32>>,
     in_band: &'a dyn Fn([f64; 3]) -> bool,
+    outward: &'a dyn Fn([f64; 3]) -> Option<[f64; 3]>,
+    /// Per vertex: the other ends of its edges whose last pop found the cheapest target invalid
+    /// (dropped or queued at a higher cost); they are queued again at their plain cost when the
+    /// vertex's surroundings change.
+    demoted: Vec<Vec<u32>>,
 }
 
 fn cell_of(p: [f64; 3]) -> [i64; 3] {
@@ -162,9 +174,21 @@ impl State<'_> {
         list.into_iter().filter(|&x| (self.in_band)(x)).map(|x| (x, clamp_cost(q.eval(x)))).collect()
     }
 
-    /// Cheapest in-band cost, ignoring validity (the queue key).
+    /// Cheapest in-band cost, ignoring validity (the queue key). Same value as the minimum over
+    /// `targets`, but `in_band` is only asked for targets in cost order until one is in band.
     fn cost(&self, a: u32, b: u32) -> Option<f64> {
-        self.targets(a, b).iter().map(|t| t.1).reduce(f64::min)
+        let q = self.quad[a as usize].add(&self.quad[b as usize]);
+        let (pa, pb) = (self.verts[a as usize], self.verts[b as usize]);
+        let mid = [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5, (pa[2] + pb[2]) * 0.5];
+        let mut list: Vec<([f64; 3], f64)> = Vec::with_capacity(4);
+        if let Some(x) = q.argmin() {
+            list.push((x, clamp_cost(q.eval(x))));
+        }
+        for x in [mid, pa, pb] {
+            list.push((x, clamp_cost(q.eval(x))));
+        }
+        list.sort_by(|x, y| x.1.total_cmp(&y.1));
+        list.into_iter().find(|&(x, _)| (self.in_band)(x)).map(|t| t.1)
     }
 
     fn valid(&self, a: u32, b: u32, to: [f64; 3]) -> bool {
@@ -218,6 +242,9 @@ impl State<'_> {
                 }
             }
         }
+        if !self.no_new_folds(a, b, to) || !self.keeps_outward(a, b, to) {
+            return false;
+        }
         // beyond the brief: no other vertex within MIN_SEP on every axis
         let c = cell_of(to);
         for dz in -1..=1 {
@@ -238,6 +265,97 @@ impl State<'_> {
             }
         }
         true
+    }
+
+    /// Smallest dot of the unit normals of `others[own]` and the other triangle on each of its
+    /// edges. That triangle is looked up in `others` first (`edges`: sorted (edge, index) of
+    /// `others`), then among the live triangles around the edge's ends that are not in `skip`
+    /// (sorted); `pos` gives the vertex positions.
+    fn min_edge_dot(
+        &self,
+        own: usize,
+        others: &[[u32; 3]],
+        edges: &[((u32, u32), usize)],
+        skip: &[u32],
+        pos: &dyn Fn(u32) -> [f64; 3],
+    ) -> f64 {
+        let t = others[own];
+        let n_of = |t: [u32; 3]| unit(cross(sub(pos(t[1]), pos(t[0])), sub(pos(t[2]), pos(t[0]))));
+        let Some(n) = n_of(t) else { return -1.0 };
+        let mut worst = f64::INFINITY;
+        for k in 0..3 {
+            let (u, w) = (t[k], t[(k + 1) % 3]);
+            let key = (u.min(w), u.max(w));
+            let from = edges.partition_point(|e| e.0 < key);
+            let mut other = edges[from..].iter().take_while(|e| e.0 == key).find(|e| e.1 != own).map(|e| others[e.1]);
+            if other.is_none() {
+                let (x, y) = if self.vtris[u as usize].len() <= self.vtris[w as usize].len() { (u, w) } else { (w, u) };
+                other = self.vtris[x as usize]
+                    .iter()
+                    .filter(|t| skip.binary_search(t).is_err())
+                    .map(|&t| self.tris[t as usize])
+                    .find(|o| o.contains(&y));
+            }
+            if let Some(o) = other {
+                worst = worst.min(n_of(o).map_or(-1.0, |m| dot(n, m)));
+            }
+        }
+        worst
+    }
+
+    /// Beyond the brief (controller ruling 2026-12-12, fix round 1): a collapse may not leave an
+    /// edge of the triangles around the new vertex folded (normals' dot < FOLD_DOT), unless one
+    /// of the edges it replaces was already folded (thin DC blades keep their sharp edges).
+    fn no_new_folds(&self, a: u32, b: u32, to: [f64; 3]) -> bool {
+        let mut fan: Vec<u32> = self.vtris[a as usize].iter().chain(&self.vtris[b as usize]).copied().collect();
+        fan.sort_unstable();
+        fan.dedup();
+        let edges_of = |list: &[[u32; 3]]| {
+            let mut e: Vec<((u32, u32), usize)> = Vec::with_capacity(3 * list.len());
+            for (i, t) in list.iter().enumerate() {
+                for k in 0..3 {
+                    let (u, w) = (t[k], t[(k + 1) % 3]);
+                    e.push(((u.min(w), u.max(w)), i));
+                }
+            }
+            e.sort_unstable();
+            e
+        };
+        let old: Vec<[u32; 3]> = fan.iter().map(|&t| self.tris[t as usize]).collect();
+        let old_edges = edges_of(&old);
+        let cur = |i: u32| self.verts[i as usize];
+        if (0..old.len()).any(|i| self.min_edge_dot(i, &old, &old_edges, &fan, &cur) < FOLD_DOT) {
+            return true;
+        }
+        let new: Vec<[u32; 3]> = old
+            .iter()
+            .filter(|t| !(t.contains(&a) && t.contains(&b)))
+            .map(|t| t.map(|v| if v == b { a } else { v }))
+            .collect();
+        let moved = |i: u32| if i == a { to } else { self.verts[i as usize] };
+        let new_edges = edges_of(&new);
+        (0..new.len()).all(|i| self.min_edge_dot(i, &new, &new_edges, &fan, &moved) >= FOLD_DOT)
+    }
+
+    /// Unit normal of `t` . the voxels' outward direction at its centroid; None where that
+    /// direction is undefined, -1 for a triangle without a normal.
+    fn out_dot(&self, t: [u32; 3], pos: &dyn Fn(u32) -> [f64; 3]) -> Option<f64> {
+        let (p0, p1, p2) = (pos(t[0]), pos(t[1]), pos(t[2]));
+        let c = [0, 1, 2].map(|k| (p0[k] + p1[k] + p2[k]) / 3.0);
+        let o = (self.outward)(c)?;
+        Some(unit(cross(sub(p1, p0), sub(p2, p0))).map_or(-1.0, |n| dot(n, o)))
+    }
+
+    /// Beyond the brief (controller ruling 2026-12-12, fix round 1, "variant B"): orientation
+    /// comes from the voxels, not the mesh history. Every triangle around the new vertex needs
+    /// normal . outward(centroid) >= MIN_OUTWARD (undefined outward passes), with no exception
+    /// for areas that were already below it. A "no worse than the replaced triangles" floor was
+    /// tried and left 24 sphere x4 triangles facing the centre at budget 4096. The price: DC's
+    /// steep step risers can't be collapsed, so a stair x4 can end over a small budget.
+    fn keeps_outward(&self, a: u32, b: u32, to: [f64; 3]) -> bool {
+        let fan = || self.vtris[a as usize].iter().chain(&self.vtris[b as usize]).map(|&t| self.tris[t as usize]);
+        let moved = |i: u32| if i == a || i == b { to } else { self.verts[i as usize] };
+        fan().filter(|t| !(t.contains(&a) && t.contains(&b))).all(|t| self.out_dot(t, &moved).map_or(true, |d| d >= MIN_OUTWARD))
     }
 
     /// Cheapest valid target (ties: the brief's order) and its cost.
@@ -296,20 +414,35 @@ impl State<'_> {
     }
 }
 
-type Entry = Reverse<(u64, u32, u32, u32, u32)>;
+/// (cost bits, squared edge length bits, a, b, version a, version b). Ties in cost go to the
+/// shorter edge first (controller ruling, fix round 1: spreads zero-cost collapses instead of
+/// growing one fan over a flat face), then to the smaller (a, b).
+type Entry = Reverse<(u64, u64, u32, u32, u32, u32)>;
+
+fn entry(s: &State, cost: f64, a: u32, b: u32) -> Entry {
+    let d = sub(s.verts[a as usize], s.verts[b as usize]);
+    Reverse((cost.to_bits(), dot(d, d).to_bits(), a, b, s.version[a as usize], s.version[b as usize]))
+}
 
 fn push_edges(s: &State, heap: &mut BinaryHeap<Entry>, v: u32) {
     for u in s.neighbours(v) {
         let (a, b) = (v.min(u), v.max(u));
         if let Some(c) = s.cost(a, b) {
-            heap.push(Reverse((c.to_bits(), a, b, s.version[a as usize], s.version[b as usize])));
+            heap.push(entry(s, c, a, b));
         }
     }
 }
 
 /// Decimates `m` toward `budget` triangles (see the module doc); returns the triangle count
 /// reached. Unused vertices are removed and indices compacted in ascending old order.
-pub fn decimate(m: &mut LabeledMesh, budget: usize, in_band: &dyn Fn([f64; 3]) -> bool) -> usize {
+/// `outward` gives the voxels' outward direction near a point (`dc::outward`), None where it is
+/// undefined.
+pub fn decimate(
+    m: &mut LabeledMesh,
+    budget: usize,
+    in_band: &dyn Fn([f64; 3]) -> bool,
+    outward: &dyn Fn([f64; 3]) -> Option<[f64; 3]>,
+) -> usize {
     let nv = m.verts.len();
     let nt = m.tris.len();
     let mut vtris: Vec<Vec<u32>> = vec![Vec::new(); nv];
@@ -400,39 +533,57 @@ pub fn decimate(m: &mut LabeledMesh, budget: usize, in_band: &dyn Fn([f64; 3]) -
         piece_tris,
         cells,
         in_band,
+        outward,
+        demoted: vec![Vec::new(); nv],
     };
 
     let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
     for &(a, b) in edge_tris.keys() {
         if let Some(c) = s.cost(a, b) {
-            heap.push(Reverse((c.to_bits(), a, b, 0, 0)));
+            heap.push(entry(&s, c, a, b));
         }
     }
 
     let mut tris = nt;
-    while let Some(Reverse((bits, a, b, va, vb))) = heap.pop() {
+    while let Some(Reverse((bits, len_bits, a, b, va, vb))) = heap.pop() {
         if !s.alive_v[a as usize] || !s.alive_v[b as usize] || s.version[a as usize] != va || s.version[b as usize] != vb {
             continue;
         }
-        let Some((to, cost)) = s.best_valid(a, b) else { continue };
+        let Some((to, cost)) = s.best_valid(a, b) else {
+            s.demoted[a as usize].push(b);
+            s.demoted[b as usize].push(a);
+            continue;
+        };
         if cost.to_bits() != bits {
             // the cheapest target is not valid now: queue the edge at its valid cost
-            heap.push(Reverse((cost.to_bits(), a, b, va, vb)));
+            heap.push(Reverse((cost.to_bits(), len_bits, a, b, va, vb)));
+            s.demoted[a as usize].push(b);
+            s.demoted[b as usize].push(a);
             continue;
         }
         if cost > FREE_COST && tris <= budget {
             break;
         }
         tris -= s.collapse(a, b, to);
-        // a's triangles changed, and so did those of every neighbour of a
-        let ring = s.neighbours(a);
+        // Only a moved and only a's quadric changed, so only a's edges get new costs. The ring
+        // vertices' triangles changed too, which only matters for validity (checked on pop):
+        // their edges that were found invalid are queued again at their plain cost.
         s.version[a as usize] += 1;
-        for &u in &ring {
-            s.version[u as usize] += 1;
-        }
+        s.demoted[a as usize].clear();
+        s.demoted[b as usize].clear();
         push_edges(&s, &mut heap, a);
-        for &u in &ring {
-            push_edges(&s, &mut heap, u);
+        for u in s.neighbours(a) {
+            for w in std::mem::take(&mut s.demoted[u as usize]) {
+                s.demoted[w as usize].retain(|&x| x != u);
+                let exists = s.vtris[u as usize].iter().any(|&t| s.tris[t as usize].contains(&w));
+                if w == a || !s.alive_v[w as usize] || !exists {
+                    continue;
+                }
+                let (e0, e1) = (u.min(w), u.max(w));
+                if let Some(c) = s.cost(e0, e1) {
+                    heap.push(entry(&s, c, e0, e1));
+                }
+            }
         }
     }
 
@@ -470,7 +621,7 @@ pub fn decimate(m: &mut LabeledMesh, budget: usize, in_band: &dyn Fn([f64; 3]) -
 mod tests {
     use super::*;
     use crate::check::meshcheck;
-    use crate::dc::{dual_contour, in_band, Occ, SmoothParams};
+    use crate::dc::{dual_contour, in_band, outward, Occ, SmoothParams};
 
     fn occ(w: usize, d: usize, h: usize, f: impl Fn(i32, i32, i32) -> u16) -> Occ {
         let mut label = vec![0u16; w * d * h];
@@ -506,7 +657,7 @@ mod tests {
     /// Decimates the DC mesh of `o` with the band-0.5 limit.
     fn run(o: &Occ, budget: usize) -> (LabeledMesh, usize) {
         let mut m = dual_contour(o, &SmoothParams::for_scale(1, 0.5));
-        let n = decimate(&mut m, budget, &|v| in_band(o, v, 0.5));
+        let n = decimate(&mut m, budget, &|v| in_band(o, v, 0.5), &|v| outward(o, v, 1));
         (m, n)
     }
 
@@ -625,6 +776,99 @@ mod tests {
         assert!(n > 4, "{n} triangles");
         assert_clean(&m, n);
         println!("SPHERE-4 {n} triangles");
+    }
+
+    /// The scale-4 sphere (r = 24, centre 26) and stair of dc's scaled cases.
+    fn scale4_cases() -> Vec<(&'static str, Occ, Option<f64>)> {
+        let sphere = occ(52, 52, 52, |x, y, z| {
+            let c = |v: i32| v as f64 + 0.5 - 26.0;
+            (c(x) * c(x) + c(y) * c(y) + c(z) * c(z) <= 576.0) as u16
+        });
+        let stair = occ(32, 32, 32, |x, _, z| (z / 4 <= x / 4) as u16);
+        vec![("sphere x4", sphere, Some(26.0)), ("stair x4", stair, None)]
+    }
+
+    /// Edges whose two triangles' unit normals have a dot product < -0.5.
+    fn folded_edges(m: &LabeledMesh) -> usize {
+        let n = |t: [u32; 3]| {
+            let p = |i: u32| m.verts[i as usize];
+            unit(cross(sub(p(t[1]), p(t[0])), sub(p(t[2]), p(t[0])))).unwrap_or([0.0; 3])
+        };
+        let mut e: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+        for (ti, t) in m.tris.iter().enumerate() {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                e.entry((a.min(b), a.max(b))).or_default().push(ti);
+            }
+        }
+        e.values().filter(|l| l.len() == 2 && dot(n(m.tris[l[0]]), n(m.tris[l[1]])) < -0.5).count()
+    }
+
+    /// Triangles whose normal . outward(centroid) <= 0 (outward from the voxels, radius 4).
+    fn against_voxels(o: &Occ, m: &LabeledMesh) -> usize {
+        m.tris
+            .iter()
+            .filter(|t| {
+                let q = |i: u32| m.verts[i as usize];
+                let nn = cross(sub(q(t[1]), q(t[0])), sub(q(t[2]), q(t[0])));
+                let c = [0, 1, 2].map(|k| (q(t[0])[k] + q(t[1])[k] + q(t[2])[k]) / 3.0);
+                outward(o, c, 4).is_some_and(|d| dot(nn, d) <= 0.0)
+            })
+            .count()
+    }
+
+    #[test]
+    fn no_new_folds() {
+        let p = SmoothParams::for_scale(4, 0.5);
+        for (what, o, centre) in scale4_cases() {
+            let dc = dual_contour(&o, &p);
+            let dc_against = against_voxels(&o, &dc);
+            println!("NO-NEW-FOLDS {what} DC: {} triangles, {} folded edges, {dc_against} against the voxels", dc.tris.len(), folded_edges(&dc));
+            for budget in [4096, 2000, 200] {
+                let mut m = dc.clone();
+                let n = decimate(&mut m, budget, &|v| in_band(&o, v, p.band), &|v| outward(&o, v, 4));
+                assert_clean(&m, n);
+                let against = against_voxels(&o, &m);
+                let mut line = format!("budget {budget} -> {n}: {} folded edges, {against} against the voxels", folded_edges(&m));
+                if let Some(c0) = centre {
+                    let inward = m
+                        .tris
+                        .iter()
+                        .filter(|t| {
+                            let q = |i: u32| m.verts[i as usize];
+                            let nn = cross(sub(q(t[1]), q(t[0])), sub(q(t[2]), q(t[0])));
+                            let c = [0, 1, 2].map(|k| (q(t[0])[k] + q(t[1])[k] + q(t[2])[k]) / 3.0 - c0);
+                            dot(nn, c) <= 0.0
+                        })
+                        .count();
+                    line += &format!(", {inward} facing the centre");
+                    assert_eq!(folded_edges(&m), 0, "{what} {line}");
+                    assert_eq!(inward, 0, "{what} {line}");
+                }
+                println!("NO-NEW-FOLDS {what} {line}");
+                if centre.is_none() && budget == 200 {
+                    // accepted (controller ruling): DC's risers can't be collapsed, so the stair
+                    // ends over this budget; the caller reports over-budget
+                    assert!(n > 200, "{what} {line}");
+                }
+                assert!(against <= dc_against, "{what} {line} (DC {dc_against})");
+            }
+        }
+    }
+
+    /// Timing probe (fix round 1): a 120x16x120 solid slab at scale 4. Run with --ignored.
+    #[test]
+    #[ignore]
+    fn slab_timing() {
+        let p = SmoothParams::for_scale(4, 0.5);
+        let o = occ(128, 24, 128, |x, y, z| ((4..124).contains(&x) && (4..20).contains(&y) && (4..124).contains(&z)) as u16);
+        let t0 = std::time::Instant::now();
+        let mut m = dual_contour(&o, &p);
+        let (dc_tris, t_dc) = (m.tris.len(), t0.elapsed().as_secs_f64());
+        let t1 = std::time::Instant::now();
+        let n = decimate(&mut m, 4096, &|v| in_band(&o, v, p.band), &|v| outward(&o, v, 4));
+        println!("SLAB dc {dc_tris} triangles in {t_dc:.2}s, decimate -> {n} in {:.2}s", t1.elapsed().as_secs_f64());
+        assert_clean(&m, n);
     }
 
     #[test]

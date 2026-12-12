@@ -69,6 +69,34 @@ pub fn in_band(o: &Occ, q: [f64; 3], band: f64) -> bool {
     false
 }
 
+/// Outward direction of the solid near `q`: minus the sum of (voxel centre - q) over the filled
+/// voxels whose centres lie within radius + 0.5 of q on every axis (a (2*radius+1)^3-ish window,
+/// symmetric about q), normalised. None where that sum is ~0 (no direction).
+pub fn outward(o: &Occ, q: [f64; 3], radius: usize) -> Option<[f64; 3]> {
+    let r = radius as f64 + 0.5;
+    let mut lo = [0i32; 3];
+    let mut hi = [0i32; 3];
+    for k in 0..3 {
+        // centre v + 0.5 within [q - r, q + r]
+        lo[k] = (q[k] - r - 0.5).ceil() as i32;
+        hi[k] = (q[k] + r - 0.5).floor() as i32;
+    }
+    let mut g = [0.0; 3];
+    for z in lo[2]..=hi[2] {
+        for y in lo[1]..=hi[1] {
+            for x in lo[0]..=hi[0] {
+                if o.get(x, y, z) != 0 {
+                    g[0] += x as f64 + 0.5 - q[0];
+                    g[1] += y as f64 + 0.5 - q[1];
+                    g[2] += z as f64 + 0.5 - q[2];
+                }
+            }
+        }
+    }
+    let l = dot(g, g).sqrt();
+    if l < 1e-6 { None } else { Some([-g[0] / l, -g[1] / l, -g[2] / l]) }
+}
+
 /// The vertex clamp box is shrunk by this much (1/512) so neighbouring cells' boxes never touch.
 const SEP_CLAMP: f64 = 1.0 / 512.0;
 /// Vertices of a multi-vertex cell move this far (1/64) toward their own patch.
