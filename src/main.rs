@@ -1,4 +1,6 @@
+mod check;
 mod grid;
+mod mesh;
 mod vox;
 
 fn main() {
