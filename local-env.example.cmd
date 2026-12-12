@@ -7,3 +7,5 @@ set PATH=C:\path\to\gcc\mingw64\bin;%PATH%
 @rem set CARGO_TARGET_DIR=C:\path\to\target
 @rem Optional: folder holding uwr-items\ and uwr-runes-x8\ with .vox files; without it the data tests skip:
 @rem set VOXIMESH_TEST_DATA=C:\path\to\vox
+@rem Optional: folder with the original 16x16 sprite PNGs (e.g. 004-shortsword.png); without it the sprite tests skip:
+@rem set VOXIMESH_SPRITES=C:\path\to\sprites

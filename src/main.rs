@@ -1,10 +1,12 @@
 mod check;
 mod flat;
 mod grid;
+mod inflate;
 mod job;
 mod mesh;
 mod out_glb;
 mod out_obj;
+mod png;
 mod vox;
 
 #[cfg(test)]

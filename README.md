@@ -92,6 +92,7 @@ environment variables, so nothing machine-specific is in the repository:
 - `VOXIMESH_BLENDER`: the Blender executable.
 - `VOXIMESH_UWR`: the uwr game folder (holds `data/sprites/objects` and `work/weapons3d`).
 - `VOXIMESH_PY`: a Python with PIL for uwr's collage script (default: the Python running the tool).
+- `VOXIMESH_SPRITES`: the folder of original 16x16 sprite PNGs (tests that read them skip without it).
 
 A tool exits non-zero and prints the reason on stderr when Blender or a collage step fails or a picture is
 missing.
