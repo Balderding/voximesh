@@ -69,6 +69,11 @@ pub fn in_band(o: &Occ, q: [f64; 3], band: f64) -> bool {
     false
 }
 
+/// The vertex clamp box is shrunk by this much (1/512) so neighbouring cells' boxes never touch.
+const SEP_CLAMP: f64 = 1.0 / 512.0;
+/// Vertices of a multi-vertex cell move this far (1/64) toward their own patch.
+const SEP_PATCH: f64 = 1.0 / 64.0;
+
 /// Direction d: axis d / 2, sign + for even d.
 const DIRS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
@@ -306,7 +311,6 @@ struct Dc {
     /// Per triangle: index of the crossing it came from.
     tri_crossing: Vec<usize>,
     crossings: Vec<Crossing>,
-    normals: Vec<[f64; 3]>,
 }
 
 fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
@@ -472,6 +476,12 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
     }
 
     // vertices
+    // Cells holding more than one vertex (pinch splits, flipped faces).
+    let mut per_cell: BTreeMap<[i32; 3], usize> = BTreeMap::new();
+    for cell in &vert_cell {
+        *per_cell.entry(*cell).or_insert(0) += 1;
+    }
+    let shared: Vec<bool> = vert_cell.iter().map(|c| per_cell[c] > 1).collect();
     let solve_vertex = |vi: usize, clamp: f64| -> [f64; 3] {
         let list = &vert_cross[vi];
         let cell = vert_cell[vi];
@@ -498,10 +508,35 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
             b[k] += 0.05 * m[k];
         }
         let x = solve3(a, b);
+        // Beyond the brief (fix round 1): keep distinct vertices apart so nothing coincides
+        // within the 1/1024 weld step and no triangle has zero area.
+        // * The clamp box is P +- (clamp - SEP_CLAMP): at band 0.5 the boxes of neighbouring
+        //   cells no longer touch, so two vertices can't both land on their shared corner.
+        // * A vertex of a cell that holds several vertices (pinch split) is clamped SEP_PATCH
+        //   tighter and then moved SEP_PATCH toward its own patch (the mean of its crossings'
+        //   face centres), so the cell's vertices separate instead of all sitting at the pinch.
+        // P itself is never moved for a single-vertex cell, so the box corners stay exact.
+        let tight = if shared[vi] { SEP_CLAMP + SEP_PATCH } else { SEP_CLAMP };
         let mut out = [0.0; 3];
         for k in 0..3 {
             let pk = (cell[k] + 1) as f64;
-            out[k] = x[k].clamp(pk - clamp, pk + clamp);
+            out[k] = x[k].clamp(pk - (clamp - tight), pk + (clamp - tight));
+        }
+        if shared[vi] {
+            let mut c = [0.0; 3];
+            for &g in list {
+                let p = crossings[g].p();
+                for k in 0..3 {
+                    c[k] += p[k] / list.len() as f64;
+                }
+            }
+            let d = sub(c, m);
+            let l = dot(d, d).sqrt();
+            if l > 1e-12 {
+                for k in 0..3 {
+                    out[k] += SEP_PATCH * d[k] / l;
+                }
+            }
         }
         out
     };
@@ -540,7 +575,7 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
             tri_crossing.push(ci);
         }
     }
-    Dc { mesh, tri_crossing, crossings, normals }
+    Dc { mesh, tri_crossing, crossings }
 }
 
 /// Dual contouring in voxel units; triangles CCW from outside, one label per triangle.
@@ -707,38 +742,97 @@ mod tests {
         assert_eq!((r.open_edges, r.nonmanifold_edges), (0, 0), "{what}: {r:?}");
     }
 
+    /// Every 2x2x2 occupancy in a 4x4x4 grid and every 2x2x3 occupancy in a 4x4x5 grid (offset 1).
+    fn small_configs() -> Vec<(String, Occ)> {
+        let mut out = Vec::new();
+        for (h, n) in [(2i32, 256u32), (3, 4096)] {
+            for bits in 0..n {
+                let o = occ(4, 4, h as usize + 2, |x, y, z| {
+                    let inside = (1..3).contains(&x) && (1..3).contains(&y) && (1..h + 1).contains(&z);
+                    (inside && bits >> ((x - 1) + 2 * (y - 1) + 4 * (z - 1)) & 1 == 1) as u16
+                });
+                out.push((format!("2x2x{h} {bits:#014b}"), o));
+            }
+        }
+        out
+    }
+
+    /// Seeded noise grids (beyond the brief): they mix every cell and face configuration.
+    fn random_grids() -> Vec<(String, Occ)> {
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut out = Vec::new();
+        for seed in 0..300 {
+            let mut label = vec![0u16; 7 * 7 * 7];
+            for l in label.iter_mut() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *l = ((s >> 33) % 100 < 45 + (seed % 3) * 5) as u16;
+            }
+            out.push((format!("seed {seed}"), Occ { w: 7, d: 7, h: 7, label }));
+        }
+        out
+    }
+
     #[test]
     fn all_small_configs_manifold() {
-        // every 2x2x2 occupancy in a 4x4x4 grid, every 2x2x3 occupancy in a 4x4x5 grid (offset 1)
-        for bits in 0u32..256 {
-            let o = occ(4, 4, 4, |x, y, z| {
-                let inside = (1..3).contains(&x) && (1..3).contains(&y) && (1..3).contains(&z);
-                (inside && bits >> ((x - 1) + 2 * (y - 1) + 4 * (z - 1)) & 1 == 1) as u16
-            });
-            assert_manifold(&o, &format!("2x2x2 {bits:#010b}"));
-        }
-        for bits in 0u32..4096 {
-            let o = occ(4, 4, 5, |x, y, z| {
-                let inside = (1..3).contains(&x) && (1..3).contains(&y) && (1..4).contains(&z);
-                (inside && bits >> ((x - 1) + 2 * (y - 1) + 4 * (z - 1)) & 1 == 1) as u16
-            });
-            assert_manifold(&o, &format!("2x2x3 {bits:#014b}"));
+        for (what, o) in small_configs() {
+            assert_manifold(&o, &what);
         }
     }
 
     #[test]
     fn random_grids_manifold() {
-        // beyond the brief: noise grids mix every cell and face configuration
-        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
-        for seed in 0..300 {
-            let n = 7 * 7 * 7;
-            let mut label = vec![0u16; n];
-            for l in label.iter_mut() {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                *l = ((s >> 33) % 100 < 45 + (seed % 3) * 5) as u16;
-            }
-            let o = Occ { w: 7, d: 7, h: 7, label };
-            assert_manifold(&o, &format!("seed {seed}"));
+        for (what, o) in random_grids() {
+            assert_manifold(&o, &what);
         }
+    }
+
+    /// Problems a position weld (step 1/1024, as Mesh's weld key) or shading would hit:
+    /// two distinct vertices within 1/1024 on every axis, or a triangle with area < 1e-9.
+    fn degenerate(m: &LabeledMesh) -> Vec<String> {
+        let mut bad = Vec::new();
+        for (ti, t) in m.tris.iter().enumerate() {
+            let n = tri_normal(*t, &m.verts);
+            let area = 0.5 * dot(n, n).sqrt();
+            if area < 1e-9 {
+                bad.push(format!("triangle {ti} {t:?} area {area:e}"));
+            }
+        }
+        let mut order: Vec<usize> = (0..m.verts.len()).collect();
+        order.sort_by(|&a, &b| m.verts[a][0].total_cmp(&m.verts[b][0]));
+        let step = 1.0 / 1024.0;
+        for (n, &i) in order.iter().enumerate() {
+            for &j in &order[n + 1..] {
+                if m.verts[j][0] - m.verts[i][0] >= step {
+                    break;
+                }
+                if (0..3).all(|k| (m.verts[i][k] - m.verts[j][k]).abs() < step) {
+                    bad.push(format!("vertices {i} {:?} and {j} {:?} coincide", m.verts[i], m.verts[j]));
+                }
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn no_degenerate_or_coincident() {
+        let p = SmoothParams::for_scale(1, 0.5);
+        let mut cases: Vec<(String, Occ)> = vec![
+            ("sphere".into(), sphere()),
+            ("stair".into(), occ(8, 8, 8, |x, _, z| (z <= x) as u16)),
+            (
+                "box".into(),
+                occ(12, 12, 12, |x, y, z| ((1..11).contains(&x) && (1..11).contains(&y) && (1..11).contains(&z)) as u16),
+            ),
+        ];
+        cases.extend(small_configs());
+        cases.extend(random_grids());
+        let mut failed = Vec::new();
+        for (what, o) in &cases {
+            let bad = degenerate(&dual_contour(o, &p));
+            if !bad.is_empty() {
+                failed.push(format!("{what}: {} problems, first {}", bad.len(), bad[0]));
+            }
+        }
+        assert!(failed.is_empty(), "{} of {} cases fail:\n{}", failed.len(), cases.len(), failed[..failed.len().min(20)].join("\n"));
     }
 }
