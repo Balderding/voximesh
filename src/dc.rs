@@ -76,28 +76,71 @@ pub fn in_band(o: &Occ, q: [f64; 3], band: f64) -> bool {
     false
 }
 
-/// 3D prefix sums over a grid: per corner (x, y, z) the sums of `f` over voxels below it.
-struct SummedVolume<const N: usize> {
-    dims: [usize; 3],
-    table: Vec<[i64; N]>,
+/// A summed-volume table entry. `u32` adds and subtracts modulo 2^32: inclusion-exclusion then
+/// still gives every window sum exactly as long as the true (non-negative) window sum is below
+/// 2^32, at half the memory of `i64`.
+trait Cell: Copy + Default {
+    fn add(self, o: Self) -> Self;
+    fn sub(self, o: Self) -> Self;
+    fn from_i64(v: i64) -> Self;
+    fn to_i64(self) -> i64;
 }
 
-impl<const N: usize> SummedVolume<N> {
+impl Cell for u32 {
+    fn add(self, o: Self) -> Self {
+        self.wrapping_add(o)
+    }
+    fn sub(self, o: Self) -> Self {
+        self.wrapping_sub(o)
+    }
+    fn from_i64(v: i64) -> Self {
+        v as u32
+    }
+    fn to_i64(self) -> i64 {
+        self as i64
+    }
+}
+
+impl Cell for i64 {
+    fn add(self, o: Self) -> Self {
+        self + o
+    }
+    fn sub(self, o: Self) -> Self {
+        self - o
+    }
+    fn from_i64(v: i64) -> Self {
+        v
+    }
+    fn to_i64(self) -> i64 {
+        self
+    }
+}
+
+/// 3D prefix sums over a grid: per corner (x, y, z) the sums of `f` over voxels below it.
+struct SummedVolume<const N: usize, T: Cell> {
+    dims: [usize; 3],
+    table: Vec<[T; N]>,
+}
+
+impl<const N: usize, T: Cell> SummedVolume<N, T> {
     fn new(o: &Occ, f: impl Fn(usize, usize, usize, u16) -> [i64; N]) -> Self {
         let (w, d, h) = (o.w, o.d, o.h);
         let at = |x: usize, y: usize, z: usize| x + (w + 1) * (y + (d + 1) * z);
-        let mut table = vec![[0i64; N]; (w + 1) * (d + 1) * (h + 1)];
+        let mut table = vec![[T::default(); N]; (w + 1) * (d + 1) * (h + 1)];
         for z in 1..=h {
             for y in 1..=d {
                 for x in 1..=w {
                     let own = f(x - 1, y - 1, z - 1, o.label[(x - 1) + w * ((y - 1) + d * (z - 1))]);
-                    let mut v = [0i64; N];
+                    let mut v = [T::default(); N];
                     for k in 0..N {
-                        v[k] = own[k] + table[at(x - 1, y, z)][k] + table[at(x, y - 1, z)][k] + table[at(x, y, z - 1)][k]
-                            - table[at(x - 1, y - 1, z)][k]
-                            - table[at(x - 1, y, z - 1)][k]
-                            - table[at(x, y - 1, z - 1)][k]
-                            + table[at(x - 1, y - 1, z - 1)][k];
+                        v[k] = T::from_i64(own[k])
+                            .add(table[at(x - 1, y, z)][k])
+                            .add(table[at(x, y - 1, z)][k])
+                            .add(table[at(x, y, z - 1)][k])
+                            .sub(table[at(x - 1, y - 1, z)][k])
+                            .sub(table[at(x - 1, y, z - 1)][k])
+                            .sub(table[at(x, y - 1, z - 1)][k])
+                            .add(table[at(x - 1, y - 1, z - 1)][k]);
                     }
                     table[at(x, y, z)] = v;
                 }
@@ -120,35 +163,38 @@ impl<const N: usize> SummedVolume<N> {
         }
         let (w, d) = (self.dims[0], self.dims[1]);
         let t = |x: usize, y: usize, z: usize| self.table[x + (w + 1) * (y + (d + 1) * z)];
-        let mut v = [0i64; N];
-        for (corner, sign) in [
-            ([b[0], b[1], b[2]], 1),
-            ([a[0], b[1], b[2]], -1),
-            ([b[0], a[1], b[2]], -1),
-            ([b[0], b[1], a[2]], -1),
-            ([a[0], a[1], b[2]], 1),
-            ([a[0], b[1], a[2]], 1),
-            ([b[0], a[1], a[2]], 1),
-            ([a[0], a[1], a[2]], -1),
+        let mut v = [T::default(); N];
+        for (corner, plus) in [
+            ([b[0], b[1], b[2]], true),
+            ([a[0], b[1], b[2]], false),
+            ([b[0], a[1], b[2]], false),
+            ([b[0], b[1], a[2]], false),
+            ([a[0], a[1], b[2]], true),
+            ([a[0], b[1], a[2]], true),
+            ([b[0], a[1], a[2]], true),
+            ([a[0], a[1], a[2]], false),
         ] {
             let c = t(corner[0], corner[1], corner[2]);
             for k in 0..N {
-                v[k] += sign * c[k];
+                v[k] = if plus { v[k].add(c[k]) } else { v[k].sub(c[k]) };
             }
         }
-        v
+        v.map(T::to_i64)
     }
 }
 
 /// `in_band` for one grid and band from a summed-volume table: O(1) per call, identical
 /// answers (in band = the window holds some filled voxels but is not all filled).
+/// The table is `u32` (4 B per grid corner): a window never holds more voxels than the grid,
+/// so its count stays below 2^32.
 pub struct BandField {
     band: f64,
-    sv: SummedVolume<1>,
+    sv: SummedVolume<1, u32>,
 }
 
 impl BandField {
     pub fn new(o: &Occ, band: f64) -> BandField {
+        assert!(((o.w * o.d * o.h) as u64) < 1 << 32, "grid too large for the band table");
         BandField { band, sv: SummedVolume::new(o, |_, _, _, l| [(l != 0) as i64]) }
     }
 
@@ -210,23 +256,46 @@ pub fn outward(o: &Occ, q: [f64; 3], radius: usize) -> Option<[f64; 3]> {
 
 /// `outward` for one grid and radius from a summed-volume table (3D prefix sums of the filled
 /// count and of x, y, z over filled voxels): O(1) per call, identical results (integer sums).
+/// The table is `u32` (16 B per grid corner) when every window sum stays below 2^32, else `i64`.
 pub struct OutwardField {
     radius: usize,
-    sv: SummedVolume<4>,
+    sv: OutwardSums,
+}
+
+enum OutwardSums {
+    Narrow(SummedVolume<4, u32>),
+    Wide(SummedVolume<4, i64>),
+}
+
+fn outward_cell(x: usize, y: usize, z: usize, l: u16) -> [i64; 4] {
+    let f = (l != 0) as i64;
+    [f, f * x as i64, f * y as i64, f * z as i64]
 }
 
 impl OutwardField {
     pub fn new(o: &Occ, radius: usize) -> OutwardField {
-        let sv = SummedVolume::new(o, |x, y, z, l| {
-            let f = (l != 0) as i64;
-            [f, f * x as i64, f * y as i64, f * z as i64]
-        });
+        // a window holds at most min(grid, (2r+2)^3) voxels, each coordinate below the longest side
+        let side = 2 * radius as u128 + 2;
+        let count = (side * side * side).min((o.w * o.d * o.h) as u128);
+        let narrow = count * (o.w.max(o.d).max(o.h) as u128 + 1) < 1 << 32;
+        OutwardField::with_table(o, radius, narrow)
+    }
+
+    fn with_table(o: &Occ, radius: usize, narrow: bool) -> OutwardField {
+        let sv = if narrow {
+            OutwardSums::Narrow(SummedVolume::new(o, outward_cell))
+        } else {
+            OutwardSums::Wide(SummedVolume::new(o, outward_cell))
+        };
         OutwardField { radius, sv }
     }
 
     pub fn get(&self, q: [f64; 3]) -> Option<[f64; 3]> {
         let (lo, hi) = outward_window(q, self.radius);
-        let v = self.sv.sum(lo, hi);
+        let v = match &self.sv {
+            OutwardSums::Narrow(sv) => sv.sum(lo, hi),
+            OutwardSums::Wide(sv) => sv.sum(lo, hi),
+        };
         outward_from_sums(v[0], [v[1], v[2], v[3]], q)
     }
 }
@@ -914,6 +983,24 @@ mod tests {
             let c = |v: i32| v as f64 + 0.5 - 8.0;
             (c(x) * c(x) + c(y) * c(y) + c(z) * c(z) <= 36.0) as u16
         })
+    }
+
+    #[test]
+    fn outward_tables_agree() {
+        // a long grid, so the u32 prefix sums themselves wrap (x sums reach ~2^33)
+        let o = occ(4096, 64, 33, |x, y, z| ((x * 7 + y * 3 + z) % 5 != 0) as u16);
+        let (n, w) = (OutwardField::with_table(&o, 3, true), OutwardField::with_table(&o, 3, false));
+        assert!(matches!(OutwardField::new(&o, 3).sv, OutwardSums::Narrow(_)));
+        let mut s: u64 = 5;
+        for _ in 0..2000 {
+            let mut q = [0.0; 3];
+            for (k, dim) in [o.w, o.d, o.h].into_iter().enumerate() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                q[k] = ((s >> 33) % 100_000) as f64 / 100_000.0 * (dim as f64 + 4.0) - 2.0;
+            }
+            assert_eq!(n.get(q), w.get(q), "at {q:?}");
+            assert_eq!(n.get(q), outward(&o, q, 3), "at {q:?}");
+        }
     }
 
     #[test]
