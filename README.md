@@ -145,6 +145,9 @@ Every run writes `report.json` and `report.txt` into the output folder (one row 
 | `recipe` | file name of the recipe used, empty without one |
 | `outputs` | files written (NNN.obj, NNN.mtl, `.glb` for the Blender target, `.stage0.vox` with `--voxels`) |
 
+The gates below (closed and manifold, triangle cap, pieces, resting and contact, sprite match) apply to the uwr
+target only; Blender rows still report `silhouette` and `colour` but are not failed by them.
+
 The uwr gate: closed, manifold, at most 4096 triangles, one piece per body. A converted row must also match its
 sprite (silhouette at least 0.95, colour at most 90; pure black pixels of the sprite are ignored, they are the
 outline) and, for `separate`, every body must rest on the floor without touching another. Several failures are

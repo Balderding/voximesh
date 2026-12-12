@@ -430,14 +430,6 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         return r;
     }
     let mut outputs: Vec<String> = Vec::new();
-    if cfg.voxels {
-        let name = stage0_vox_name(&stem);
-        let w = stage0::to_vox(&so, &sprite).and_then(|v| vox::write(&out_dir.join(&name), &v));
-        if let Err(e) = w {
-            fail_stage(&mut r, format!("write failed: {e}"));
-            return r;
-        }
-    }
     let written: Result<(), String> = match target {
         Target::Uwr => {
             let mut header = uwr_header(&stem, &um, rep.open_edges);
@@ -455,7 +447,13 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     }
     outputs.extend(output_names(&stem, target));
     if cfg.voxels {
-        outputs.push(stage0_vox_name(&stem));
+        let name = stage0_vox_name(&stem);
+        let w = stage0::to_vox(&so, &sprite).and_then(|v| vox::write(&out_dir.join(&name), &v));
+        if let Err(e) = w {
+            fail_stage(&mut r, format!("write failed: {e}"));
+            return r;
+        }
+        outputs.push(name);
     }
     r.outputs = outputs;
     if !fails.is_empty() {

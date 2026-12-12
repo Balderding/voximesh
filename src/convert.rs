@@ -14,7 +14,7 @@ pub struct Converted {
     /// Voxel units.
     pub mesh: Mesh,
     pub bodies: usize,
-    #[cfg_attr(not(test), allow(dead_code))] // read by tests
+    #[cfg(test)]
     pub triangles_before: usize,
     pub reached: usize,
     pub rest_ok: Result<(), String>,
@@ -25,6 +25,7 @@ struct Smoothed {
     lm: LabeledMesh,
     /// (body id, part id) per triangle label, both from 1, ascending.
     pairs: Vec<(u16, u16)>,
+    #[cfg(test)]
     triangles_before: usize,
     reached: usize,
 }
@@ -79,6 +80,7 @@ fn smooth(so: &Solid, r: &Recipe, tri_budget: usize) -> Smoothed {
         lm.tris.extend(m.tris.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
         lm.label.extend(m.label.iter().map(|&l| l - 1));
     }
+    #[cfg(test)]
     let triangles_before = lm.tris.len();
 
     // One band and outward field over the whole solid. Bodies are mostly apart by empty voxels,
@@ -91,7 +93,13 @@ fn smooth(so: &Solid, r: &Recipe, tri_budget: usize) -> Smoothed {
         drop(all);
         decimate(&mut lm, tri_budget, &|v| band.get(v), &|v| out.get(v))
     };
-    Smoothed { lm, pairs, triangles_before, reached }
+    Smoothed {
+        lm,
+        pairs,
+        #[cfg(test)]
+        triangles_before,
+        reached,
+    }
 }
 
 /// Body id per vertex of `lm` (from its triangles' labels).
@@ -249,7 +257,14 @@ pub fn convert(so: &Solid, r: &Recipe, tri_budget: usize) -> Converted {
     } else {
         Ok(())
     };
-    Converted { mesh, bodies: so.bodies, triangles_before: s.triangles_before, reached: s.reached, rest_ok }
+    Converted {
+        mesh,
+        bodies: so.bodies,
+        #[cfg(test)]
+        triangles_before: s.triangles_before,
+        reached: s.reached,
+        rest_ok,
+    }
 }
 
 /// Part colour, or the part's gradient at the face centroid (voxel units) in 16 steps.

@@ -515,3 +515,51 @@ fn voxels_flag() {
     run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
     assert!(!out.join("002.stage0.vox").exists());
 }
+
+#[test]
+fn converted_gate_fail_row() {
+    let d = tmp("conv_gatefail");
+    let a = [200u8, 120, 40, 255];
+    let t = [0u8; 4];
+    // two bodies that meet only at a corner
+    std::fs::write(d.join("005-corner.png"), rgba_png(2, 2, &[a, t, t, a])).unwrap();
+    std::fs::write(
+        d.join("005-corner.recipe.json"),
+        r#"{"voximesh_recipe":1,"pieces":"separate","parts":[{"name":"p","rest":true,"recipe":"slab","thickness":2}]}"#,
+    )
+    .unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("005-corner.png")), "-o", &s(&out)]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "gate-fail", "{r}");
+    assert!(!json_field(r, "reason").is_empty(), "{r}");
+    assert_eq!(json_field(r, "stage"), "converted", "{r}");
+    assert!(out.join("005.obj").exists() && out.join("005.mtl").exists());
+}
+
+#[test]
+fn converted_over_budget_row() {
+    let d = plank_dir("conv_budget");
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--budget", "4"]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "over-budget", "{r}");
+    assert!(json_field(r, "reason").ends_with("triangles > 4"), "{r}");
+    assert!(out.join("002.obj").exists());
+}
+
+#[test]
+fn converted_blender_target() {
+    let d = plank_dir("conv_blender");
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--target", "blender"]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(json_field(r, "status"), "ok", "{r}");
+    assert_eq!(json_field(r, "stage"), "converted", "{r}");
+    for n in ["002-plank.obj", "002-plank.mtl", "002-plank.glb"] {
+        assert!(out.join(n).exists(), "{n}");
+    }
+}
