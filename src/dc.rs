@@ -56,6 +56,7 @@ fn band_window(q: [f64; 3], band: f64) -> ([i32; 3], [i32; 3]) {
 /// True when the cube `[q - band, q + band]` overlaps (with positive volume) at least one filled
 /// and one empty voxel; outside the grid counts as empty. Reference scan; `BandField` gives the
 /// same answers in O(1) per call.
+#[cfg_attr(not(test), allow(dead_code))] // test oracle
 pub fn in_band(o: &Occ, q: [f64; 3], band: f64) -> bool {
     let (lo, hi) = band_window(q, band);
     let (mut filled, mut empty) = (false, false);
@@ -236,6 +237,7 @@ fn outward_from_sums(n: i64, s: [i64; 3], q: [f64; 3]) -> Option<[f64; 3]> {
 /// voxels whose centres lie within radius + 0.5 of q on every axis (a (2*radius+1)^3-ish window,
 /// symmetric about q), normalised. None where that sum is ~0 (no direction). Reference scan;
 /// `OutwardField` gives the same values in O(1) per call.
+#[cfg_attr(not(test), allow(dead_code))] // test oracle
 pub fn outward(o: &Occ, q: [f64; 3], radius: usize) -> Option<[f64; 3]> {
     let (lo, hi) = outward_window(q, radius);
     let (mut n, mut s) = (0i64, [0i64; 3]);
@@ -586,7 +588,9 @@ fn separate_close(verts: &mut [[f64; 3]], vert_cell: &[[i32; 3]]) -> bool {
 struct Dc {
     mesh: LabeledMesh,
     /// Per triangle: index of the crossing it came from.
+    #[cfg_attr(not(test), allow(dead_code))] // read by tests
     tri_crossing: Vec<usize>,
+    #[cfg_attr(not(test), allow(dead_code))]
     crossings: Vec<Crossing>,
 }
 

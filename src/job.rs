@@ -1,10 +1,15 @@
 //! One model -> one result row; batches over worker threads; report writers.
 
 use crate::check::{front_matches, meshcheck};
+use crate::convert::{convert, uwr_mesh};
 use crate::flat::{detect, slab};
 use crate::grid::Grid;
 use crate::out_glb::write_glb;
 use crate::out_obj::{to_blender_space, to_uwr_space, uwr_header, write_obj, Target};
+use crate::recipe::{self, Recipe};
+use crate::sprite::{flat_grid, region_map, Sprite};
+use crate::spritegate::{gate, sprite_match};
+use crate::stage0;
 use crate::vox;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -14,6 +19,33 @@ use std::sync::Mutex;
 pub const MAX_JOBS: usize = 18;
 pub const DEFAULT_JOBS: usize = 16;
 pub const STAGE_SLAB: &str = "slab (unconverted)";
+pub const STAGE_CONVERTED: &str = "converted";
+
+/// Where recipes come from and what extra files a run writes.
+#[derive(Debug, Clone, Default)]
+pub struct Cfg {
+    /// `--recipe`: one recipe file for the single input.
+    pub recipe: Option<PathBuf>,
+    /// `--recipes`: folder of `<stem>.recipe.json` files.
+    pub recipes_dir: Option<PathBuf>,
+    /// `--voxels`: converted rows also write `<stem>.stage0.vox`.
+    pub voxels: bool,
+}
+
+/// The recipe of an input: `--recipe`; else `<recipes dir>/<stem>.recipe.json` when that file exists;
+/// else `<input dir>/<stem>.recipe.json` when it exists (only without `--recipes`); else none.
+pub fn find_recipe(input: &Path, cfg: &Cfg) -> Option<PathBuf> {
+    if let Some(r) = &cfg.recipe {
+        return Some(r.clone());
+    }
+    let name = format!("{}.recipe.json", stem_of(input));
+    let dir = match &cfg.recipes_dir {
+        Some(d) => d.clone(),
+        None => input.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+    };
+    let p = dir.join(name);
+    if p.is_file() { Some(p) } else { None }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Budget {
@@ -55,12 +87,12 @@ pub fn surface_cells(g: &Grid) -> usize {
     n
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JobResult {
     pub input: String,
     /// ok | over-budget | gate-fail | needs-approach-a | empty | error
     pub status: String,
-    /// "slab (unconverted)" for flat-slab output, "" otherwise
+    /// "slab (unconverted)" for flat-slab output, "converted" for recipe output, "" otherwise
     pub stage: String,
     pub reason: String,
     /// notes from reading the file (several models, ...); never change the status
@@ -68,6 +100,13 @@ pub struct JobResult {
     pub faces: usize,
     pub triangles: usize,
     pub pieces: usize,
+    /// Bodies of a converted row; 0 for slabs.
+    pub bodies: usize,
+    /// Sprite-match scores of a converted row.
+    pub silhouette: Option<f64>,
+    pub colour: Option<f64>,
+    /// File name of the recipe used; empty without one.
+    pub recipe: String,
     pub outputs: Vec<String>,
 }
 
@@ -82,6 +121,10 @@ impl JobResult {
             faces: 0,
             triangles: 0,
             pieces: 0,
+            bodies: 0,
+            silhouette: None,
+            colour: None,
+            recipe: String::new(),
             outputs: vec![],
         }
     }
@@ -116,9 +159,15 @@ fn output_names(stem: &str, target: Target) -> Vec<String> {
     v
 }
 
+fn stage0_vox_name(stem: &str) -> String {
+    format!("{stem}.stage0.vox")
+}
+
 /// Removes the exact files this model would write, so a row that writes nothing never sits beside an old result.
 fn clear_outputs(out_dir: &Path, stem: &str, target: Target) -> Result<(), String> {
-    for n in output_names(stem, target) {
+    let mut names = output_names(stem, target);
+    names.push(stage0_vox_name(stem));
+    for n in names {
         match std::fs::remove_file(out_dir.join(&n)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -150,14 +199,18 @@ fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// Never panics: a panic becomes an `error` row.
-pub fn run_one(input: &Path, out_dir: &Path, target: Target, budget: &Budget) -> JobResult {
-    match catch_unwind(AssertUnwindSafe(|| work(input, out_dir, target, budget))) {
+pub fn run_one(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg) -> JobResult {
+    match catch_unwind(AssertUnwindSafe(|| work(input, out_dir, target, budget, cfg))) {
         Ok(r) => r,
         Err(p) => JobResult::new(input, "error", &panic_text(p)),
     }
 }
 
-fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget) -> JobResult {
+fn is_vox(p: &Path) -> bool {
+    p.extension().map(|e| e.eq_ignore_ascii_case("vox")).unwrap_or(false)
+}
+
+fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg) -> JobResult {
     let mut r = JobResult::new(input, "error", "");
     // stale results of an earlier run go first, whatever this run ends up writing
     if let Ok(stem) = out_stem(input, target) {
@@ -166,15 +219,28 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget) -> JobRes
             return r;
         }
     }
-    let model = match vox::read(input) {
-        Ok(m) => m,
-        Err(e) => {
-            r.reason = e;
-            return r;
+    if let Some(rp) = find_recipe(input, cfg) {
+        return work_converted(input, &rp, out_dir, target, budget, cfg, r);
+    }
+    let g = if is_vox(input) {
+        let model = match vox::read(input) {
+            Ok(m) => m,
+            Err(e) => {
+                r.reason = e;
+                return r;
+            }
+        };
+        r.warnings = model.warnings.clone();
+        Grid::from_model(&model)
+    } else {
+        match Sprite::read(input).and_then(|s| flat_grid(&s)) {
+            Ok(g) => g,
+            Err(e) => {
+                r.reason = e;
+                return r;
+            }
         }
     };
-    r.warnings = model.warnings.clone();
-    let g = Grid::from_model(&model);
     // decided before any writer runs: an empty mesh never reaches a writer
     if g.count() == 0 {
         r.status = "empty".into();
@@ -267,6 +333,149 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget) -> JobRes
     r
 }
 
+/// Voxel cells of the stage 0 solid with an empty 6-neighbour, as a grid-free count for the budget.
+fn solid_surface_cells(so: &stage0::Solid) -> usize {
+    let mut g = Grid::new(so.w, so.d, so.h, [[0u8; 4]; 256]);
+    for z in 0..so.h {
+        for y in 0..so.d {
+            for x in 0..so.w {
+                let i = x + so.w * (y + so.d * z);
+                if so.part[i] != 0 && so.body[i] != 0 {
+                    g.set(x, y, z, 1);
+                }
+            }
+        }
+    }
+    surface_cells(&g)
+}
+
+/// A recipe row: sprite -> stage 0 -> convert -> gates -> files.
+fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg, mut r: JobResult) -> JobResult {
+    r.recipe = rp.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = match out_stem(input, target) {
+        Ok(s) => s,
+        Err(e) => {
+            r.reason = e;
+            return r;
+        }
+    };
+    let sprite = match Sprite::read(input) {
+        Ok(s) => s,
+        Err(e) => {
+            r.reason = e;
+            return r;
+        }
+    };
+    let recipe: Recipe = match recipe::load(rp) {
+        Ok(x) => x,
+        Err(e) => {
+            r.reason = e;
+            return r;
+        }
+    };
+    let so = match stage0::build(&sprite, &recipe) {
+        Ok(s) => s,
+        Err(e) => {
+            r.reason = e;
+            return r;
+        }
+    };
+    let rmap = region_map(&sprite, recipe.outline);
+    if let Err(e) = stage0::front_ok(&so, &sprite, &rmap) {
+        r.reason = format!("stage 0 front: {e}");
+        return r;
+    }
+    let surf = solid_surface_cells(&so) / (so.scale * so.scale);
+    let limit = match target {
+        Target::Uwr => budget_limit(budget, target, surf).min(4096),
+        Target::Blender => budget_limit(budget, target, surf),
+    };
+    let c = convert(&so, &recipe, limit);
+    if c.mesh.faces.is_empty() {
+        r.status = "empty".into();
+        r.reason = "mesh has no faces".into();
+        return r;
+    }
+    let um = uwr_mesh(&c, &so);
+    let rep = meshcheck(&um);
+    let mut fails: Vec<String> = Vec::new();
+    let sc = sprite_match(&um, &sprite);
+    r.silhouette = Some(sc.silhouette);
+    r.colour = Some(sc.colour);
+    if target == Target::Uwr {
+        if let Err(e) = rep.uwr_ok_pieces(c.bodies) {
+            fails.push(e);
+        }
+        if let Err(e) = &c.rest_ok {
+            fails.push(e.clone());
+        }
+        if let Err(e) = gate(&sc) {
+            fails.push(e);
+        }
+    }
+    r.stage = STAGE_CONVERTED.into();
+    r.faces = c.mesh.faces.len();
+    r.triangles = c.mesh.tri_count();
+    r.pieces = rep.pieces;
+    r.bodies = c.bodies;
+    let fail_stage = |r: &mut JobResult, reason: String| {
+        r.status = "error".into();
+        r.stage.clear();
+        r.silhouette = None;
+        r.colour = None;
+        r.reason = reason;
+    };
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        fail_stage(&mut r, format!("cannot create {}: {e}", out_dir.display()));
+        return r;
+    }
+    let mut outputs: Vec<String> = Vec::new();
+    if cfg.voxels {
+        let name = stage0_vox_name(&stem);
+        let w = stage0::to_vox(&so, &sprite).and_then(|v| vox::write(&out_dir.join(&name), &v));
+        if let Err(e) = w {
+            fail_stage(&mut r, format!("write failed: {e}"));
+            return r;
+        }
+    }
+    let written: Result<(), String> = match target {
+        Target::Uwr => {
+            let mut header = uwr_header(&stem, &um, rep.open_edges);
+            header.push(format!("converted: recipe {}, parts {}, bodies {}", r.recipe, recipe.parts.len(), c.bodies));
+            write_obj(out_dir, &stem, &um, true, &header)
+        }
+        Target::Blender => {
+            let m = to_blender_space(&c.mesh);
+            write_obj(out_dir, &stem, &m, false, &[]).and_then(|_| write_glb(&out_dir.join(format!("{stem}.glb")), &m))
+        }
+    };
+    if let Err(e) = written {
+        fail_stage(&mut r, format!("write failed: {e}"));
+        return r;
+    }
+    outputs.extend(output_names(&stem, target));
+    if cfg.voxels {
+        outputs.push(stage0_vox_name(&stem));
+    }
+    r.outputs = outputs;
+    if !fails.is_empty() {
+        r.status = "gate-fail".into();
+        r.reason = fails.join("; ");
+        return r;
+    }
+    let (n, what) = match target {
+        Target::Uwr => (c.reached, "triangles"),
+        Target::Blender => (c.reached, "faces"),
+    };
+    if n > limit {
+        r.status = "over-budget".into();
+        r.reason = format!("{n} {what} > {limit}");
+        return r;
+    }
+    r.status = "ok".into();
+    r
+}
+
 pub fn resolve_jobs(requested: Option<usize>, available: usize) -> usize {
     match requested {
         Some(n) => n.clamp(1, MAX_JOBS),
@@ -275,7 +484,7 @@ pub fn resolve_jobs(requested: Option<usize>, available: usize) -> usize {
 }
 
 /// Runs every input on `jobs` worker threads; the result vector is in input order.
-pub fn run_batch(inputs: &[PathBuf], out_dir: &Path, target: Target, budget: &Budget, jobs: usize) -> Vec<JobResult> {
+pub fn run_batch(inputs: &[PathBuf], out_dir: &Path, target: Target, budget: &Budget, jobs: usize, cfg: &Cfg) -> Vec<JobResult> {
     // duplicate output names are decided up front, in input order, so the result is deterministic
     let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut dup: Vec<Option<String>> = vec![None; inputs.len()];
@@ -303,7 +512,7 @@ pub fn run_batch(inputs: &[PathBuf], out_dir: &Path, target: Target, budget: &Bu
                 }
                 let r = match &dup[i] {
                     Some(d) => JobResult::new(&inputs[i], "error", d),
-                    None => run_one(&inputs[i], out_dir, target, budget),
+                    None => run_one(&inputs[i], out_dir, target, budget, cfg),
                 };
                 slots.lock().unwrap()[i] = Some(r);
             });
@@ -329,12 +538,19 @@ fn json_str(s: &str) -> String {
     o
 }
 
+fn num3(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{x:.3}"),
+        None => "null".to_string(),
+    }
+}
+
 pub fn report_json(rs: &[JobResult]) -> String {
     let mut o = String::from("[\n");
     for (i, r) in rs.iter().enumerate() {
         let outs: Vec<String> = r.outputs.iter().map(|s| json_str(s)).collect();
         o.push_str(&format!(
-            "  {{\"input\": {}, \"status\": {}, \"stage\": {}, \"reason\": {}, \"warnings\": [{}], \"faces\": {}, \"triangles\": {}, \"pieces\": {}, \"outputs\": [{}]}}{}\n",
+            "  {{\"input\": {}, \"status\": {}, \"stage\": {}, \"reason\": {}, \"warnings\": [{}], \"faces\": {}, \"triangles\": {}, \"pieces\": {}, \"bodies\": {}, \"silhouette\": {}, \"colour\": {}, \"recipe\": {}, \"outputs\": [{}]}}{}\n",
             json_str(&r.input),
             json_str(&r.status),
             json_str(&r.stage),
@@ -343,6 +559,10 @@ pub fn report_json(rs: &[JobResult]) -> String {
             r.faces,
             r.triangles,
             r.pieces,
+            r.bodies,
+            num3(r.silhouette),
+            num3(r.colour),
+            json_str(&r.recipe),
             outs.join(", "),
             if i + 1 < rs.len() { "," } else { "" }
         ));
@@ -359,6 +579,9 @@ pub fn report_txt(rs: &[JobResult], jobs: usize) -> String {
         o.push_str(&format!("{}  {}  {}/{}  {}  {}", r.status, name, r.faces, r.triangles, r.pieces, r.reason));
         if !r.stage.is_empty() {
             o.push_str(&format!("  [{}]", r.stage));
+        }
+        if let (Some(s), Some(c)) = (r.silhouette, r.colour) {
+            o.push_str(&format!("  sil {s:.3} col {c:.0}"));
         }
         o.push('\n');
         for w in &r.warnings {
@@ -382,14 +605,14 @@ pub fn write_reports(out_dir: &Path, rs: &[JobResult], jobs: usize) -> Result<()
     Ok(())
 }
 
-/// Folder -> every `*.vox` sorted by name; otherwise a list file (one path per line, `#` comments;
+/// Folder -> every `*.vox` and `*.png` sorted by lower-case name; otherwise a list file (one path per line, `#` comments;
 /// relative paths resolve against the list file's folder).
 pub fn collect_inputs(src: &Path) -> Result<Vec<PathBuf>, String> {
     if src.is_dir() {
         let mut v: Vec<PathBuf> = std::fs::read_dir(src)
             .map_err(|e| format!("cannot read {}: {e}", src.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && p.extension().map(|x| x.eq_ignore_ascii_case("vox")).unwrap_or(false))
+            .filter(|p| p.is_file() && p.extension().map(|x| x.eq_ignore_ascii_case("vox") || x.eq_ignore_ascii_case("png")).unwrap_or(false))
             .collect();
         v.sort_by_key(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()));
         Ok(v)

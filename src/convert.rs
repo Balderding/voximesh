@@ -14,6 +14,7 @@ pub struct Converted {
     /// Voxel units.
     pub mesh: Mesh,
     pub bodies: usize,
+    #[cfg_attr(not(test), allow(dead_code))] // read by tests
     pub triangles_before: usize,
     pub reached: usize,
     pub rest_ok: Result<(), String>,

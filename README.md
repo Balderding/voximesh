@@ -3,9 +3,10 @@
 Turn voxel models (MagicaVoxel `.vox`) and small pixel-art sprites into clean polygon meshes that follow the
 shape the voxels *mean*, not their stair steps.
 
-> **Status:** early. Phase 1 works: flat items become closed slab meshes, written as uwr OBJ or Blender OBJ/glb,
-> single or in batches with a report. Smooth surfaces, shape recipes, drawn faces and the window/MCP parts are not
-> built yet (the list below is the plan).
+> **Status:** early. Phases 1 and 2 work from the command line: flat models become closed slab meshes, and a
+> sprite plus a recipe file becomes a smooth, coloured, decimated mesh that is checked against the sprite. Both are
+> written as uwr OBJ or Blender OBJ/glb, single or in batches with a report. Drawn faces and the window/MCP parts
+> are not built yet (the list below is the plan).
 
 ## What it will do
 
@@ -45,16 +46,87 @@ Tests that need real model files read the folder in `VOXIMESH_TEST_DATA` (it hol
 
 ## Command line
 
-- `voximesh <in.vox> -o <outdir> [--target uwr|blender] [--budget low|high|N]`
-- `voximesh --batch <folder|list.txt> -o <outdir> [--target ...] [--budget ...] [--jobs N]` (default jobs
-  min(16, cores), at most 18)
+- `voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--voxels]`
+- `voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--voxels]`
+  (default jobs min(16, cores), at most 18). A folder collects `*.vox` and `*.png`, sorted by lower-case name; an
+  item id present as both is a duplicate error row. `--recipe` goes with one input only (with `--batch` it is a
+  usage error, exit 1); use `--recipes <dir>` for a batch.
+- `voximesh --regions <sprite.png|in.vox> [--outline drop|keep]` prints the region map of a sprite (see
+  Recipes) to stdout and exits 0; an unreadable input exits 1 with the reason.
+- `--voxels`: converted rows also write `<name>.stage0.vox`, the stage 0 voxels (every voxel in the exact colour
+  of the sprite pixel in front of it), for looking at in a voxel editor.
 - A list file has one path per line (`#` comments); relative paths are relative to the list file's folder.
+- Recipe lookup per input: the `--recipe` file; else `<recipes dir>/<name>.recipe.json` when `--recipes` is given and
+  the file exists; else `<input folder>/<name>.recipe.json` when it exists (only without `--recipes`); else no
+  recipe. `<name>` is the input file name without its extension. Without a recipe a `.png` becomes a slab (every
+  opaque pixel one voxel, outline kept) and a `.vox` goes the slab way as before.
 - Before a model is written, its old output files (the exact names it would write) are removed, so a failed
   or empty row never sits beside an old result.
 - Exit code: 0 = every row ok, 2 = some row not ok, 1 = bad arguments.
-- Flat models come out as slabs. **A slab is a pipeline stage, not a finished uwr item**: the report marks it
-  `slab (unconverted)`, and it is converted to a real mesh in a later step. Do not install or review a slab as a
-  finished item.
+- Without a recipe, flat models come out as slabs. **A slab is a pipeline stage, not a finished uwr item**: the
+  report marks it `slab (unconverted)`; give it a recipe to convert it to a real mesh. Do not install or review a
+  slab as a finished item.
+
+### Recipes
+
+A recipe is a small JSON file next to a sprite (`<name>.recipe.json`). It says which part of the sprite becomes
+which shape. voximesh reads the sprite (a PNG, or a flat `.vox`), splits it into **regions** (connected pixels of
+one colour; `--regions` prints the numbered map, `.` is transparent, `#` a dropped outline pixel), groups regions
+into **parts**, and builds the thickness behind the front of every part from the part's shape. The front view stays
+equal to the sprite. Then the voxels are smoothed into a surface, decimated to the budget, coloured, and checked
+against the sprite.
+
+```json
+{
+  "voximesh_recipe": 1,
+  "item": "plank",
+  "scale": 4,
+  "outline": "drop",
+  "pieces": "one",
+  "colour": "part",
+  "band": 0.5,
+  "floor_deg": 58,
+  "parts": [
+    {"name": "board", "rest": true, "recipe": "slab", "thickness": 2}
+  ]
+}
+```
+
+Top-level keys (all but `voximesh_recipe` and `parts` are optional; an unknown key is an error row, for example
+`recipe: unknown key thiknes`):
+
+| key | default | meaning |
+| --- | --- | --- |
+| `voximesh_recipe` | required | format number, must be 1 |
+| `item` | none | free text label |
+| `scale` | 4 | voxels per sprite pixel, whole number 1 to 8 |
+| `outline` | `drop` | `drop`: black outline pixels are not part of the body; `keep`: they are body pixels |
+| `pieces` | `one` | `one`: the parts must form one connected body; `separate`: items drawn as separate bits (each connected piece of the sprite is its own body, and every body rests on the floor) |
+| `colour` | `part` | `part`: one flat colour per part; `gradient`: a 16-step gradient of the part's own tones |
+| `band` | 0.5 | how far the smooth surface may move from the voxel surface, in sprite pixels (above 0 up to 0.5); smaller stays closer to the voxels |
+| `floor_deg` | 58 | for `separate`: the tilt in degrees (1 to 89) of the floor the bodies are rested on |
+| `parts` | required | list of parts, not empty |
+
+A part has `name`, a `recipe` (shape) with its numbers, and chooses its pixels with `regions` (region numbers),
+`colours` (6-digit hex colours), or neither (`rest`: true, at most one part, takes every region nobody else
+claimed). Optional `shift` (-16 to 16) moves the part's middle plane in depth. All lengths are in sprite pixels,
+above 0 and up to 32.
+
+| `recipe` | numbers | what they mean |
+| --- | --- | --- |
+| `slab` | `thickness` | total depth, constant |
+| `box` | `depth` | total depth, constant |
+| `roll` (`cylinder`) | `axis` (`auto`, `x`, `z`), `radius` (optional) | a tube lying along the axis (auto = the part's long direction); radius defaults to the part's half width |
+| `dome` | `centre`, `rim`, `falloff` (0.5 to 8, default 2) | depth at the middle of the part and at its edge; falloff shapes the curve between them |
+| `blade` (`taper`) | `spine`, `edge`, `axis` | depth along the middle line (spine) and at the cutting edges, tapering across the part |
+| `ball` (`sphere`) | `radius` (optional) | a sphere-like bulge; radius defaults to fit the part |
+| `rim` (`extrude-rim`) | `width`, `rim`, `inner` | depth `rim` within `width` pixels of the part's edge, `inner` further in |
+
+**Multi-piece items.** An item drawn as several separate bits (a pair of boots, a handful of coins) must say so
+with `"pieces": "separate"` in its recipe; the tool does not guess and does not hardcode any item. In uwr these
+are, for example, items 025 026 031 149 183 193 198 218 220 221 222 223 271 277 288 298. For `separate`, each bit
+becomes a body that rests on the floor; bodies that would touch only at a corner are reported (use
+`"outline": "keep"` or `"pieces": "one"`). With `one`, a sprite whose parts are not connected is an error row.
 
 ### Report
 
@@ -62,15 +134,24 @@ Every run writes `report.json` and `report.txt` into the output folder (one row 
 
 | field | meaning |
 | --- | --- |
-| `input` | the .vox file |
+| `input` | the .vox or .png file |
 | `status` | `ok`; `gate-fail` (written, but a check failed); `over-budget` (written, more triangles/faces than a numeric `--budget`); `needs-approach-a` (not flat: thicker than 2 voxels or mixed colours in a column; nothing written); `empty` (no voxels or no faces; nothing written); `error` (could not be read or written; nothing written) |
-| `stage` | how far the model is converted: `slab (unconverted)` for written flat slabs, empty otherwise |
+| `stage` | how far the model is converted: `slab (unconverted)` for written flat slabs, `converted` for recipe output, empty otherwise |
 | `reason` | why it failed a gate or errored, for example `12 pieces (need 1)` or `23264 triangles > 4096` |
 | `warnings` | problems in the .vox that did not stop the run (for example several models, only the first is used) |
 | `faces`, `triangles`, `pieces` | polygons written, triangles after triangulation, connected pieces |
-| `outputs` | files written (NNN.obj, NNN.mtl, and .glb for the Blender target) |
+| `bodies` | converted rows: bodies built from the recipe (0 for slabs) |
+| `silhouette`, `colour` | converted rows: how well the mesh seen from the sprite camera matches the sprite. `silhouette` is the share of picture pixels with the right inside/outside (1 = identical), `colour` the average colour distance on body pixels (0 = identical); `null` for slabs. report.txt shows them as `sil 0.973 col 41` |
+| `recipe` | file name of the recipe used, empty without one |
+| `outputs` | files written (NNN.obj, NNN.mtl, `.glb` for the Blender target, `.stage0.vox` with `--voxels`) |
 
-The uwr gate: closed, manifold, one piece, at most 4096 triangles.
+The uwr gate: closed, manifold, at most 4096 triangles, one piece per body. A converted row must also match its
+sprite (silhouette at least 0.95, colour at most 90; pure black pixels of the sprite are ignored, they are the
+outline) and, for `separate`, every body must rest on the floor without touching another. Several failures are
+joined by `; ` in `reason`. For a converted uwr row the OBJ header has a sixth line,
+`converted: recipe <file>, parts N, bodies N`. A converted row is `over-budget` when decimation could not get
+under the budget (`N triangles > L`; faces for the Blender target). Problems reading the sprite or recipe, or
+building stage 0, are `error` rows with the reason as printed.
 
 ### Output spaces
 
@@ -92,7 +173,8 @@ environment variables, so nothing machine-specific is in the repository:
 - `VOXIMESH_BLENDER`: the Blender executable.
 - `VOXIMESH_UWR`: the uwr game folder (holds `data/sprites/objects` and `work/weapons3d`).
 - `VOXIMESH_PY`: a Python with PIL for uwr's collage script (default: the Python running the tool).
-- `VOXIMESH_SPRITES`: the folder of original 16x16 sprite PNGs (tests that read them skip without it).
+- `VOXIMESH_SPRITES`: the folder of original 16x16 sprite PNGs (the tests that check converted meshes against
+  the real sprites read it and skip without it).
 
 A tool exits non-zero and prints the reason on stderr when Blender or a collage step fails or a picture is
 missing.

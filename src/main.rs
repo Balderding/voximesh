@@ -25,7 +25,7 @@ use job::Budget;
 use out_obj::Target;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: voximesh <in.vox> -o <outdir> [--target uwr|blender] [--budget low|high|N]\n       voximesh --batch <folder|list.txt> -o <outdir> [--target ...] [--budget ...] [--jobs N]";
+const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--voxels]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--voxels]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep]";
 
 fn bad(msg: &str) -> ! {
     eprintln!("voximesh: {msg}\n{USAGE}");
@@ -44,6 +44,9 @@ fn main() {
     let mut target = Target::Uwr;
     let mut budget: Option<Budget> = None;
     let mut jobs: Option<usize> = None;
+    let mut cfg = job::Cfg::default();
+    let mut regions: Option<String> = None;
+    let mut outline: Option<sprite::Outline> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -54,6 +57,17 @@ fn main() {
         match a {
             "-o" => out = Some(val("-o")),
             "--batch" => batch = Some(val("--batch")),
+            "--recipe" => cfg.recipe = Some(PathBuf::from(val("--recipe"))),
+            "--recipes" => cfg.recipes_dir = Some(PathBuf::from(val("--recipes"))),
+            "--voxels" => cfg.voxels = true,
+            "--regions" => regions = Some(val("--regions")),
+            "--outline" => {
+                outline = Some(match val("--outline").as_str() {
+                    "drop" => sprite::Outline::Drop,
+                    "keep" => sprite::Outline::Keep,
+                    o => bad(&format!("unknown outline {o}")),
+                })
+            }
             "--target" => {
                 target = match val("--target").as_str() {
                     "uwr" => Target::Uwr,
@@ -87,6 +101,24 @@ fn main() {
         }
         i += 1;
     }
+    if let Some(p) = regions {
+        if input.is_some() || batch.is_some() || out.is_some() {
+            bad("--regions takes only its input and --outline");
+        }
+        match sprite::Sprite::read(Path::new(&p)) {
+            Ok(s) => {
+                print!("{}", sprite::region_map(&s, outline.unwrap_or(sprite::Outline::Drop)).to_text());
+                return;
+            }
+            Err(e) => {
+                eprintln!("voximesh: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if outline.is_some() {
+        bad("--outline goes with --regions");
+    }
     let out = PathBuf::from(out.unwrap_or_else(|| bad("-o <outdir> is required")));
     let budget = budget.unwrap_or(match target {
         Target::Uwr => Budget::Low,
@@ -102,9 +134,12 @@ fn main() {
             (vec![PathBuf::from(p)], 1)
         }
         (None, Some(b)) => {
+            if cfg.recipe.is_some() {
+                bad("--recipe goes with one input; use --recipes <dir> for a batch");
+            }
             let v = job::collect_inputs(Path::new(b)).unwrap_or_else(|e| bad(&e));
             if v.is_empty() {
-                bad("no .vox files in the batch");
+                bad("no .vox or .png files in the batch");
             }
             let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
             (v, job::resolve_jobs(jobs, avail))
@@ -113,7 +148,7 @@ fn main() {
     // a panic inside a model becomes an `error` row; keep the console quiet
     let old_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let results = job::run_batch(&inputs, &out, target, &budget, njobs);
+    let results = job::run_batch(&inputs, &out, target, &budget, njobs, &cfg);
     std::panic::set_hook(old_hook);
     if let Err(e) = job::write_reports(&out, &results, njobs) {
         eprintln!("voximesh: {e}");

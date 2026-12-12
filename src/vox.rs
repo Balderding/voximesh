@@ -153,7 +153,6 @@ pub fn parse(b: &[u8]) -> Result<VoxModel, String> {
     Ok(VoxModel { size, voxels, palette: p.palette.unwrap_or(DEFAULT_PALETTE), warnings })
 }
 
-#[cfg(test)]
 fn chunk(out: &mut Vec<u8>, id: &[u8; 4], content: &[u8]) {
     out.extend_from_slice(id);
     out.extend_from_slice(&(content.len() as u32).to_le_bytes());
@@ -161,7 +160,6 @@ fn chunk(out: &mut Vec<u8>, id: &[u8; 4], content: &[u8]) {
     out.extend_from_slice(content);
 }
 
-#[cfg(test)]
 pub fn to_bytes(m: &VoxModel) -> Result<Vec<u8>, String> {
     if m.size.iter().any(|&s| s > 256) {
         return Err(format!("model size {:?} exceeds 256 per axis", m.size));
@@ -188,7 +186,6 @@ pub fn to_bytes(m: &VoxModel) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-#[cfg(test)]
 pub fn write(path: &Path, m: &VoxModel) -> Result<(), String> {
     let b = to_bytes(m)?;
     std::fs::write(path, b).map_err(|e| format!("cannot write {}: {}", path.display(), e))

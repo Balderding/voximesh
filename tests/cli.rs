@@ -1,6 +1,6 @@
 mod common;
 
-use common::{data, nested_main, tmp, two_model_vox, vox_bytes};
+use common::{data, nested_main, rgba_png, tmp, two_model_vox, vox_bytes};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -286,4 +286,232 @@ fn reads_real_item() {
     let (code, _) = run(&[&s(&items.join("003-dagger.vox")), "-o", &s(&d)]);
     assert_eq!(code, 0);
     assert!(Path::new(&d).join("003.obj").exists());
+}
+
+const RECIPE: &str = r#"{"voximesh_recipe":1,"parts":[{"name":"p","rest":true,"recipe":"slab","thickness":2}]}"#;
+
+fn plank_png() -> Vec<u8> {
+    let (a, b) = ([200u8, 120, 40, 255], [160u8, 90, 30, 255]);
+    let mut px = vec![];
+    for y in 0..3 {
+        for _ in 0..8 {
+            px.push(if y == 0 { a } else { b });
+        }
+    }
+    rgba_png(8, 3, &px)
+}
+
+fn plate_png() -> Vec<u8> {
+    let (a, b) = ([200u8, 120, 40, 255], [40u8, 120, 200, 255]);
+    rgba_png(3, 2, &[a, a, b, a, b, b])
+}
+
+fn json_field(row: &str, key: &str) -> String {
+    let k = format!("\"{key}\": ");
+    let i = row.find(&k).unwrap_or_else(|| panic!("no {key} in {row}")) + k.len();
+    let rest = &row[i..];
+    let end = if rest.starts_with('"') {
+        rest[1..].find('"').unwrap() + 2
+    } else {
+        rest.find(|c| c == ',' || c == '}').unwrap()
+    };
+    rest[..end].trim_matches('"').to_string()
+}
+
+fn plank_dir(name: &str) -> std::path::PathBuf {
+    let d = tmp(name);
+    std::fs::write(d.join("002-plank.png"), plank_png()).unwrap();
+    std::fs::write(d.join("002-plank.recipe.json"), RECIPE).unwrap();
+    d
+}
+
+#[test]
+fn png_without_recipe_is_slab() {
+    let d = tmp("png_slab");
+    let f = d.join("001-plate.png");
+    std::fs::write(&f, plate_png()).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&f), "-o", &s(&out)]);
+    assert_eq!(code, 0);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "ok", "{r}");
+    assert_eq!(json_field(r, "stage"), "slab (unconverted)", "{r}");
+    assert_eq!(json_field(r, "silhouette"), "null", "{r}");
+    assert!(out.join("001.obj").exists());
+}
+
+#[test]
+fn recipe_converts() {
+    let d = plank_dir("recipe_conv");
+    let out = d.join("out");
+    let (code, e) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 0, "{e} {r}");
+    assert_eq!(json_field(r, "status"), "ok", "{r}");
+    assert_eq!(json_field(r, "stage"), "converted", "{r}");
+    assert_eq!(json_field(r, "bodies"), "1", "{r}");
+    assert!(json_field(r, "silhouette").parse::<f64>().unwrap() >= 0.95, "{r}");
+    assert_eq!(json_field(r, "recipe"), "002-plank.recipe.json", "{r}");
+    let obj = std::fs::read_to_string(out.join("002.obj")).unwrap();
+    assert!(obj.contains("converted: recipe 002-plank.recipe.json"), "{obj}");
+    let txt = std::fs::read_to_string(out.join("report.txt")).unwrap();
+    assert!(txt.contains("  sil "), "{txt}");
+}
+
+#[test]
+fn batch_mixes_paths() {
+    let d = plank_dir("batch_mix");
+    std::fs::write(d.join("003-other.png"), plate_png()).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&["--batch", &s(&d), "-o", &s(&out)]);
+    assert_eq!(code, 0);
+    let r = rows(&out);
+    assert_eq!(r.len(), 2);
+    assert_eq!(json_field(&r[0], "stage"), "converted", "{}", r[0]);
+    assert_eq!(json_field(&r[1], "stage"), "slab (unconverted)", "{}", r[1]);
+}
+
+#[test]
+fn recipes_dir_flag() {
+    let d = plank_dir("recipes_dir");
+    let rd = d.join("recipes");
+    std::fs::create_dir_all(&rd).unwrap();
+    std::fs::rename(d.join("002-plank.recipe.json"), rd.join("002-plank.recipe.json")).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--recipes", &s(&rd)]);
+    assert_eq!(code, 0);
+    assert_eq!(json_field(&rows(&out)[0], "stage"), "converted");
+    // without the flag the recipe is not found any more
+    let out2 = d.join("out2");
+    run(&[&s(&d.join("002-plank.png")), "-o", &s(&out2)]);
+    assert_eq!(json_field(&rows(&out2)[0], "stage"), "slab (unconverted)");
+}
+
+#[test]
+fn recipe_flag_single_input() {
+    let d = plank_dir("recipe_flag");
+    let rf = d.join("elsewhere.json");
+    std::fs::rename(d.join("002-plank.recipe.json"), &rf).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--recipe", &s(&rf)]);
+    assert_eq!(code, 0);
+    assert_eq!(json_field(&rows(&out)[0], "recipe"), "elsewhere.json");
+}
+
+#[test]
+fn bad_recipe_row() {
+    let d = tmp("bad_recipe");
+    std::fs::write(d.join("002-plank.png"), plank_png()).unwrap();
+    std::fs::write(
+        d.join("002-plank.recipe.json"),
+        r#"{"voximesh_recipe":1,"parts":[{"name":"p","rest":true,"recipe":"slab","thiknes":2}]}"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("003-other.png"), plate_png()).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&["--batch", &s(&d), "-o", &s(&out)]);
+    assert_eq!(code, 2);
+    let r = rows(&out);
+    assert_eq!(json_field(&r[0], "status"), "error", "{}", r[0]);
+    assert!(r[0].contains("recipe: unknown key thiknes"), "{}", r[0]);
+    assert_eq!(json_field(&r[1], "status"), "ok", "{}", r[1]);
+}
+
+#[test]
+fn recipe_on_thick_vox() {
+    let d = tmp("thick_recipe");
+    let mut v = vec![];
+    // 3 deep (y): a 2-deep block would still count as flat
+    for x in 0..2 {
+        for y in 0..3 {
+            for z in 0..2 {
+                v.push([x, y, z, 1]);
+            }
+        }
+    }
+    std::fs::write(d.join("001-block.vox"), vox_bytes([2, 3, 2], &v)).unwrap();
+    std::fs::write(d.join("001-block.recipe.json"), RECIPE).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("001-block.vox")), "-o", &s(&out)]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "error", "{r}");
+    assert!(r.contains("recipe needs a flat model"), "{r}");
+}
+
+#[test]
+fn recipe_flag_with_batch() {
+    let d = plank_dir("recipe_batch");
+    let (code, _) = run(&["--batch", &s(&d), "-o", &s(&d.join("out")), "--recipe", &s(&d.join("002-plank.recipe.json"))]);
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn regions_prints_map() {
+    let d = tmp("regions");
+    let f = d.join("001-plate.png");
+    std::fs::write(&f, plate_png()).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_voximesh"))
+        .args(["--regions", &s(&f)])
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).starts_with("regions 2"));
+    assert_eq!(run(&["--regions", &s(&d.join("missing.png"))]).0, 1);
+    assert_eq!(run(&["--regions", &s(&f), "--outline", "keep"]).0, 0);
+}
+
+#[test]
+fn separate_pieces_row() {
+    let d = tmp("separate");
+    let a = [200u8, 120, 40, 255];
+    let t = [0u8; 4];
+    let mut px = vec![];
+    for _ in 0..4 {
+        for x in 0..11 {
+            px.push(if x == 3 || x == 7 { t } else { a });
+        }
+    }
+    std::fs::write(d.join("004-bits.png"), rgba_png(11, 4, &px)).unwrap();
+    std::fs::write(
+        d.join("004-bits.recipe.json"),
+        r#"{"voximesh_recipe":1,"pieces":"separate","parts":[{"name":"p","rest":true,"recipe":"slab","thickness":2}]}"#,
+    )
+    .unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("004-bits.png")), "-o", &s(&out)]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(json_field(r, "status"), "ok", "{r}");
+    assert_eq!(json_field(r, "bodies"), "3", "{r}");
+    assert_eq!(json_field(r, "pieces"), "3", "{r}");
+}
+
+#[test]
+fn converted_deterministic() {
+    let d = plank_dir("conv_det");
+    let (a, b) = (d.join("a"), d.join("b"));
+    run(&[&s(&d.join("002-plank.png")), "-o", &s(&a)]);
+    run(&[&s(&d.join("002-plank.png")), "-o", &s(&b)]);
+    for n in ["002.obj", "002.mtl", "report.json"] {
+        assert_eq!(std::fs::read(a.join(n)).unwrap(), std::fs::read(b.join(n)).unwrap(), "{n}");
+    }
+}
+
+#[test]
+fn voxels_flag() {
+    let d = plank_dir("voxels");
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--voxels"]);
+    assert_eq!(code, 0);
+    let v = std::fs::read(out.join("002.stage0.vox")).unwrap();
+    assert_eq!(&v[..4], b"VOX ");
+    let i = v.windows(4).position(|w| w == b"SIZE").unwrap();
+    let n = |o: usize| u32::from_le_bytes(v[i + 12 + o..i + 16 + o].try_into().unwrap());
+    assert_eq!((n(0), n(8)), (32, 12));
+    assert!(rows(&out)[0].contains("002.stage0.vox"));
+    // a later run without the flag removes the stale file
+    run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    assert!(!out.join("002.stage0.vox").exists());
 }
