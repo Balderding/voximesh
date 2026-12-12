@@ -59,6 +59,11 @@ pub fn meshcheck(m: &Mesh) -> CheckReport {
 impl CheckReport {
     /// uwr gates: 0 open edges, 0 non-manifold edges, <= 4096 triangles, one connected piece.
     pub fn uwr_ok(&self) -> Result<(), String> {
+        self.uwr_ok_pieces(1)
+    }
+
+    /// The same gates with `want` connected pieces (the number of bodies).
+    pub fn uwr_ok_pieces(&self, want: usize) -> Result<(), String> {
         let mut bad: Vec<String> = Vec::new();
         if self.open_edges != 0 {
             bad.push(format!("open edges {}", self.open_edges));
@@ -69,8 +74,8 @@ impl CheckReport {
         if self.triangles > MAX_TRIANGLES {
             bad.push(format!("{} triangles > {}", self.triangles, MAX_TRIANGLES));
         }
-        if self.pieces != 1 {
-            bad.push(format!("{} pieces (need 1)", self.pieces));
+        if self.pieces != want {
+            bad.push(format!("{} pieces (need {})", self.pieces, want));
         }
         if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
     }
@@ -167,6 +172,13 @@ mod tests {
     fn over_budget() {
         let r = CheckReport { open_edges: 0, nonmanifold_edges: 0, triangles: 4097, pieces: 1 };
         assert!(r.uwr_ok().unwrap_err().contains("4097 triangles > 4096"));
+    }
+
+    #[test]
+    fn pieces_gate() {
+        let r = CheckReport { open_edges: 0, nonmanifold_edges: 0, triangles: 12, pieces: 3 };
+        assert!(r.uwr_ok_pieces(3).is_ok());
+        assert!(r.uwr_ok().unwrap_err().contains("3 pieces (need 1)"));
     }
 
     #[test]

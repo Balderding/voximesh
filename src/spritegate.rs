@@ -1,0 +1,244 @@
+//! Sprite gate: the mesh (uwr space) seen from the sprite camera against the sprite's silhouette
+//! and colours. Mirrors uwr's sprite_match.py (flat face colours, no lighting); black sprite
+//! pixels are ignored both ways, including in the model's colour mean.
+
+use crate::mesh::Mesh;
+use crate::sprite::Sprite;
+
+pub const SIL_MIN: f64 = 0.95;
+pub const COL_MAX: f64 = 90.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpriteScore {
+    pub silhouette: f64,
+    pub colour: f64,
+}
+
+const SUB: usize = 4;
+
+/// Scores `m` (uwr space: 1 unit = 1 pixel of the 32-row picture, x - 16, z up) against `s`.
+pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
+    let sx = 32.0 / s.h as f64;
+    let cols = ((sx * s.w as f64).round() as usize).max(1);
+    let rows = 32usize;
+    // reference: body and care per picture pixel, sprite colour of body pixels
+    let mut body = vec![false; cols * rows];
+    let mut care = vec![true; cols * rows];
+    let mut sprite_rgb = vec![[0.0f64; 3]; cols * rows];
+    for r in 0..rows {
+        for x in 0..cols {
+            let sxp = (((x as f64 + 0.5) / sx).floor() as usize).min(s.w - 1);
+            let syp = (((r as f64 + 0.5) / sx).floor() as usize).min(s.h - 1);
+            let p = s.px[sxp + syp * s.w];
+            let opaque = p[3] > 0;
+            let black = opaque && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0;
+            let i = x + r * cols;
+            care[i] = !black;
+            body[i] = opaque && !black;
+            sprite_rgb[i] = [p[0] as f64, p[1] as f64, p[2] as f64];
+        }
+    }
+    // model: nearest (smallest y) triangle per sub-sample, both facings
+    let (nx, nz) = (cols * SUB, rows * SUB);
+    let mut depth = vec![f64::MAX; nx * nz];
+    let mut col = vec![[0u8; 3]; nx * nz];
+    let (ox, oz) = (1e-4 * 1.41421356, 1e-4 * 1.7320508);
+    let t = m.triangulated();
+    for f in &t.faces {
+        let p: Vec<[f64; 3]> = f.v.iter().map(|&i| t.verts[i as usize]).collect();
+        let det = (p[1][0] - p[0][0]) * (p[2][2] - p[0][2]) - (p[2][0] - p[0][0]) * (p[1][2] - p[0][2]);
+        if det.abs() < 1e-12 {
+            continue;
+        }
+        let lo = |k: usize| p.iter().map(|q| q[k]).fold(f64::MAX, f64::min);
+        let hi = |k: usize| p.iter().map(|q| q[k]).fold(f64::MIN, f64::max);
+        // sub-sample index I has x = (I + 0.5)/4 - 16 + ox, J has z = (J + 0.5)/4 + oz
+        let i0 = ((lo(0) + 16.0 - ox) * SUB as f64 - 0.5).ceil().max(0.0) as i64;
+        let i1 = (((hi(0) + 16.0 - ox) * SUB as f64 - 0.5).floor() as i64).min(nx as i64 - 1);
+        let j0 = ((lo(2) - oz) * SUB as f64 - 0.5).ceil().max(0.0) as i64;
+        let j1 = (((hi(2) - oz) * SUB as f64 - 0.5).floor() as i64).min(nz as i64 - 1);
+        for j in j0..=j1 {
+            let z = (j as f64 + 0.5) / SUB as f64 + oz;
+            for i in i0..=i1 {
+                let x = (i as f64 + 0.5) / SUB as f64 - 16.0 + ox;
+                let side = |a: &[f64; 3], b: &[f64; 3]| (b[0] - a[0]) * (z - a[2]) - (b[2] - a[2]) * (x - a[0]);
+                let (s0, s1, s2) = (side(&p[0], &p[1]), side(&p[1], &p[2]), side(&p[2], &p[0]));
+                let inside = (s0 > 0.0 && s1 > 0.0 && s2 > 0.0) || (s0 < 0.0 && s1 < 0.0 && s2 < 0.0);
+                if !inside {
+                    continue;
+                }
+                // barycentric weights: s1 opposite vertex 0, s2 opposite vertex 1, s0 opposite vertex 2
+                let sum = s0 + s1 + s2;
+                let y = (s1 * p[0][1] + s2 * p[1][1] + s0 * p[2][1]) / sum;
+                let k = i as usize + j as usize * nx;
+                if y < depth[k] {
+                    depth[k] = y;
+                    col[k] = f.colour;
+                }
+            }
+        }
+    }
+    // per picture pixel: covered when >= half of the sub-samples are hit; mean colour of the hits
+    let mut cov = vec![false; cols * rows];
+    let mut rgb = vec![[0.0f64; 3]; cols * rows];
+    for r in 0..rows {
+        let zi = rows - 1 - r;
+        for x in 0..cols {
+            let (mut n, mut sum) = (0usize, [0.0f64; 3]);
+            for j in 0..SUB {
+                for i in 0..SUB {
+                    let k = (x * SUB + i) + (zi * SUB + j) * nx;
+                    if depth[k] != f64::MAX {
+                        n += 1;
+                        for c in 0..3 {
+                            sum[c] += col[k][c] as f64;
+                        }
+                    }
+                }
+            }
+            if n * 2 >= SUB * SUB {
+                let k = x + r * cols;
+                cov[k] = true;
+                rgb[k] = [sum[0] / n as f64, sum[1] / n as f64, sum[2] / n as f64];
+            }
+        }
+    }
+    let (mut inter, mut uni) = (0usize, 0usize);
+    for k in 0..cols * rows {
+        if care[k] && (cov[k] || body[k]) {
+            uni += 1;
+            if cov[k] && body[k] {
+                inter += 1;
+            }
+        }
+    }
+    let silhouette = inter as f64 / uni.max(1) as f64;
+    let (mut total, mut blocks) = (0.0f64, 0usize);
+    for by in (0..rows).step_by(8) {
+        for bx in (0..cols).step_by(8) {
+            let (mut ncov, mut nbody) = (0usize, 0usize);
+            let (mut nm, mut msum) = (0usize, [0.0f64; 3]);
+            let mut ssum = [0.0f64; 3];
+            for r in by..(by + 8).min(rows) {
+                for x in bx..(bx + 8).min(cols) {
+                    let k = x + r * cols;
+                    if cov[k] {
+                        ncov += 1;
+                        if care[k] {
+                            nm += 1;
+                            for c in 0..3 {
+                                msum[c] += rgb[k][c];
+                            }
+                        }
+                    }
+                    if body[k] {
+                        nbody += 1;
+                        for c in 0..3 {
+                            ssum[c] += sprite_rgb[k][c];
+                        }
+                    }
+                }
+            }
+            if (ncov < 8 && nbody < 8) || ncov == 0 || nbody == 0 || nm == 0 {
+                continue;
+            }
+            let d: f64 = (0..3).map(|c| (msum[c] / nm as f64 - ssum[c] / nbody as f64).abs()).sum();
+            total += d;
+            blocks += 1;
+        }
+    }
+    let colour = if blocks == 0 { 999.0 } else { total / blocks as f64 };
+    SpriteScore { silhouette, colour }
+}
+
+/// Err texts `silhouette 0.912 < 0.95` and `colour 97 > 90`, joined by `; `.
+pub fn gate(sc: &SpriteScore) -> Result<(), String> {
+    let mut bad: Vec<String> = Vec::new();
+    if sc.silhouette < SIL_MIN {
+        bad.push(format!("silhouette {:.3} < {}", sc.silhouette, SIL_MIN));
+    }
+    if sc.colour > COL_MAX {
+        bad.push(format!("colour {:.0} > {}", sc.colour, COL_MAX));
+    }
+    if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flat::{detect, slab};
+    use crate::out_obj::to_uwr_space;
+    use crate::sprite::{flat_grid, outline_mask};
+
+    const K: [u8; 4] = [0, 0, 0, 255];
+    const R: [u8; 4] = [255, 0, 0, 255];
+    const C: [u8; 4] = [0, 0, 0, 0];
+
+    fn square() -> Sprite {
+        let mut px = vec![C; 256];
+        for y in 3..13 {
+            for x in 3..13 {
+                px[x + y * 16] = if (4..12).contains(&x) && (4..12).contains(&y) { R } else { K };
+            }
+        }
+        Sprite { w: 16, h: 16, px }
+    }
+
+    fn uwr_slab(s: &Sprite) -> Mesh {
+        let g = flat_grid(s).unwrap();
+        let f = detect(&g).unwrap();
+        to_uwr_space(&slab(&g, &f), g.w, g.h, (f.y0 + f.y1 + 1) as f64 / 2.0)
+    }
+
+    #[test]
+    fn slab_scores_perfect() {
+        let s = square();
+        let sc = sprite_match(&uwr_slab(&s), &s);
+        assert_eq!(sc, SpriteScore { silhouette: 1.0, colour: 0.0 });
+        assert!(gate(&sc).is_ok());
+    }
+
+    #[test]
+    fn outline_ignored() {
+        let s = square();
+        let om = outline_mask(&s);
+        let mut bare = Sprite { w: s.w, h: s.h, px: s.px.clone() };
+        for (i, &o) in om.iter().enumerate() {
+            if o {
+                bare.px[i] = C;
+            }
+        }
+        assert!(om.iter().any(|&o| o));
+        let sc = sprite_match(&uwr_slab(&bare), &s);
+        assert_eq!(sc.silhouette, 1.0);
+        assert_eq!(sc.colour, 0.0);
+    }
+
+    #[test]
+    fn shift_fails() {
+        let s = square();
+        let m = uwr_slab(&s).map_verts(|p| [p[0] + 4.0, p[1], p[2]]);
+        let sc = sprite_match(&m, &s);
+        assert!(sc.silhouette < 0.95, "{sc:?}");
+        assert!(gate(&sc).unwrap_err().contains("silhouette"));
+    }
+
+    #[test]
+    fn wrong_colour_fails() {
+        let s = square();
+        let mut m = uwr_slab(&s);
+        for f in m.faces.iter_mut() {
+            f.colour = [255, 255, 255];
+        }
+        let sc = sprite_match(&m, &s);
+        assert_eq!(sc.silhouette, 1.0);
+        assert!(sc.colour > 90.0, "{sc:?}");
+        assert!(gate(&sc).unwrap_err().contains("colour"));
+    }
+
+    #[test]
+    fn gate_texts() {
+        let e = gate(&SpriteScore { silhouette: 0.912, colour: 97.0 }).unwrap_err();
+        assert_eq!(e, "silhouette 0.912 < 0.95; colour 97 > 90");
+    }
+}

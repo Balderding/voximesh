@@ -13,6 +13,7 @@ mod out_obj;
 mod png;
 mod recipe;
 mod sprite;
+mod spritegate;
 mod stage0;
 mod vox;
 
