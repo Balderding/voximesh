@@ -10,6 +10,7 @@ mod out_obj;
 mod png;
 mod recipe;
 mod sprite;
+mod stage0;
 mod vox;
 
 #[cfg(test)]
