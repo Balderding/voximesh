@@ -10,6 +10,7 @@ mod json;
 mod mesh;
 mod out_glb;
 mod out_obj;
+mod outline2d;
 mod png;
 mod quads;
 mod recipe;

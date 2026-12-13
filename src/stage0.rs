@@ -1,5 +1,6 @@
 //! Stage 0: a sprite plus a recipe become 3D voxels (slab, box, roll, blade, dome, ball, rim).
 
+use crate::outline2d::{edge_dist, inside, pixel_loops, smooth_loops, smooth_loops_cells, Cells, Loop};
 use crate::recipe::{assign, Axis, ColourMode, PartSpec, Pieces, Recipe, Shape};
 use crate::sprite::{region_map, RegionMap, Sprite};
 use crate::vox::VoxModel;
@@ -40,6 +41,11 @@ pub struct Solid {
     /// Per body (index = body - 1), `pieces: separate` only: front footprint in sprite pixels and
     /// the region ids in it (ascending). Empty for `pieces: one`.
     pub body_px: Vec<(usize, Vec<u16>)>,
+    /// Built from smooth outlines (recipe `smooth`); `front_ok` then checks pixel majority.
+    pub smooth: bool,
+    /// Per front column `x + w*z`: the sprite pixel (index into `px_part`) whose part owns the
+    /// column and whose colour it takes, or `u32::MAX` when the column is empty.
+    pub col_px: Vec<u32>,
 }
 
 const NB: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
@@ -287,29 +293,249 @@ fn part_geometry(px_part: &[u16], w: usize, h: usize, scale: usize, pi1: u16, sp
 
     for (k, c) in cols.iter().enumerate() {
         let p = at(c);
-        let v = match &spec.shape {
-            Shape::Slab { thickness } => thickness / 2.0,
-            Shape::Box { depth } => depth / 2.0,
-            Shape::Roll { radius, .. } => {
-                let (dv, r) = slice(p);
-                let rr = radius.unwrap_or(r);
-                (rr * rr - dv * dv).max(0.0).sqrt()
-            }
-            Shape::Blade { spine, edge, .. } => {
-                let (dv, r) = slice(p);
-                (edge + (spine - edge) * (1.0 - dv.abs() / r)) / 2.0
-            }
-            Shape::Dome { centre, rim, falloff } => {
-                let t = if emax > 0.0 { e[k] / emax } else { 0.0 };
-                (rim + (centre - rim) * (1.0 - (1.0 - t).powf(*falloff))) / 2.0
-            }
-            Shape::Ball { radius } => {
-                let rr = radius.unwrap_or(ball_r);
-                (rr * rr - (p.0 - cen.0).powi(2) - (p.1 - cen.1).powi(2)).max(0.0).sqrt()
-            }
-            Shape::Rim { width, rim, inner } => (if e[k] <= *width { *rim } else { *inner }) / 2.0,
-        };
+        let v = profile(&spec.shape, || slice(p), || e[k], emax, || (p, (cen, ball_r)));
         hh[c.0 + cw * c.1] = v.max(0.5 / sc);
+    }
+}
+
+/// Front point of column (x, z).
+fn col_at(x: usize, z: usize, sc: f64) -> (f64, f64) {
+    ((x as f64 + 0.5) / sc, (z as f64 + 0.5) / sc)
+}
+
+/// Distance from (u, v) to the square of pixel (px, py).
+fn pixel_dist(w: usize, h: usize, i: usize, u: f64, v: f64) -> f64 {
+    let (px, py) = (i % w, i / w);
+    let (u0, v0) = (px as f64, (h - 1 - py) as f64);
+    let du = (u0 - u).max(u - (u0 + 1.0)).max(0.0);
+    let dv = (v0 - v).max(v - (v0 + 1.0)).max(0.0);
+    (du * du + dv * dv).sqrt()
+}
+
+/// Smooth mode column owners. Each body (4-connected front piece, bridge pixels included) is
+/// smoothed as one union mask; a column inside it goes to the part of the pixel under it, or,
+/// over a non-part pixel, to the nearest part pixel of that body (recipe parts before bridge
+/// pixels, then nearest; ties: lower part, then lower pixel index). Returns the source pixel per
+/// column (`u32::MAX` = empty). The unions also keep the sprite gate's picture cells (32 rows over
+/// the sprite, black pixels not scored) on the right side of half. A dropped pixel counts as
+/// background for the unions, and its own columns always stay empty.
+fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], lab: &[u32], nb: usize, scale: usize, n_recipe: usize) -> Vec<u32> {
+    let (w, h) = (s.w, s.h);
+    let (cw, ch, sc) = (w * scale, h * scale, scale as f64);
+    let care: Vec<bool> = s.px.iter().map(|p| !(p[3] > 0 && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0)).collect();
+    let cells = Cells { size: h as f64 / 32.0, care: &care };
+    let unions: Vec<Vec<Loop>> = (1..=nb as u32)
+        .map(|b| {
+            let m: Vec<bool> = lab.iter().map(|&l| l == b).collect();
+            smooth_loops_cells(&m, w, h, Some(&cells))
+        })
+        .collect();
+    let nearest = |b: u32, i: usize, u: f64, v: f64| -> Option<usize> {
+        let (px, py) = ((i % w) as i64, (i / w) as i64);
+        let mut best: Option<(bool, f64, u16, usize)> = None;
+        for dy in -2..=2i64 {
+            for dx in -2..=2i64 {
+                let (x, y) = (px + dx, py + dy);
+                if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+                    continue;
+                }
+                let j = x as usize + y as usize * w;
+                if lab[j] != b {
+                    continue;
+                }
+                // a bridge pixel (black) only when no recipe part pixel is near
+                let key = (px_part[j] as usize > n_recipe, pixel_dist(w, h, j, u, v), px_part[j], j);
+                if best.map_or(true, |bk| {
+                    key.0 < bk.0 || (key.0 == bk.0 && (key.1 < bk.1 || (key.1 == bk.1 && (key.2, key.3) < (bk.2, bk.3))))
+                }) {
+                    best = Some(key);
+                }
+            }
+        }
+        best.map(|b| b.3)
+    };
+    let mut col_px = vec![u32::MAX; cw * ch];
+    for z in 0..ch {
+        for x in 0..cw {
+            let (u, v) = col_at(x, z, sc);
+            let i = x / scale + (h - 1 - z / scale) * w;
+            if dropped[i] {
+                continue;
+            }
+            let c = lab[i];
+            if c != 0 && inside(&unions[c as usize - 1], u, v) {
+                col_px[x + cw * z] = i as u32;
+                continue;
+            }
+            if let Some(b) = (1..=nb as u32).find(|&b| b != c && inside(&unions[b as usize - 1], u, v)) {
+                if let Some(j) = nearest(b, i, u, v) {
+                    col_px[x + cw * z] = j as u32;
+                }
+            }
+        }
+    }
+    col_px
+}
+
+/// Smooth-mode half-thickness of every column owned by part `pi1` (see `part_geometry`): the
+/// profiles use the part's own smoothed loops, worked out per 4-connected blob of the part.
+fn part_geometry_smooth(px_part: &[u16], w: usize, h: usize, scale: usize, pi1: u16, spec: &PartSpec, col_px: &[u32], hh: &mut [f64]) {
+    let cw = w * scale;
+    let sc = scale as f64;
+    let mask: Vec<bool> = px_part.iter().map(|&p| p == pi1).collect();
+    let mask16: Vec<u16> = mask.iter().map(|&b| b as u16).collect();
+    let (blob, nblob) = front_components(w, h, &mask16);
+    let loops = smooth_loops(&mask, w, h);
+    // Blob of each loop: the pixel left of (inside) its first unit edge on the pixel path.
+    let mut blob_loops: Vec<Vec<Loop>> = vec![Vec::new(); nblob];
+    for (lp, path) in loops.iter().zip(pixel_loops(&mask, w, h)) {
+        let (a, b) = (path[0], path[1]);
+        let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        let (dx, dy) = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+        let (u, v) = (a.0 + 0.5 * dx - 0.5 * dy, a.1 + 0.5 * dy + 0.5 * dx);
+        let i = u.floor() as usize + (h - 1 - v.floor() as usize) * w;
+        blob_loops[blob[i] as usize - 1].push(lp.clone());
+    }
+    let cols: Vec<(usize, usize, usize)> = (0..col_px.len())
+        .filter(|&k| col_px[k] != u32::MAX && px_part[col_px[k] as usize] == pi1)
+        .map(|k| (k % cw, k / cw, blob[col_px[k] as usize] as usize - 1))
+        .collect();
+
+    let need_e = matches!(spec.shape, Shape::Dome { .. } | Shape::Rim { .. });
+    // A column the body union gives this part but that lies outside the part's own smoothed loops
+    // (a cut stair corner at a part border) counts as on the part's edge.
+    let ins: Vec<bool> = cols.iter().map(|&(x, z, _)| { let p = col_at(x, z, sc); inside(&loops, p.0, p.1) }).collect();
+    let e: Vec<f64> = if need_e {
+        cols.iter()
+            .zip(&ins)
+            .map(|(&(x, z, _), &i)| {
+                let p = col_at(x, z, sc);
+                if i { edge_dist(&loops, p.0, p.1) } else { 0.0 }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let emax = e.iter().cloned().fold(0.0, f64::max);
+
+    // per blob: pixel centres, slice normal, ball centre and radius
+    let mut centres: Vec<Vec<(f64, f64)>> = vec![Vec::new(); nblob];
+    for py in 0..h {
+        for px in 0..w {
+            if mask[px + py * w] {
+                centres[blob[px + py * w] as usize - 1].push((px as f64 + 0.5, (h - py) as f64 - 0.5));
+            }
+        }
+    }
+    let axis = match &spec.shape {
+        Shape::Roll { axis, .. } | Shape::Blade { axis, .. } => Some(*axis),
+        _ => None,
+    };
+    let n_dir: Vec<(f64, f64)> = centres
+        .iter()
+        .map(|c| {
+            let ax = match axis {
+                Some(Axis::X) => (1.0, 0.0),
+                Some(Axis::Z) => (0.0, 1.0),
+                _ => principal_axis(c),
+            };
+            (-ax.1, ax.0)
+        })
+        .collect();
+    let balls: Vec<((f64, f64), f64)> = blob_loops
+        .iter()
+        .map(|ls| {
+            // area centroid of the smoothed blob (hole loops have negative area)
+            let (mut a, mut cx, mut cy) = (0.0, 0.0, 0.0);
+            for lp in ls {
+                let n = lp.len();
+                for i in 0..n {
+                    let (p, q) = (lp[i], lp[(i + 1) % n]);
+                    let cr = p.0 * q.1 - q.0 * p.1;
+                    a += cr;
+                    cx += (p.0 + q.0) * cr;
+                    cy += (p.1 + q.1) * cr;
+                }
+            }
+            let c = (cx / (3.0 * a), cy / (3.0 * a));
+            let far = ls.iter().flatten().map(|p| ((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2)).sqrt()).fold(0.0, f64::max);
+            (c, far)
+        })
+        .collect();
+    // The slice through p along n, cut exactly where the line meets the blob's smoothed loops
+    // (Plan 2 walks in steps of 1/(4 scale); on smooth outlines the exact cut keeps the profile
+    // within half a voxel).
+    let slice = |p: (f64, f64), b: usize| -> (f64, f64) {
+        let n = n_dir[b];
+        let (mut t1, mut t0) = (f64::INFINITY, f64::NEG_INFINITY);
+        for lp in &blob_loops[b] {
+            for i in 0..lp.len() {
+                let (a, c) = (lp[i], lp[(i + 1) % lp.len()]);
+                let (ex, ey) = (c.0 - a.0, c.1 - a.1);
+                let den = n.0 * ey - n.1 * ex;
+                if den.abs() < 1e-12 {
+                    continue;
+                }
+                // p + t n = a + s e
+                let (qx, qy) = (a.0 - p.0, a.1 - p.1);
+                let t = (qx * ey - qy * ex) / den;
+                let sg = (qx * n.1 - qy * n.0) / den;
+                if !(-1e-12..=1.0 + 1e-12).contains(&sg) {
+                    continue;
+                }
+                if t >= 0.0 {
+                    t1 = t1.min(t);
+                }
+                if t <= 0.0 {
+                    t0 = t0.max(t);
+                }
+            }
+        }
+        if !t1.is_finite() || !t0.is_finite() {
+            return (0.0, 0.0);
+        }
+        (-(t0 + t1) / 2.0, (t1 - t0) / 2.0)
+    };
+    // outside the part's own loops a roll/blade column sits on the slice's end: the edge thickness
+    let slice_at = |p: (f64, f64), b: usize, i: bool| -> (f64, f64) { if i { slice(p, b) } else { (1.0, 1.0) } };
+    for (k, &(x, z, b)) in cols.iter().enumerate() {
+        let p = col_at(x, z, sc);
+        hh[x + cw * z] = profile(&spec.shape, || slice_at(p, b, ins[k]), || e[k], emax, || (p, balls[b])).max(0.5 / sc);
+    }
+}
+
+/// Half-thickness of one column for a shape. `slice` gives (offset, half length) across the part,
+/// `e` the boundary distance, `ball` (point, (centre, radius)).
+fn profile(
+    shape: &Shape,
+    slice: impl Fn() -> (f64, f64),
+    e: impl Fn() -> f64,
+    emax: f64,
+    ball: impl Fn() -> ((f64, f64), ((f64, f64), f64)),
+) -> f64 {
+    match shape {
+        Shape::Slab { thickness } => thickness / 2.0,
+        Shape::Box { depth } => depth / 2.0,
+        Shape::Roll { radius, .. } => {
+            let (dv, r) = slice();
+            let rr = radius.unwrap_or(r);
+            (rr * rr - dv * dv).max(0.0).sqrt()
+        }
+        Shape::Blade { spine, edge, .. } => {
+            let (dv, r) = slice();
+            let f = if r > 0.0 { 1.0 - dv.abs() / r } else { 0.0 };
+            (edge + (spine - edge) * f) / 2.0
+        }
+        Shape::Dome { centre, rim, falloff } => {
+            let t = if emax > 0.0 { e() / emax } else { 0.0 };
+            (rim + (centre - rim) * (1.0 - (1.0 - t).powf(*falloff))) / 2.0
+        }
+        Shape::Ball { radius } => {
+            let (p, (cen, r)) = ball();
+            let rr = radius.unwrap_or(r);
+            (rr * rr - (p.0 - cen.0).powi(2) - (p.1 - cen.1).powi(2)).max(0.0).sqrt()
+        }
+        Shape::Rim { width, rim, inner } => (if e() <= *width { *rim } else { *inner }) / 2.0,
     }
 }
 
@@ -413,9 +639,24 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         bridge(&m, &dropped, &mut px_part, &mut specs, r.parts.len())?;
     }
     let (cw, ch) = (w * scale, h * scale);
+    let (lab, nb) = front_components(w, h, &px_part);
+    let col_px: Vec<u32> = if r.smooth {
+        smooth_owners(s, &px_part, &dropped, &lab, nb, scale, r.parts.len())
+    } else {
+        (0..cw * ch)
+            .map(|k| {
+                let i = (k % cw) / scale + (h - 1 - (k / cw) / scale) * w;
+                if px_part[i] != 0 { i as u32 } else { u32::MAX }
+            })
+            .collect()
+    };
     let mut hh = vec![0.0f64; cw * ch];
     for (pi, spec) in specs.iter().enumerate() {
-        part_geometry(&px_part, w, h, scale, pi as u16 + 1, spec, &mut hh);
+        if r.smooth {
+            part_geometry_smooth(&px_part, w, h, scale, pi as u16 + 1, spec, &col_px, &mut hh);
+        } else {
+            part_geometry(&px_part, w, h, scale, pi as u16 + 1, spec, &mut hh);
+        }
     }
     let max_shift = specs.iter().map(|p| p.shift.abs()).fold(0.0, f64::max);
     let hmax = hh.iter().cloned().fold(0.0, f64::max) + max_shift;
@@ -424,10 +665,11 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     let mut part = vec![0u16; cw * d * ch];
     for z in 0..ch {
         for x in 0..cw {
-            let pi1 = px_part[x / scale + (h - 1 - z / scale) * w];
-            if pi1 == 0 {
+            let src = col_px[x + cw * z];
+            if src == u32::MAX {
                 continue;
             }
+            let pi1 = px_part[src as usize];
             let (hv, shift) = (hh[x + cw * z], specs[pi1 as usize - 1].shift);
             for y in 0..d {
                 let c = ((y as f64 + 0.5) - y_mid) / scale as f64 - shift;
@@ -449,9 +691,8 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         }
         bodies = 1;
     } else {
-        let (lab, n) = front_components(w, h, &px_part);
-        bodies = n;
-        let mut px_regions: Vec<(usize, BTreeSet<u16>)> = vec![(0, BTreeSet::new()); n];
+        bodies = nb;
+        let mut px_regions: Vec<(usize, BTreeSet<u16>)> = vec![(0, BTreeSet::new()); nb];
         for (i, &l) in lab.iter().enumerate() {
             if l != 0 {
                 let e = &mut px_regions[l as usize - 1];
@@ -464,10 +705,11 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         body_px = px_regions.into_iter().map(|(c, ids)| (c, ids.into_iter().collect())).collect();
         for z in 0..ch {
             for x in 0..cw {
-                let l = lab[x / scale + (h - 1 - z / scale) * w] as u16;
-                if l == 0 {
+                let src = col_px[x + cw * z];
+                if src == u32::MAX {
                     continue;
                 }
+                let l = lab[src as usize] as u16;
                 for y in 0..d {
                     let i = x + cw * (y + d * z);
                     if part[i] != 0 {
@@ -482,7 +724,22 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         .enumerate()
         .map(|(pi, sp)| part_info(s, &px_part, pi as u16 + 1, &sp.name, r.colour, pi >= r.parts.len()))
         .collect();
-    let so = Solid { w: cw, d, h: ch, scale, y_mid, part, body, parts, bodies, px_part, dropped, body_px };
+    let so = Solid {
+        w: cw,
+        d,
+        h: ch,
+        scale,
+        y_mid,
+        part,
+        body,
+        parts,
+        bodies,
+        px_part,
+        dropped,
+        body_px,
+        smooth: r.smooth,
+        col_px,
+    };
     if r.pieces == Pieces::One && components(&so) != 1 {
         return Err("parts do not touch in depth (check shift)".to_string());
     }
@@ -490,11 +747,16 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
 }
 
 /// The voxel columns over every sprite pixel are filled exactly where the pixel is a body pixel
-/// (or a bridge pixel), and the voxels belong to that pixel's part.
+/// (or a bridge pixel), and the voxels belong to that pixel's part. In smooth mode: a body or
+/// bridge pixel has at least half of its columns filled, a transparent pixel at most half, and
+/// every column holds one part (black outline pixels that are not bridges are not checked).
 pub fn front_ok(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
     let (w, h, sc) = (s.w, s.h, so.scale);
     if (so.w, so.h) != (w * sc, h * sc) || so.px_part.len() != w * h || so.dropped.len() != w * h || m.id.len() != w * h {
         return Err("front: solid and sprite sizes differ".to_string());
+    }
+    if so.smooth {
+        return front_majority(so, s, m);
     }
     for py in 0..h {
         for px in 0..w {
@@ -523,6 +785,52 @@ pub fn front_ok(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
                         return Err(format!("front: column ({x},{z}) of pixel ({px},{py}) has {filled} voxels, part {p}"));
                     }
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn front_majority(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
+    let (w, h, sc) = (s.w, s.h, so.scale);
+    for py in 0..h {
+        for px in 0..w {
+            let i = px + py * w;
+            let p = so.px_part[i];
+            if m.id[i] != 0 && p == 0 && !so.dropped[i] {
+                return Err(format!("front: body pixel ({px},{py}) has no part"));
+            }
+            if m.id[i] == 0 && p != 0 && !(m.outline[i] && s.px[i][3] > 0) {
+                return Err(format!("front: pixel ({px},{py}) is not body or outline but has a part"));
+            }
+            let mut filled = 0usize;
+            for dz in 0..sc {
+                for dx in 0..sc {
+                    let (x, z) = (px * sc + dx, (h - 1 - py) * sc + dz);
+                    let mut first = 0u16;
+                    for y in 0..so.d {
+                        let k = so.part[x + so.w * (y + so.d * z)];
+                        if k != 0 {
+                            if first != 0 && k != first {
+                                return Err(format!("front: column ({x},{z}) holds two parts"));
+                            }
+                            first = k;
+                        }
+                    }
+                    if first != 0 {
+                        filled += 1;
+                    }
+                }
+            }
+            let f = filled as f64 / (sc * sc) as f64;
+            if p != 0 && f < 0.5 {
+                return Err(format!("pixel ({px}, {py}) coverage {f:.2} < 0.5"));
+            }
+            if so.dropped[i] && filled > 0 {
+                return Err(format!("pixel ({px}, {py}) is dropped but has {filled} columns"));
+            }
+            if s.px[i][3] == 0 && f > 0.5 {
+                return Err(format!("pixel ({px}, {py}) coverage {f:.2} > 0.5"));
             }
         }
     }
@@ -577,15 +885,15 @@ pub fn to_vox(so: &Solid, s: &Sprite) -> Result<VoxModel, String> {
     if so.w > 256 || so.d > 256 || so.h > 256 {
         return Err(format!("model size {}x{}x{} exceeds 256 per axis", so.w, so.d, so.h));
     }
-    let (w, sc) = (s.w, so.scale);
+    // a column takes the colour of its source pixel (the pixel in front of it in Plan 2 mode)
     let colour_at = |x: usize, z: usize| -> [u8; 3] {
-        let p = s.px[x / sc + (s.h - 1 - z / sc) * w];
+        let p = s.px[so.col_px[x + so.w * z] as usize];
         [p[0], p[1], p[2]]
     };
     let mut cols: BTreeSet<[u8; 3]> = BTreeSet::new();
     for z in 0..so.h {
         for x in 0..so.w {
-            if so.px_part[x / sc + (s.h - 1 - z / sc) * w] != 0 {
+            if so.col_px[x + so.w * z] != u32::MAX {
                 cols.insert(colour_at(x, z));
             }
         }
@@ -781,11 +1089,22 @@ mod tests {
     fn thin_part_keeps_voxels() {
         let s = rect(8, 1);
         for shape in [r#""roll""#, r#""dome","centre":2,"rim":0.4"#] {
-            let r = rc(4, "", &rest(shape));
+            // Plan 2: every column of the 1-px bar is filled
+            let r = rc(4, r#","smooth":false"#, &rest(shape));
             let so = build(&s, &r).unwrap();
             for z in 0..so.h {
                 for x in 0..so.w {
                     assert!(depth(&so, x, z) >= 2, "{shape} at {x},{z}");
+                }
+            }
+            checks(&so, &s, &r);
+            // smooth: the bar ends round off, but every filled column keeps 2 voxels
+            let r = rc(4, "", &rest(shape));
+            let so = build(&s, &r).unwrap();
+            for z in 0..so.h {
+                for x in 0..so.w {
+                    let dp = depth(&so, x, z);
+                    assert!(dp == 0 || dp >= 2, "smooth {shape} at {x},{z}");
                 }
             }
             checks(&so, &s, &r);
@@ -886,6 +1205,324 @@ mod tests {
         let a = vox::to_bytes(&to_vox(&build(&s, &r).unwrap(), &s).unwrap()).unwrap();
         let b = vox::to_bytes(&to_vox(&build(&s, &r).unwrap(), &s).unwrap()).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// FNV-1a over the solid's size, `part` and `body`.
+    fn solid_hash(so: &Solid) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut eat = |b: u8| {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        for n in [so.w, so.d, so.h] {
+            for b in (n as u64).to_le_bytes() {
+                eat(b);
+            }
+        }
+        for v in so.part.iter().chain(&so.body) {
+            for b in v.to_le_bytes() {
+                eat(b);
+            }
+        }
+        h
+    }
+
+    fn disc7() -> Sprite {
+        let rows: Vec<String> = (0..7)
+            .map(|y| {
+                (0..7)
+                    .map(|x| {
+                        let (dx, dy) = (x as f64 - 3.0, y as f64 - 3.0);
+                        if (dx * dx + dy * dy).sqrt() <= 3.5 { 'r' } else { '.' }
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
+        sp(&refs)
+    }
+
+    /// The Plan 2 test sprites: plank, roll, dome, ball, a 4-part sword. `extra` goes into the recipe.
+    fn plan2_cases(extra: &str) -> Vec<(&'static str, Sprite, Recipe)> {
+        let sword = sp(&["......cc", ".....cc.", "....cc..", ".bbbbb..", "...a....", "...a....", "..ggg..."]);
+        let sword_parts = r#"{"name":"blade","colours":["c80000"],"recipe":"blade","spine":1.0,"edge":0.3},
+                             {"name":"guard","colours":["0000ff"],"recipe":"box","depth":2},
+                             {"name":"grip","colours":["640000"],"recipe":"roll"},
+                             {"name":"pommel","colours":["00ff00"],"recipe":"ball"}"#;
+        vec![
+            ("plank", rect(4, 2), rc(2, extra, &rest(r#""slab","thickness":2"#))),
+            ("roll", rect(12, 5), rc(4, extra, &rest(r#""roll""#))),
+            ("dome", rect(9, 9), rc(2, extra, &rest(r#""dome","centre":3,"rim":0.5"#))),
+            ("ball", disc7(), rc(2, extra, &rest(r#""ball""#))),
+            ("sword", sword, rc(3, extra, sword_parts)),
+        ]
+    }
+
+    #[test]
+    fn smooth_false_is_plan2() {
+        // FNV-1a of (size, part, body), captured on f0cd819 before smooth outlines (stage 0 there
+        // is Plan 2's, unchanged since 03cdef3).
+        let want = [
+            ("plank", 0x5b7e1f2c33160e0fu64),
+            ("roll", 0x232b100b7a9206f7),
+            ("dome", 0x638fd9bf59fe6d0d),
+            ("ball", 0xebd9d921726c4717),
+            ("sword", 0xbe4868ebfa56b3e4),
+        ];
+        let cases = plan2_cases(r#","smooth":false"#);
+        assert_eq!(cases.len(), want.len());
+        for ((name, s, r), (wn, wh)) in cases.into_iter().zip(want) {
+            assert_eq!(name, wn);
+            let so = build(&s, &r).unwrap();
+            assert_eq!(solid_hash(&so), wh, "{name} differs from Plan 2");
+            checks(&so, &s, &r);
+        }
+    }
+
+    /// The 8-row 1-px 45-degree band of the outline2d tests, with a 1-px margin, on a 32-row
+    /// sprite (the sprite gate's cells are then the pixels).
+    fn stair_sprite() -> Sprite {
+        let rows: Vec<String> = (0..32)
+            .map(|y| (0..11).map(|x| if (1..9).contains(&y) && (x == y || x == y + 1) { 'r' } else { '.' }).collect())
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
+        sp(&refs)
+    }
+
+    /// First filled column x in voxel row z (any depth), if any.
+    fn first_x(so: &Solid, z: usize) -> Option<usize> {
+        (0..so.w).find(|&x| depth(so, x, z) > 0)
+    }
+
+    #[test]
+    fn diagonal_slab_is_straight() {
+        let s = stair_sprite();
+        let r = rc(4, "", &rest(r#""slab","thickness":2"#));
+        let so = build(&s, &r).unwrap();
+        // rows away from the end caps (sprite rows 2..=7, voxel rows 96..120)
+        let xs: Vec<usize> = (96..120).map(|z| first_x(&so, z).expect("row filled")).collect();
+        for k in 1..xs.len() {
+            let d = xs[k - 1] as i64 - xs[k] as i64;
+            assert_eq!(d, 1, "first x jumps by {d} between voxel rows {} and {}: {xs:?}", k + 95, k + 96);
+        }
+        checks(&so, &s, &r);
+    }
+
+    #[test]
+    fn roll_round_end_on() {
+        let s = rect(12, 3);
+        let r = rc(4, "", &rest(r#""roll""#));
+        let so = build(&s, &r).unwrap();
+        let sc = 4.0;
+        let mut worst: f64 = 0.0;
+        for x in 0..so.w {
+            for z in 0..so.h {
+                let d = (z as f64 + 0.5) / sc - 1.5;
+                let want = (1.5f64 * 1.5 - d * d).max(0.0).sqrt();
+                let got = depth(&so, x, z) as f64 / 2.0 / sc;
+                worst = worst.max((got - want).abs());
+                assert!((got - want).abs() <= 0.5 / sc + 1e-9, "column {x},{z}: half {got} want {want}");
+            }
+        }
+        println!("roll end-on worst error {worst}");
+        checks(&so, &s, &r);
+    }
+
+    #[test]
+    fn shared_border_no_gap() {
+        let s = sp(&["rrrrgggg"; 4]);
+        let parts = r#"{"name":"a","colours":["ff0000"],"recipe":"dome","centre":2,"rim":1},
+                       {"name":"b","colours":["00ff00"],"recipe":"roll"}"#;
+        let r = rc(4, "", parts);
+        let so = build(&s, &r).unwrap();
+        for z in 0..so.h {
+            let mut owners = Vec::new();
+            for x in 0..so.w {
+                let ks: BTreeSet<u16> = (0..so.d).map(|y| so.part[x + so.w * (y + so.d * z)]).filter(|&k| k != 0).collect();
+                assert_eq!(ks.len(), 1, "column {x},{z} has owners {ks:?}");
+                owners.push(*ks.iter().next().unwrap());
+            }
+            let changes = owners.windows(2).filter(|w| w[0] != w[1]).count();
+            assert_eq!(changes, 1, "row {z}: {owners:?}");
+        }
+        checks(&so, &s, &r);
+    }
+
+    #[test]
+    fn blobs_per_ball() {
+        let s = sp(&[".........", ".rrr..rrr", ".rrr..rrr", ".rrr..rrr", "........."]);
+        let r = rc(4, r#","pieces":"separate""#, &rest(r#""ball""#));
+        let so = build(&s, &r).unwrap();
+        assert_eq!(so.bodies, 2);
+        // deepest column per body, as front units
+        for (b, want_u) in [(1u16, 2.5), (2u16, 7.5)] {
+            let mut best = (0usize, 0usize, 0usize);
+            for z in 0..so.h {
+                for x in 0..so.w {
+                    let dp = (0..so.d).filter(|&y| so.body[x + so.w * (y + so.d * z)] == b).count();
+                    if dp > best.0 {
+                        best = (dp, x, z);
+                    }
+                }
+            }
+            // the deepest columns form a plateau: use the mean of all columns at the top depth
+            let top: Vec<(usize, usize)> = (0..so.h)
+                .flat_map(|z| (0..so.w).map(move |x| (x, z)))
+                .filter(|&(x, z)| (0..so.d).filter(|&y| so.body[x + so.w * (y + so.d * z)] == b).count() == best.0)
+                .collect();
+            let n = top.len() as f64;
+            let u = top.iter().map(|p| (p.0 as f64 + 0.5) / 4.0).sum::<f64>() / n;
+            let v = top.iter().map(|p| (p.1 as f64 + 0.5) / 4.0).sum::<f64>() / n;
+            assert!((u - want_u).abs() <= 0.25 && (v - 2.5).abs() <= 0.25, "ball {b} centre ({u}, {v})");
+        }
+        checks(&so, &s, &r);
+    }
+
+    #[test]
+    fn front_majority() {
+        let stair = stair_sprite();
+        let parts = r#"{"name":"a","colours":["ff0000"],"recipe":"dome","centre":2,"rim":1},
+                       {"name":"b","colours":["00ff00"],"recipe":"roll"}"#;
+        let blobs = sp(&[".........", ".rrr..rrr", ".rrr..rrr", ".rrr..rrr", "........."]);
+        let cases = vec![
+            (stair, rc(4, "", &rest(r#""slab","thickness":2"#))),
+            (rect(12, 3), rc(4, "", &rest(r#""roll""#))),
+            (sp(&["rrrrgggg"; 4]), rc(4, "", parts)),
+            (blobs, rc(4, r#","pieces":"separate""#, &rest(r#""ball""#))),
+        ];
+        for (s, r) in &cases {
+            let so = build(s, r).unwrap();
+            assert!(so.smooth);
+            front_ok(&so, s, &region_map(s, r.outline).unwrap()).unwrap();
+        }
+        for (_, s, r) in plan2_cases("") {
+            let so = build(&s, &r).unwrap();
+            front_ok(&so, &s, &region_map(&s, r.outline).unwrap()).unwrap();
+        }
+        // clear the columns of body pixel (4, 4) of the stair
+        let (s, r) = &cases[0];
+        let mut so = build(s, r).unwrap();
+        let (sc, h) = (so.scale, s.h);
+        for dz in 0..sc {
+            for dx in 0..sc {
+                let (x, z) = (4 * sc + dx, (h - 1 - 4) * sc + dz);
+                for y in 0..so.d {
+                    so.part[x + so.w * (y + so.d * z)] = 0;
+                }
+            }
+        }
+        let e = front_ok(&so, s, &region_map(s, r.outline).unwrap()).unwrap_err();
+        assert_eq!(e, "pixel (4, 4) coverage 0.00 < 0.5");
+    }
+
+    #[test]
+    fn smooth_keeps_sprite_gate() {
+        // 16 px: the gate scores 2x2 cells per pixel, where a plain midpoint stair halves the
+        // corner cells; a disc and a 45-degree band must still pass at 0.95.
+        let rows: Vec<String> = (0..16)
+            .map(|y| {
+                (0..16)
+                    .map(|x| {
+                        let (dx, dy) = (x as f64 - 5.0, y as f64 - 10.0);
+                        let disc = dx * dx + dy * dy <= 16.0;
+                        let band = (2..14).contains(&y) && (x + y == 16 || x + y == 17);
+                        if disc || band { 'r' } else { '.' }
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
+        let s = sp(&refs);
+        let r = rc(4, "", &rest(r#""slab","thickness":2"#));
+        let so = build(&s, &r).unwrap();
+        checks(&so, &s, &r);
+        let c = crate::convert::convert(&so, &r, 4096);
+        let sc = crate::spritegate::sprite_match(&crate::convert::uwr_mesh(&c, &so), &s);
+        assert!(sc.silhouette >= crate::spritegate::SIL_MIN, "silhouette {}", sc.silhouette);
+    }
+
+    /// The reviewer's stair border between two parts (r over g, 1-px steps).
+    fn stair_border() -> Sprite {
+        sp(&[".rrrr.", ".rrrr.", ".rrrr.", ".rrrg.", ".rrgg.", ".rggg.", ".gggg.", ".gggg."])
+    }
+
+    /// Depth (voxels) of column (x, z) and its part (0 = empty).
+    fn col(so: &Solid, x: usize, z: usize) -> (usize, u16) {
+        let ks: Vec<u16> = (0..so.d).map(|y| so.part[x + so.w * (y + so.d * z)]).filter(|&k| k != 0).collect();
+        (ks.len(), ks.first().copied().unwrap_or(0))
+    }
+
+    #[test]
+    fn border_no_pit() {
+        let s = stair_border();
+        for shape in [r#""roll""#, r#""dome","centre":3,"rim":0.5"#] {
+            let parts = format!(r#"{{"name":"r","colours":["ff0000"],"recipe":{shape}}},
+                                   {{"name":"g","colours":["00ff00"],"recipe":"box","depth":3}}"#);
+            let r = rc(4, "", &parts);
+            let so = build(&s, &r).unwrap();
+            checks(&so, &s, &r);
+            // Along every row and column, each run of r columns may not dip: a column below
+            // something on both sides is a pit. The dome may not dip at all (an inverted edge);
+            // the roll by at most 1 voxel per side.
+            let allow = if shape.contains("dome") { 0 } else { 2 };
+            let mut lines: Vec<Vec<(usize, u16)>> = Vec::new();
+            for z in 0..so.h {
+                lines.push((0..so.w).map(|x| col(&so, x, z)).collect());
+            }
+            for x in 0..so.w {
+                lines.push((0..so.h).map(|z| col(&so, x, z)).collect());
+            }
+            for (li, line) in lines.iter().enumerate() {
+                let mut i = 0;
+                while i < line.len() {
+                    if line[i].1 != 1 {
+                        i += 1;
+                        continue;
+                    }
+                    let j = (i..line.len()).find(|&j| line[j].1 != 1).unwrap_or(line.len());
+                    let run: Vec<usize> = line[i..j].iter().map(|c| c.0).collect();
+                    for k in 0..run.len() {
+                        let left = run[..k].iter().max().copied().unwrap_or(0);
+                        let right = run[k + 1..].iter().max().copied().unwrap_or(0);
+                        assert!(left.min(right) <= run[k] + allow, "{shape}: pit in line {li} at {}: {run:?}", i + k);
+                    }
+                    i = j;
+                }
+            }
+        }
+    }
+
+    /// Smooth mode: a dropped region is background. The body union never reaches into it, none of
+    /// its columns has a voxel, and it belongs to no part.
+    #[test]
+    fn smooth_never_covers_dropped() {
+        let s = sp(&[
+            "........", ".rrrrrr.", ".rrrrrr.", ".rrrggg.", ".rrggg..", ".rrgg...", ".rrrrrr.", "........",
+        ]);
+        let m = region_map(&s, crate::sprite::Outline::Drop).unwrap();
+        let g = m.id[4 + 3 * 8];
+        assert_ne!(g, 0);
+        for shape in [r#""slab","thickness":2"#, r#""dome","centre":3,"rim":0.5"#, r#""roll""#] {
+            let r = rc(4, &format!(r#","drop":[{g}]"#), &rest(shape));
+            let so = build(&s, &r).unwrap();
+            assert!(so.smooth);
+            checks(&so, &s, &r);
+            for (i, &dr) in so.dropped.iter().enumerate() {
+                assert_eq!(dr, m.id[i] == g);
+                if !dr {
+                    continue;
+                }
+                assert_eq!(so.px_part[i], 0);
+                let (px, py) = (i % s.w, i / s.w);
+                for dz in 0..4 {
+                    for dx in 0..4 {
+                        let (x, z) = (px * 4 + dx, (s.h - 1 - py) * 4 + dz);
+                        assert_eq!(depth(&so, x, z), 0, "{shape}: dropped pixel ({px},{py}) column ({x},{z})");
+                        assert_eq!(so.col_px[x + so.w * z], u32::MAX);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

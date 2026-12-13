@@ -1,6 +1,6 @@
 //! One model -> one result row; batches over worker threads; report writers.
 
-use crate::check::{front_matches, meshcheck};
+use crate::check::{front_matches, meshcheck, CheckReport, MAX_TRIANGLES};
 use crate::convert::{convert, uwr_mesh};
 use crate::flat::{detect, slab};
 use crate::grid::Grid;
@@ -472,8 +472,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
                 fails.push(e);
             }
         }
-        // a bigger budget cannot fix pieces or resting errors: stop once only those are left
-        let done = fails.is_empty() || sprite_ok || i + 1 == ladder.len();
+        let done = fails.is_empty() || i + 1 == ladder.len() || (sprite_ok && !budget_may_fix(&rep));
         if done {
             chosen = Some((limit, c, um, rep, sc, sc_orig, fails, i + 1));
             break;
@@ -721,9 +720,27 @@ pub fn collect_inputs(src: &Path) -> Result<Vec<PathBuf>, String> {
     }
 }
 
+/// True when a bigger budget might still fix the mesh check: open or non-manifold edges, or too many
+/// triangles. The ladder keeps climbing for these. Rest errors (support, stray) and a body-count
+/// mismatch do not depend on the budget, so once the sprite gate passes and only those are left
+/// the ladder stops.
+fn budget_may_fix(rep: &CheckReport) -> bool {
+    rep.open_edges != 0 || rep.nonmanifold_edges != 0 || rep.triangles > MAX_TRIANGLES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ladder_climbs_only_for_budget_errors() {
+        let ok = CheckReport { open_edges: 0, nonmanifold_edges: 0, triangles: 100, pieces: 3 };
+        assert!(!budget_may_fix(&ok));
+        assert!(budget_may_fix(&CheckReport { open_edges: 2, ..ok.clone() }));
+        assert!(budget_may_fix(&CheckReport { nonmanifold_edges: 1, ..ok.clone() }));
+        assert!(budget_may_fix(&CheckReport { triangles: MAX_TRIANGLES + 1, ..ok.clone() }));
+        assert!(!budget_may_fix(&CheckReport { triangles: MAX_TRIANGLES, ..ok }));
+    }
 
     #[test]
     fn limits() {

@@ -125,8 +125,9 @@ Top-level keys (all but `voximesh_recipe` and `parts` are optional; an unknown k
 | `colour` | `part` | `part`: one flat colour per part; `gradient`: a 16-step gradient of the part's own tones |
 | `band` | 0.5 | how far the smooth surface may move from the voxel surface, in sprite pixels (above 0 up to 0.5); smaller stays closer to the voxels |
 | `floor_deg` | 58 | for `separate`: the tilt in degrees (1 to 89) of the floor the bodies are rested on |
+| `smooth` | true | `true`: parts are built from smoothed outlines (pixel stair steps become straight lines and curves, real corners stay, every pixel keeps its majority); `false`: parts are built from the pixel squares exactly |
 | `parts` | required | list of parts, not empty |
-| `drop` | `[]` | region numbers left out of the model (for example a stray 1-px spark); the gates treat their pixels like black ones. A region may not be both dropped and named in a part's `regions`; parts that pick by `colours` or `rest` skip dropped regions |
+| `drop` | `[]` | region numbers left out of the model (for example a stray 1-px spark); the gates treat their pixels like black ones, and no voxel covers them (smooth outlines included). A region may not be both dropped and named in a part's `regions`; parts that pick by `colours` or `rest` skip dropped regions |
 
 A part has `name`, a `recipe` (shape) with its numbers, and chooses its pixels with `regions` (region numbers),
 `colours` (6-digit hex colours), or neither (`rest`: true, at most one part, takes every region nobody else
@@ -194,8 +195,9 @@ building stage 0, are `error` rows with the reason as printed.
 Budget ladder: a converted uwr row on `--budget low` (the default) tries the low budget L, then 2L, 4L, ... (each
 step capped at 4096, which is the last try). The first budget whose mesh passes the closed/manifold, pieces,
 resting and sprite gates is written. If none passes, the 4096 result is written and the row is `gate-fail` with that
-result's reason. A try that passes the sprite gate but fails only the pieces or resting gates stops the climb (a bigger
-budget cannot fix those): it is written as `gate-fail` with its own reason. Numeric budgets and `high` try once, and
+result's reason. A try that passes the sprite gate and fails only on resting (support, stray) or on the body count
+stops the climb (a bigger budget cannot fix those): it is written as `gate-fail` with its own reason. Open or
+non-manifold edges and too many triangles keep climbing. Numeric budgets and `high` try once, and
 Blender rows are unchanged. Only the chosen try's files are written.
 
 ### Output spaces

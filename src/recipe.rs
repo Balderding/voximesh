@@ -52,14 +52,16 @@ pub struct Recipe {
     pub colour: ColourMode,
     pub band: f64,
     pub floor_deg: f64,
+    /// Build parts from smoothed outlines (default); false = Plan 2's pixel squares.
+    pub smooth: bool,
     pub parts: Vec<PartSpec>,
     /// Region ids taken out of the sprite before stage 0 (not modelled; the gates treat their pixels
     /// like black ones, counting neither way).
     pub drop: Vec<u16>,
 }
 
-const TOP_KEYS: [&str; 10] =
-    ["voximesh_recipe", "item", "scale", "outline", "pieces", "colour", "band", "floor_deg", "parts", "drop"];
+const TOP_KEYS: [&str; 11] =
+    ["voximesh_recipe", "item", "scale", "outline", "pieces", "colour", "band", "floor_deg", "smooth", "parts", "drop"];
 const PART_KEYS: [&str; 6] = ["name", "regions", "colours", "rest", "recipe", "shift"];
 
 fn num(key: &str, v: &Json) -> Result<f64, String> {
@@ -255,6 +257,7 @@ pub fn parse_recipe(text_in: &str) -> Result<Recipe, String> {
     };
     let band = get("band").map(|v| range("band", v, 0.0, 0.5, true)).unwrap_or(Ok(0.5))?;
     let floor_deg = get("floor_deg").map(|v| range("floor_deg", v, 1.0, 89.0, false)).unwrap_or(Ok(58.0))?;
+    let smooth = get("smooth").map(|v| boolean("smooth", v)).unwrap_or(Ok(true))?;
     let parts = match get("parts") {
         Some(Json::Arr(a)) if !a.is_empty() => a.iter().map(part).collect::<Result<Vec<_>, _>>()?,
         Some(Json::Arr(_)) => return Err("recipe: parts is empty".into()),
@@ -278,7 +281,7 @@ pub fn parse_recipe(text_in: &str) -> Result<Recipe, String> {
             drop.push(n as u16);
         }
     }
-    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, parts, drop })
+    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, smooth, parts, drop })
 }
 
 pub fn load(path: &Path) -> Result<Recipe, String> {
@@ -374,6 +377,7 @@ mod tests {
         assert_eq!(r.colour, ColourMode::Part);
         assert_eq!(r.band, 0.5);
         assert_eq!(r.floor_deg, 58.0);
+        assert!(r.smooth);
         assert_eq!(r.parts[0].shape, Shape::Slab { thickness: 1.0 });
         assert!(r.parts[0].rest);
         assert_eq!(r.parts[0].shift, 0.0);
@@ -411,6 +415,8 @@ mod tests {
         assert!(bad(one(r#","bogus":1"#)).contains("unknown key bogus"));
         assert!(bad(one(r#","band":0"#)).contains("band"));
         assert!(bad(one(r#","floor_deg":90"#)).contains("floor_deg"));
+        assert!(bad(one(r#","smooth":1"#)).contains("smooth must be true or false"));
+        assert!(!parse_recipe(&one(r#","smooth":false"#)).unwrap().smooth);
         assert!(bad(one("").replace(r#""thickness":1"#, r#""thickness":33"#)).contains("33"));
     }
 
