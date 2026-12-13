@@ -20,7 +20,16 @@ Plan 2: sprite to mesh.
 - Budget ladder: a converted uwr row on `--budget low` tries the low budget, then 2x, 4x, ... up to 4096 and writes the first mesh that passes the gates (`tries` in the report).
 - `--gate-pics <dir>` (or `VOXIMESH_GATE_PICS`): score the sprite gate against uwr's in-game 32 px pictures. The report row gets `gate_ref` (`original` or `in-game`) and, for in-game, the original scores as `silhouette_original` and `colour_original`.
 - `--help` / `-h` print the usage to stdout and exit 0; `--version` / `-V` print `voximesh <version>`.
-- Plan 3 (in progress): smooth part outlines.
+- Smooth part outlines (Plan 3): stage 0 builds parts from smoothed outlines, so pixel stair steps become straight
+  lines and curves while real corners stay, every pixel keeps its majority and the sprite gate still passes. Recipe
+  key `smooth` (default `true`; `false` gives the old pixel-square voxels byte for byte).
+- Recipe key `drop`: region numbers left out of the model (for example a stray spark); the gates treat their pixels
+  like black ones and no voxel covers them.
+- Resting gate for separate pieces: each body rests on the floor or on a supported body, and small stray pieces are
+  reported. The budget ladder stops early only when resting or the body count is all that fails; open or
+  non-manifold edges and too many triangles keep climbing.
+- Sprite gate colour mean matches uwr's own sprite_match (covered pixels over black sprite pixels count).
+- A sprite with more than 65535 regions is an error instead of wrapping region ids.
 
 ## 0.1.0
 

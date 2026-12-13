@@ -223,6 +223,14 @@ ok. Two runs give identical reports and OBJ bytes. The numbers pass, but the loo
 facets, high budgets keep the pixel stair steps, and one flat colour per part loses the boards and grain of the
 sprite. None of the eight is a finished uwr item yet.
 
+With smooth outlines (Plan 3, recipe `smooth` on by default) the same batch at the default budget gives 8 ok and 0
+gate-fail, with no recipe changes: 48 to 272 triangles, silhouette 0.952 to 1.000 against the original sprite. The
+budget ladder needed 1 try for the box and the scroll, 2 for the shortsword, shield and campfire, 3 for the popcorn
+and the plank, and 4 for the pile of bones. Two runs give identical reports and OBJ bytes, and `--target blender`
+gives 8 ok. Outlines lose their pixel stair steps and no piece floats, but the box still reads as a rounded block,
+the popcorn kernels are small squares, and stair steps remain where two parts meet (the shield's wood). Scored
+against uwr's in-game pictures (`--gate-pics`) 4 of the 8 pass.
+
 ## Pictures
 
 `tools/` holds helpers (Python with PIL, run hidden; they only read the uwr files). They take their paths from
