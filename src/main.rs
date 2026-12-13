@@ -118,10 +118,16 @@ fn main() {
             bad("--regions takes only its input and --outline");
         }
         match sprite::Sprite::read(Path::new(&p)) {
-            Ok(s) => {
-                print!("{}", sprite::region_map(&s, outline.unwrap_or(sprite::Outline::Drop)).to_text());
-                return;
-            }
+            Ok(s) => match sprite::region_map(&s, outline.unwrap_or(sprite::Outline::Drop)) {
+                Ok(m) => {
+                    print!("{}", m.to_text());
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("voximesh: {e}");
+                    std::process::exit(1);
+                }
+            },
             Err(e) => {
                 eprintln!("voximesh: {e}");
                 std::process::exit(1);

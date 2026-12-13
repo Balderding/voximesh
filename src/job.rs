@@ -9,7 +9,7 @@ use crate::out_obj::{to_blender_space, to_uwr_space, uwr_header, write_obj, Targ
 use crate::quads::tris_to_quads;
 use crate::recipe::{self, Recipe};
 use crate::sprite::{flat_grid, region_map, Sprite};
-use crate::spritegate::{gate, ingame_reference, sprite_match};
+use crate::spritegate::{gate, ignore_scaled, ingame_reference, sprite_match, with_ignored};
 use crate::stage0;
 use crate::vox;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -394,7 +394,13 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             return r;
         }
     };
-    let rmap = region_map(&sprite, recipe.outline);
+    let rmap = match region_map(&sprite, recipe.outline) {
+        Ok(m) => m,
+        Err(e) => {
+            r.reason = e;
+            return r;
+        }
+    };
     if let Err(e) = stage0::front_ok(&so, &sprite, &rmap) {
         r.reason = format!("stage 0 front: {e}");
         return r;
@@ -423,6 +429,19 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             ladder.push((ladder.last().unwrap() * 2).min(4096));
         }
     }
+    // Dropped regions (recipe "drop") count neither way in the sprite gate: on the original directly, and on
+    // the in-game picture as the k x k cells of each dropped original pixel (when the sizes scale exactly).
+    let orig = with_ignored(&sprite, &so.dropped);
+    let ingame = ingame.map(|p| match ignore_scaled(&so.dropped, sprite.w, sprite.h, p.w, p.h) {
+        Some(mask) => with_ignored(&p, &mask),
+        None => {
+            r.warnings.push(format!(
+                "gate-pics: drop not applied to the in-game score ({}x{} sprite does not scale to {}x{})",
+                sprite.w, sprite.h, p.w, p.h
+            ));
+            p
+        }
+    });
     let mut chosen = None;
     for (i, &limit) in ladder.iter().enumerate() {
         let c = convert(&so, &recipe, limit);
@@ -434,12 +453,13 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         }
         let um = uwr_mesh(&c, &so);
         let rep = meshcheck(&um);
-        let sc_orig = sprite_match(&um, &sprite);
+        let sc_orig = sprite_match(&um, &orig);
         let sc = match &ingame {
             Some(p) => sprite_match(&um, p),
             None => sc_orig,
         };
         let mut fails: Vec<String> = Vec::new();
+        let mut sprite_ok = true;
         if target == Target::Uwr {
             if let Err(e) = rep.uwr_ok_pieces(c.bodies) {
                 fails.push(e);
@@ -448,10 +468,12 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
                 fails.push(e.clone());
             }
             if let Err(e) = gate(&sc) {
+                sprite_ok = false;
                 fails.push(e);
             }
         }
-        let done = fails.is_empty() || i + 1 == ladder.len();
+        // a bigger budget cannot fix pieces or resting errors: stop once only those are left
+        let done = fails.is_empty() || sprite_ok || i + 1 == ladder.len();
         if done {
             chosen = Some((limit, c, um, rep, sc, sc_orig, fails, i + 1));
             break;

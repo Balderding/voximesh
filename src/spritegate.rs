@@ -1,8 +1,9 @@
 //! Sprite gate: the mesh (uwr space) seen from the sprite camera against the sprite's silhouette
-//! and colours. Mirrors uwr's sprite_match.py (flat face colours, no lighting); every black sprite
-//! pixel (opaque, r+g+b == 0) is ignored both ways, including in the model's colour mean. This is
-//! parity with sprite_match.py, where `care = ~blk` and `body = body & care` drop all black pixels
-//! (outline, interior and separator lines alike).
+//! and colours. Mirrors uwr's sprite_match.py (flat face colours, no lighting): every black sprite
+//! pixel (opaque, r+g+b == 0) is left out of the silhouette both ways and out of the sprite's colour
+//! mean (`care = ~blk`, `body = body & care`: outline, interior and separator lines alike), while the
+//! model's colour mean takes every covered pixel, also those over black sprite pixels
+//! (sprite_match.py averages `rgb[block][m1]` with `m1 = cov`).
 
 use crate::mesh::Mesh;
 use crate::sprite::Sprite;
@@ -123,18 +124,14 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
     for by in (0..rows).step_by(8) {
         for bx in (0..cols).step_by(8) {
             let (mut ncov, mut nbody) = (0usize, 0usize);
-            let (mut nm, mut msum) = (0usize, [0.0f64; 3]);
-            let mut ssum = [0.0f64; 3];
+            let (mut msum, mut ssum) = ([0.0f64; 3], [0.0f64; 3]);
             for r in by..(by + 8).min(rows) {
                 for x in bx..(bx + 8).min(cols) {
                     let k = x + r * cols;
                     if cov[k] {
                         ncov += 1;
-                        if care[k] {
-                            nm += 1;
-                            for c in 0..3 {
-                                msum[c] += rgb[k][c];
-                            }
+                        for c in 0..3 {
+                            msum[c] += rgb[k][c];
                         }
                     }
                     if body[k] {
@@ -145,16 +142,37 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
                     }
                 }
             }
-            if (ncov < 8 && nbody < 8) || ncov == 0 || nbody == 0 || nm == 0 {
+            if (ncov < 8 && nbody < 8) || ncov == 0 || nbody == 0 {
                 continue;
             }
-            let d: f64 = (0..3).map(|c| (msum[c] / nm as f64 - ssum[c] / nbody as f64).abs()).sum();
+            let d: f64 = (0..3).map(|c| (msum[c] / ncov as f64 - ssum[c] / nbody as f64).abs()).sum();
             total += d;
             blocks += 1;
         }
     }
     let colour = if blocks == 0 { 999.0 } else { total / blocks as f64 };
     SpriteScore { silhouette, colour }
+}
+
+/// `s` with the `ignore`d pixels (row-major, as `s.px`) made pure black, so the gate counts them
+/// neither way (recipe `drop` regions).
+pub fn with_ignored(s: &Sprite, ignore: &[bool]) -> Sprite {
+    let px = s.px.iter().zip(ignore).map(|(&p, &i)| if i { [0, 0, 0, 255] } else { p }).collect();
+    Sprite { w: s.w, h: s.h, px }
+}
+
+/// `ignore` (a `w` x `h` mask, row-major) on a `pw` x `ph` picture: each ignored pixel becomes its k x k cells,
+/// k = pw / w. `None` when something is ignored and the picture is not the mask scaled by one whole k both ways
+/// (then the caller scores without the mask); with nothing ignored it is always an all-false mask.
+pub fn ignore_scaled(ignore: &[bool], w: usize, h: usize, pw: usize, ph: usize) -> Option<Vec<bool>> {
+    if !ignore.iter().any(|&i| i) {
+        return Some(vec![false; pw * ph]);
+    }
+    if w == 0 || h == 0 || ignore.len() != w * h || pw % w != 0 || pw / w == 0 || pw / w * h != ph {
+        return None;
+    }
+    let k = pw / w;
+    Some((0..pw * ph).map(|i| ignore[(i % pw) / k + (i / pw) / k * w]).collect())
 }
 
 /// Err texts `silhouette 0.912 < 0.95` and `colour 97 > 90`, joined by `; `.
@@ -206,6 +224,25 @@ mod tests {
         let g = flat_grid(s).unwrap();
         let f = detect(&g).unwrap();
         to_uwr_space(&slab(&g, &f), g.w, g.h, (f.y0 + f.y1 + 1) as f64 / 2.0)
+    }
+
+    #[test]
+    fn ignore_scaled_maps_each_pixel_to_its_cells() {
+        // 2x2 mask, pixel (1, 0) ignored, on a 4x4 picture: cells x 2..4, y 0..2
+        let m = ignore_scaled(&[false, true, false, false], 2, 2, 4, 4).unwrap();
+        let want: Vec<bool> = (0..16).map(|i| (2..4).contains(&(i % 4)) && i / 4 < 2).collect();
+        assert_eq!(m, want);
+        // 16 -> 32: k = 2
+        let mut ig = vec![false; 256];
+        ig[5 + 6 * 16] = true;
+        let m = ignore_scaled(&ig, 16, 16, 32, 32).unwrap();
+        assert_eq!(m.iter().filter(|&&b| b).count(), 4);
+        assert!(m[10 + 12 * 32] && m[11 + 12 * 32] && m[10 + 13 * 32] && m[11 + 13 * 32]);
+        // sizes that do not scale by one whole factor both ways
+        assert_eq!(ignore_scaled(&[true; 12 * 12], 12, 12, 32, 32), None);
+        assert_eq!(ignore_scaled(&[true; 16 * 8], 16, 8, 32, 32), None);
+        // nothing ignored: always an all-false mask
+        assert_eq!(ignore_scaled(&[false; 12 * 12], 12, 12, 32, 32), Some(vec![false; 1024]));
     }
 
     #[test]
@@ -276,7 +313,12 @@ mod tests {
     fn interior_black_ignored() {
         let s = interior_sprite();
         let with = sprite_match(&uwr_slab(&s), &s);
-        assert_eq!(with, SpriteScore { silhouette: 1.0, colour: 0.0 });
+        assert_eq!(with.silhouette, 1.0);
+        // M3 parity with sprite_match.py (`rgb[block][m1].mean(0)`, m1 = cov): the covered black
+        // pixels count in the model's mean. The 2x2 black square is 4x4 picture pixels centred on
+        // the 8x8 block corner (16, 16), so each of the 4 scored blocks has 64 covered pixels, 4 of
+        // them black: model R = 255 * 60 / 64, sprite R = 255 (black is not body), |dR| = 15.9375.
+        assert_eq!(with.colour, 255.0 * 4.0 / 64.0);
         let mut hole = Sprite { w: s.w, h: s.h, px: s.px.clone() };
         for (x, y) in [(7, 7), (8, 7), (7, 8), (8, 8)] {
             hole.px[x + y * 16] = C;
@@ -328,6 +370,18 @@ mod tests {
     fn zero_size_sprite() {
         let s = Sprite { w: 0, h: 0, px: vec![] };
         assert!(gate(&sprite_match(&Mesh::default(), &s)).is_err());
+    }
+
+    #[test]
+    fn ignored_pixels_count_neither_way() {
+        let s = square();
+        let mut spark = Sprite { w: s.w, h: s.h, px: s.px.clone() };
+        spark.px[1 + 16] = R; // a stray pixel the model leaves out
+        let m = uwr_slab(&s);
+        assert!(sprite_match(&m, &spark).silhouette < 1.0);
+        let mut ignore = vec![false; 256];
+        ignore[1 + 16] = true;
+        assert_eq!(sprite_match(&m, &with_ignored(&spark, &ignore)), SpriteScore { silhouette: 1.0, colour: 0.0 });
     }
 
     #[test]

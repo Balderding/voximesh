@@ -414,7 +414,7 @@ fn bad_recipe_row() {
     assert_eq!(code, 2);
     let r = rows(&out);
     assert_eq!(json_field(&r[0], "status"), "error", "{}", r[0]);
-    assert!(r[0].contains("recipe: unknown key thiknes"), "{}", r[0]);
+    assert!(r[0].contains("recipe: part p: unknown key thiknes"), "{}", r[0]);
     assert_eq!(json_field(&r[1], "status"), "ok", "{}", r[1]);
 }
 
@@ -928,4 +928,141 @@ fn version_prints_name_and_version_and_exits_0() {
         assert_eq!(out.trim_end(), concat!("voximesh ", env!("CARGO_PKG_VERSION")), "{flag}");
         assert!(err.is_empty(), "{flag}: {err}");
     }
+}
+
+const SEPARATE_SLAB: &str =
+    r#"{"voximesh_recipe":1,"pieces":"separate","parts":[{"name":"p","rest":true,"recipe":"slab","thickness":2}]}"#;
+
+#[test]
+fn stray_piece_gate_fails_then_drop() {
+    let d = tmp("stray");
+    let (a, t) = ([200u8, 120, 40, 255], [0u8; 4]);
+    // a 1-px spark one empty row above a 5x3 block: two bodies, the spark is region 1
+    let mut px = vec![t; 25];
+    px[2] = a;
+    for p in px.iter_mut().skip(10) {
+        *p = a;
+    }
+    std::fs::write(d.join("006-spark.png"), rgba_png(5, 5, &px)).unwrap();
+    std::fs::write(d.join("006-spark.recipe.json"), SEPARATE_SLAB).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("006-spark.png")), "-o", &s(&out), "--budget", "4096"]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "gate-fail", "{r}");
+    assert_eq!(json_field(r, "bodies"), "2", "{r}");
+    assert!(r.contains(r#""reason": "body 1 is a stray 1-px piece: drop its region with \"drop\": [1]""#), "{r}");
+    // the same sprite with the spark dropped: one body, ok
+    std::fs::write(d.join("006-spark.recipe.json"), SEPARATE_SLAB.replace(r#""pieces""#, r#""drop":[1],"pieces""#)).unwrap();
+    let out = d.join("out2");
+    let (code, _) = run(&[&s(&d.join("006-spark.png")), "-o", &s(&out), "--budget", "4096"]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(json_field(r, "status"), "ok", "{r}");
+    assert_eq!(json_field(r, "bodies"), "1", "{r}");
+    assert_eq!(json_field(r, "silhouette"), "1.000", "{r}");
+}
+
+#[test]
+fn too_many_regions_is_an_error() {
+    let d = tmp("many_regions");
+    // a 256x257 checkerboard of two colours: every pixel is its own region, 65792 > 65535
+    let (w, h) = (256, 257);
+    let px: Vec<[u8; 4]> =
+        (0..w * h).map(|i| if (i % w + i / w) % 2 == 0 { [200, 120, 40, 255] } else { [40, 120, 200, 255] }).collect();
+    let f = d.join("007-checks.png");
+    std::fs::write(&f, rgba_png(w, h, &px)).unwrap();
+    std::fs::write(d.join("007-checks.recipe.json"), RECIPE).unwrap();
+    let t0 = std::time::Instant::now();
+    let (code, e) = run(&["--regions", &s(&f)]);
+    assert_eq!(code, 1, "{e}");
+    assert!(e.contains("sprite: too many regions (65792 > 65535)"), "{e}");
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&f), "-o", &s(&out)]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "error", "{r}");
+    assert_eq!(json_field(r, "reason"), "sprite: too many regions (65792 > 65535)", "{r}");
+    assert!(t0.elapsed().as_secs() < 20, "{:?}", t0.elapsed());
+}
+
+#[test]
+fn recipe_with_bom_converts() {
+    let d = plank_dir("recipe_bom");
+    let mut b = vec![0xef, 0xbb, 0xbf];
+    b.extend_from_slice(RECIPE.as_bytes());
+    std::fs::write(d.join("002-plank.recipe.json"), b).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(json_field(r, "stage"), "converted", "{r}");
+}
+
+#[test]
+fn ladder_stops_when_only_pieces_fail() {
+    // the stray spark fails the resting gate at every budget while the sprite gate passes: one try, not the ladder
+    let d = tmp("ladder_stray");
+    let (a, t) = ([200u8, 120, 40, 255], [0u8; 4]);
+    let mut px = vec![t; 25];
+    px[2] = a;
+    for p in px.iter_mut().skip(10) {
+        *p = a;
+    }
+    std::fs::write(d.join("006-spark.png"), rgba_png(5, 5, &px)).unwrap();
+    std::fs::write(d.join("006-spark.recipe.json"), SEPARATE_SLAB).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("006-spark.png")), "-o", &s(&out)]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "gate-fail", "{r}");
+    assert_eq!(json_field(r, "tries"), "1", "{r}");
+    assert!(json_field(r, "reason").starts_with("body 1 is a stray 1-px piece"), "{r}");
+    assert!(!r.contains("silhouette 0"), "{r}");
+}
+
+/// `w` x `w` sprite: a yellow `n` x `n` block in the top left corner (region 1) and red rows from `w / 2` down,
+/// with a recipe that drops region 1; plus the 32 px in-game picture of the whole sprite, yellow included.
+fn drop_dir(name: &str, w: usize, n: usize) -> (std::path::PathBuf, std::path::PathBuf) {
+    let d = tmp(name);
+    let (yel, t) = ([230u8, 210, 40, 255], [0u8; 4]);
+    let at = |x: usize, y: usize| if x < n && y < n { yel } else if y >= w / 2 { RED } else { t };
+    let px: Vec<[u8; 4]> = (0..w * w).map(|i| at(i % w, i / w)).collect();
+    std::fs::write(d.join("009-drop.png"), rgba_png(w, w, &px)).unwrap();
+    std::fs::write(d.join("009-drop.recipe.json"), RECIPE.replace(r#""parts""#, r#""drop":[1],"parts""#)).unwrap();
+    let pics = d.join("pics");
+    std::fs::create_dir_all(&pics).unwrap();
+    std::fs::write(pics.join("009.png"), pic32(|x, y| at(x * w / 32, y * w / 32))).unwrap();
+    (d, pics)
+}
+
+#[test]
+fn dropped_region_is_ignored_in_the_ingame_picture() {
+    let (d, pics) = drop_dir("drop_ingame", 16, 5);
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("009-drop.png")), "-o", &s(&out), "--budget", "4096", "--gate-pics", &s(&pics)]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(json_field(r, "status"), "ok", "{r}");
+    assert_eq!(json_field(r, "gate_ref"), "in-game", "{r}");
+    assert_eq!(json_field(r, "silhouette"), "1.000", "{r}");
+    assert_eq!(json_field(r, "silhouette_original"), "1.000", "{r}");
+    assert!(r.contains("\"warnings\": []"), "{r}");
+}
+
+#[test]
+fn drop_on_a_sprite_that_does_not_scale_warns() {
+    // 12 px does not scale to 32 by a whole factor: the in-game score keeps the yellow block and fails
+    let (d, pics) = drop_dir("drop_ingame_12", 12, 4);
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("009-drop.png")), "-o", &s(&out), "--budget", "4096", "--gate-pics", &s(&pics)]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert!(
+        r.contains("gate-pics: drop not applied to the in-game score (12x12 sprite does not scale to 32x32)"),
+        "{r}"
+    );
+    assert_eq!(json_field(r, "status"), "gate-fail", "{r}");
+    assert_eq!(json_field(r, "silhouette_original"), "1.000", "{r}");
+    assert!(json_field(r, "silhouette").parse::<f64>().unwrap() < 0.95, "{r}");
 }

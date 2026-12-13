@@ -1,8 +1,9 @@
 {
   "voximesh_recipe": 1,
-  "item": "campfire (stone ring as rolls, flames as a slab)",
+  "item": "campfire (stone ring as rolls, flames as a slab; region 1, the 1-px spark above the fire, is dropped)",
   "pieces": "separate",
   "outline": "keep",
+  "drop": [1],
   "parts": [
     {"name": "flames", "colours": ["cb3800", "f38a04", "ba1800", "aa0000", "db5d00"], "recipe": "slab", "thickness": 2},
     {"name": "stones", "rest": true, "recipe": "roll", "axis": "auto"}

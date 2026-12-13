@@ -126,6 +126,7 @@ Top-level keys (all but `voximesh_recipe` and `parts` are optional; an unknown k
 | `band` | 0.5 | how far the smooth surface may move from the voxel surface, in sprite pixels (above 0 up to 0.5); smaller stays closer to the voxels |
 | `floor_deg` | 58 | for `separate`: the tilt in degrees (1 to 89) of the floor the bodies are rested on |
 | `parts` | required | list of parts, not empty |
+| `drop` | `[]` | region numbers left out of the model (for example a stray 1-px spark); the gates treat their pixels like black ones. A region may not be both dropped and named in a part's `regions`; parts that pick by `colours` or `rest` skip dropped regions |
 
 A part has `name`, a `recipe` (shape) with its numbers, and chooses its pixels with `regions` (region numbers),
 `colours` (6-digit hex colours), or neither (`rest`: true, at most one part, takes every region nobody else
@@ -145,7 +146,10 @@ above 0 and up to 32.
 **Multi-piece items.** An item drawn as several separate bits (a pair of boots, a handful of coins) must say so
 with `"pieces": "separate"` in its recipe; the tool does not guess and does not hardcode any item. In uwr these
 are, for example, items 025 026 031 149 183 193 198 218 220 221 222 223 271 277 288 298. For `separate`, each bit
-becomes a body that rests on the floor; bodies that would touch only at a corner are reported (use
+becomes a body that is rested on the tilted floor (higher in the picture = further back, as uwr's food3d does).
+A bit whose front is under 4 sprite pixels and under a quarter of the largest bit's front is a stray piece and a
+gate failure (equal small bits, such as popcorn kernels, are real pieces); the reason names its regions, so the
+recipe can leave them out with `"drop"`. Bodies that would touch only at a corner are reported (use
 `"outline": "keep"` or `"pieces": "one"`). With `one`, a sprite whose parts are not connected is an error row.
 
 ### Report
@@ -155,7 +159,7 @@ Every run writes `report.json` and `report.txt` into the output folder (one row 
 | field | meaning |
 | --- | --- |
 | `input` | the .vox or .png file |
-| `status` | `ok`; `gate-fail` (written, but a check failed); `over-budget` (written, more triangles/faces than a numeric `--budget`); `needs-approach-a` (not flat: thicker than 2 voxels or mixed colours in a column; nothing written); `empty` (no voxels or no faces; nothing written); `error` (could not be read or written; nothing written) |
+| `status` | `ok`; `gate-fail` (written, but a check failed); `over-budget` (written, more triangles/faces than allowed: a numeric `--budget` for every row, and for converted rows also the limit of the `low`/`high` preset); `needs-approach-a` (not flat: thicker than 2 voxels or mixed colours in a column; nothing written); `empty` (no voxels or no faces; nothing written); `error` (could not be read or written; nothing written) |
 | `stage` | how far the model is converted: `slab (unconverted)` for written flat slabs, `converted` for recipe output, empty otherwise |
 | `reason` | why it failed a gate or errored, for example `12 pieces (need 1)` or `23264 triangles > 4096` |
 | `warnings` | problems in the .vox that did not stop the run (for example several models, only the first is used) |
@@ -168,13 +172,20 @@ Every run writes `report.json` and `report.txt` into the output folder (one row 
 | `outputs` | files written (NNN.obj, NNN.mtl, `.glb` for the Blender target, `.stage0.vox` with `--voxels`) |
 
 The gates below (closed and manifold, triangle cap, pieces, resting and contact, sprite match) apply to the uwr
-target only; Blender rows still report `silhouette` and `colour` but are not failed by them.
+target only: Blender rows, converted ones included, skip the pieces, resting/contact and sprite gates; they still
+report `silhouette` and `colour` but are not failed by them.
 
-Without `--gate-pics` the sprite gate is a stand-in scored against the original sprite; uwr's own gate uses its 32 px in-game pictures, so pass `--gate-pics` for the same check.
+Without `--gate-pics` the sprite gate is a stand-in scored against the original sprite; uwr's own gate uses its 32 px in-game pictures, so pass `--gate-pics` for the same check. Recipe `drop` regions are ignored in the in-game score too: each dropped
+pixel of the original covers its k x k cells of the 32 px picture (k = 32 / sprite width); when the sprite is not
+32 / k pixels both ways the drop is not applied to the in-game score and the row warns
+`gate-pics: drop not applied to the in-game score (WxH sprite does not scale to 32x32)`.
 
 The uwr gate: closed, manifold, at most 4096 triangles, one piece per body. A converted row must also match its
 sprite (silhouette at least 0.95, colour at most 90; pure black pixels of the sprite are ignored, they are the
-outline) and, for `separate`, every body must rest on the floor without touching another. Several failures are
+outline; pixels of `drop` regions are ignored the same way) and, for `separate`: no stray piece
+(`body K is a stray N-px piece: drop its region with "drop": [R]`), no two bodies touching, and every body
+supported: on the tilted rest plane (within half a voxel), or within 1 pixel of another supported body
+(otherwise `body K floats: nothing under it (Z px above the rest plane)`). Several failures are
 joined by `; ` in `reason`. For a converted uwr row the OBJ header has a sixth line,
 `converted: recipe <file>, parts N, bodies N`. A converted row is `over-budget` when decimation could not get
 under the budget (`N triangles > L`; faces for the Blender target). Problems reading the sprite or recipe, or
@@ -183,8 +194,9 @@ building stage 0, are `error` rows with the reason as printed.
 Budget ladder: a converted uwr row on `--budget low` (the default) tries the low budget L, then 2L, 4L, ... (each
 step capped at 4096, which is the last try). The first budget whose mesh passes the closed/manifold, pieces,
 resting and sprite gates is written. If none passes, the 4096 result is written and the row is `gate-fail` with that
-result's reason. Numeric budgets and `high` try once, and Blender rows are unchanged. Only the chosen try's files are
-written.
+result's reason. A try that passes the sprite gate but fails only the pieces or resting gates stops the climb (a bigger
+budget cannot fix those): it is written as `gate-fail` with its own reason. Numeric budgets and `high` try once, and
+Blender rows are unchanged. Only the chosen try's files are written.
 
 ### Output spaces
 
