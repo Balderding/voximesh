@@ -381,7 +381,13 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             return r;
         }
     };
-    let rmap = region_map(&sprite, recipe.outline);
+    let rmap = match region_map(&sprite, recipe.outline) {
+        Ok(m) => m,
+        Err(e) => {
+            r.reason = e;
+            return r;
+        }
+    };
     if let Err(e) = stage0::front_ok(&so, &sprite, &rmap) {
         r.reason = format!("stage 0 front: {e}");
         return r;

@@ -393,7 +393,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         return Err("sprite is empty".to_string());
     }
     let (w, h, scale) = (s.w, s.h, r.scale);
-    let m = region_map(s, r.outline);
+    let m = region_map(s, r.outline)?;
     let reg_part = assign(r, &m)?;
     let mut px_part: Vec<u16> = m.id.iter().map(|&k| if k == 0 { 0 } else { reg_part[k as usize - 1] }).collect();
     let mut specs = r.parts.clone();
@@ -637,7 +637,7 @@ mod tests {
     }
 
     fn checks(so: &Solid, s: &Sprite, r: &Recipe) {
-        let m = region_map(s, r.outline);
+        let m = region_map(s, r.outline).unwrap();
         front_ok(so, s, &m).unwrap();
         let v = to_vox(so, s).unwrap();
         let sprite_cols: BTreeSet<[u8; 3]> = s.px.iter().filter(|p| p[3] > 0).map(|p| [p[0], p[1], p[2]]).collect();
@@ -870,7 +870,7 @@ mod tests {
         let s = Sprite::read(&p.join("060-wooden-shield.png")).unwrap();
         let r = rc(4, "", &rest(r#""dome","centre":3,"rim":0.75"#));
         let so = build(&s, &r).unwrap();
-        let m = region_map(&s, r.outline);
+        let m = region_map(&s, r.outline).unwrap();
         front_ok(&so, &s, &m).unwrap();
         assert_eq!(components(&so), 1);
     }

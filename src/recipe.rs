@@ -122,14 +122,25 @@ fn hex_colour(v: &Json) -> Result<[u8; 3], String> {
 
 fn part(v: &Json) -> Result<PartSpec, String> {
     let Json::Obj(o) = v else { return Err("recipe: a part must be an object".into()) };
+    let name = match o.iter().find(|(e, _)| e == "name") {
+        Some((_, v)) => text("name", v)?.to_string(),
+        None => return Err("recipe: a part needs a name".into()),
+    };
+    // errors inside the part name it: `recipe: part <name>: ...`
+    part_body(o, name.clone()).map_err(|e| {
+        if e.starts_with(&format!("recipe: part {name} ")) {
+            e
+        } else {
+            format!("recipe: part {name}: {}", e.strip_prefix("recipe: ").unwrap_or(&e))
+        }
+    })
+}
+
+fn part_body(o: &[(String, Json)], name: String) -> Result<PartSpec, String> {
     let get = |k: &str| o.iter().find(|(e, _)| e == k).map(|(_, v)| v);
     let kind = match get("recipe") {
         Some(v) => text("recipe", v)?,
-        None => return Err("recipe: a part needs a recipe key".into()),
-    };
-    let name = match get("name") {
-        Some(v) => text("name", v)?.to_string(),
-        None => return Err("recipe: a part needs a name".into()),
+        None => return Err(format!("recipe: part {name} needs a recipe key")),
     };
     // (key list of the shape, in order)
     let shape_keys: &[&str] = match kind {
@@ -192,6 +203,8 @@ fn part(v: &Json) -> Result<PartSpec, String> {
 }
 
 pub fn parse_recipe(text_in: &str) -> Result<Recipe, String> {
+    // a UTF-8 byte order mark (PowerShell 5, older editors) is not part of the JSON
+    let text_in = text_in.strip_prefix('\u{feff}').unwrap_or(text_in);
     let j = json::parse(text_in).map_err(|e| format!("recipe: {e}"))?;
     let Json::Obj(o) = &j else { return Err("recipe: the file must be a JSON object".into()) };
     for (k, _) in o {
@@ -373,10 +386,40 @@ mod tests {
     }
 
     #[test]
+    fn part_errors_name_the_part() {
+        let bad = |s: String| parse_recipe(&s).unwrap_err();
+        let two = |second: &str| {
+            format!(r#"{{"voximesh_recipe":1,"parts":[{{"name":"blade","recipe":"slab","thickness":1}},{second}]}}"#)
+        };
+        let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab","thiknes":1}"#));
+        assert_eq!(e, "recipe: part guard: unknown key thiknes");
+        let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab","thickness":0}"#));
+        assert_eq!(e, "recipe: part guard: thickness 0 is outside (0, 32]");
+        let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab"}"#));
+        assert_eq!(e, "recipe: part guard needs thickness");
+        let e = bad(two(r#"{"name":"guard","rest":true}"#));
+        assert_eq!(e, "recipe: part guard needs a recipe key");
+        let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab","thickness":1,"shift":20}"#));
+        assert!(e.starts_with("recipe: part guard: shift 20"), "{e}");
+        let e = bad(two(r#"{"name":"guard","rest":"yes","recipe":"slab","thickness":1}"#));
+        assert_eq!(e, "recipe: part guard: rest must be true or false");
+        // a part without a name cannot be named
+        assert_eq!(bad(two(r#"{"rest":true,"recipe":"slab","thickness":1}"#)), "recipe: a part needs a name");
+    }
+
+    #[test]
+    fn recipe_with_bom() {
+        let r = parse_recipe(&format!("\u{feff}{}", one(""))).unwrap();
+        assert_eq!(r.parts[0].name, "p");
+        // only one leading mark is dropped; a mark elsewhere is still an error
+        assert!(parse_recipe(&format!("\u{feff}\u{feff}{}", one(""))).is_err());
+    }
+
+    #[test]
     fn assign_rules() {
         let (r_, g_, b_, c_) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]);
         let s = Sprite { w: 4, h: 2, px: vec![r_, r_, g_, c_, b_, r_, g_, c_] };
-        let m = region_map(&s, Outline::Keep);
+        let m = region_map(&s, Outline::Keep).unwrap();
         let mk = |parts: &str| {
             parse_recipe(&format!(r#"{{"voximesh_recipe":1,"parts":[{parts}]}}"#)).unwrap()
         };

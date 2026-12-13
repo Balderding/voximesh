@@ -125,7 +125,8 @@ above 0 and up to 32.
 **Multi-piece items.** An item drawn as several separate bits (a pair of boots, a handful of coins) must say so
 with `"pieces": "separate"` in its recipe; the tool does not guess and does not hardcode any item. In uwr these
 are, for example, items 025 026 031 149 183 193 198 218 220 221 222 223 271 277 288 298. For `separate`, each bit
-becomes a body that rests on the floor; bodies that would touch only at a corner are reported (use
+becomes a body that rests on the floor (a bit drawn higher up, with nothing under it, is a gate failure; for
+example a 1-px spark drawn apart from the fire); bodies that would touch only at a corner are reported (use
 `"outline": "keep"` or `"pieces": "one"`). With `one`, a sprite whose parts are not connected is an error row.
 
 ### Report
@@ -135,7 +136,7 @@ Every run writes `report.json` and `report.txt` into the output folder (one row 
 | field | meaning |
 | --- | --- |
 | `input` | the .vox or .png file |
-| `status` | `ok`; `gate-fail` (written, but a check failed); `over-budget` (written, more triangles/faces than a numeric `--budget`); `needs-approach-a` (not flat: thicker than 2 voxels or mixed colours in a column; nothing written); `empty` (no voxels or no faces; nothing written); `error` (could not be read or written; nothing written) |
+| `status` | `ok`; `gate-fail` (written, but a check failed); `over-budget` (written, more triangles/faces than allowed: a numeric `--budget` for every row, and for converted rows also the limit of the `low`/`high` preset); `needs-approach-a` (not flat: thicker than 2 voxels or mixed colours in a column; nothing written); `empty` (no voxels or no faces; nothing written); `error` (could not be read or written; nothing written) |
 | `stage` | how far the model is converted: `slab (unconverted)` for written flat slabs, `converted` for recipe output, empty otherwise |
 | `reason` | why it failed a gate or errored, for example `12 pieces (need 1)` or `23264 triangles > 4096` |
 | `warnings` | problems in the .vox that did not stop the run (for example several models, only the first is used) |
@@ -146,11 +147,14 @@ Every run writes `report.json` and `report.txt` into the output folder (one row 
 | `outputs` | files written (NNN.obj, NNN.mtl, `.glb` for the Blender target, `.stage0.vox` with `--voxels`) |
 
 The gates below (closed and manifold, triangle cap, pieces, resting and contact, sprite match) apply to the uwr
-target only; Blender rows still report `silhouette` and `colour` but are not failed by them.
+target only: Blender rows, converted ones included, skip the pieces, resting/contact and sprite gates; they still
+report `silhouette` and `colour` but are not failed by them.
 
 The uwr gate: closed, manifold, at most 4096 triangles, one piece per body. A converted row must also match its
 sprite (silhouette at least 0.95, colour at most 90; pure black pixels of the sprite are ignored, they are the
-outline) and, for `separate`, every body must rest on the floor without touching another. Several failures are
+outline) and, for `separate`, every body must rest without touching another: after resting, a body's lowest
+point must be within half a voxel of the floor, or of the surface of another body that itself rests (otherwise
+`body K floats: nothing under it (Z px above the floor)`). Several failures are
 joined by `; ` in `reason`. For a converted uwr row the OBJ header has a sixth line,
 `converted: recipe <file>, parts N, bodies N`. A converted row is `over-budget` when decimation could not get
 under the budget (`N triangles > L`; faces for the Blender target). Problems reading the sprite or recipe, or

@@ -1,8 +1,9 @@
 //! Sprite gate: the mesh (uwr space) seen from the sprite camera against the sprite's silhouette
-//! and colours. Mirrors uwr's sprite_match.py (flat face colours, no lighting); every black sprite
-//! pixel (opaque, r+g+b == 0) is ignored both ways, including in the model's colour mean. This is
-//! parity with sprite_match.py, where `care = ~blk` and `body = body & care` drop all black pixels
-//! (outline, interior and separator lines alike).
+//! and colours. Mirrors uwr's sprite_match.py (flat face colours, no lighting): every black sprite
+//! pixel (opaque, r+g+b == 0) is left out of the silhouette both ways and out of the sprite's colour
+//! mean (`care = ~blk`, `body = body & care`: outline, interior and separator lines alike), while the
+//! model's colour mean takes every covered pixel, also those over black sprite pixels
+//! (sprite_match.py averages `rgb[block][m1]` with `m1 = cov`).
 
 use crate::mesh::Mesh;
 use crate::sprite::Sprite;
@@ -122,18 +123,14 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
     for by in (0..rows).step_by(8) {
         for bx in (0..cols).step_by(8) {
             let (mut ncov, mut nbody) = (0usize, 0usize);
-            let (mut nm, mut msum) = (0usize, [0.0f64; 3]);
-            let mut ssum = [0.0f64; 3];
+            let (mut msum, mut ssum) = ([0.0f64; 3], [0.0f64; 3]);
             for r in by..(by + 8).min(rows) {
                 for x in bx..(bx + 8).min(cols) {
                     let k = x + r * cols;
                     if cov[k] {
                         ncov += 1;
-                        if care[k] {
-                            nm += 1;
-                            for c in 0..3 {
-                                msum[c] += rgb[k][c];
-                            }
+                        for c in 0..3 {
+                            msum[c] += rgb[k][c];
                         }
                     }
                     if body[k] {
@@ -144,10 +141,10 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
                     }
                 }
             }
-            if (ncov < 8 && nbody < 8) || ncov == 0 || nbody == 0 || nm == 0 {
+            if (ncov < 8 && nbody < 8) || ncov == 0 || nbody == 0 {
                 continue;
             }
-            let d: f64 = (0..3).map(|c| (msum[c] / nm as f64 - ssum[c] / nbody as f64).abs()).sum();
+            let d: f64 = (0..3).map(|c| (msum[c] / ncov as f64 - ssum[c] / nbody as f64).abs()).sum();
             total += d;
             blocks += 1;
         }
@@ -263,7 +260,12 @@ mod tests {
     fn interior_black_ignored() {
         let s = interior_sprite();
         let with = sprite_match(&uwr_slab(&s), &s);
-        assert_eq!(with, SpriteScore { silhouette: 1.0, colour: 0.0 });
+        assert_eq!(with.silhouette, 1.0);
+        // M3 parity with sprite_match.py (`rgb[block][m1].mean(0)`, m1 = cov): the covered black
+        // pixels count in the model's mean. The 2x2 black square is 4x4 picture pixels centred on
+        // the 8x8 block corner (16, 16), so each of the 4 scored blocks has 64 covered pixels, 4 of
+        // them black: model R = 255 * 60 / 64, sprite R = 255 (black is not body), |dR| = 15.9375.
+        assert_eq!(with.colour, 255.0 * 4.0 / 64.0);
         let mut hole = Sprite { w: s.w, h: s.h, px: s.px.clone() };
         for (x, y) in [(7, 7), (8, 7), (7, 8), (8, 8)] {
             hole.px[x + y * 16] = C;

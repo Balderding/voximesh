@@ -164,15 +164,20 @@ pub struct RegionMap {
     pub regions: Vec<Region>,
 }
 
+/// Most regions a sprite may have: region ids are u16 and 0 means "no region".
+pub const MAX_REGIONS: usize = u16::MAX as usize;
+
 /// Body = opaque and (not outline, or `o == Keep`); regions = 4-connected components of equal RGB
 /// among body pixels, numbered from 1 in row-major order of their first pixel.
-pub fn region_map(s: &Sprite, o: Outline) -> RegionMap {
+/// Err `sprite: too many regions (N > 65535)` when the ids do not fit in u16.
+pub fn region_map(s: &Sprite, o: Outline) -> Result<RegionMap, String> {
     let (w, h) = (s.w as i32, s.h as i32);
     let outline = outline_mask(s);
     let body = |x: i32, y: i32| -> bool {
         s.opaque(x, y) && (o == Outline::Keep || !outline[(x + y * w) as usize])
     };
-    let mut id = vec![0u16; s.w * s.h];
+    // u32 while flooding, so a picture with more regions than u16 holds still ends (then Err)
+    let mut id = vec![0u32; s.w * s.h];
     let mut regions: Vec<Region> = Vec::new();
     for y in 0..h {
         for x in 0..w {
@@ -181,7 +186,7 @@ pub fn region_map(s: &Sprite, o: Outline) -> RegionMap {
             }
             let p = s.at(x, y);
             let col = [p[0], p[1], p[2]];
-            let n = (regions.len() + 1) as u16;
+            let n = (regions.len() + 1) as u32;
             let mut pixels = 0;
             let mut stack = vec![(x, y)];
             id[(x + y * w) as usize] = n;
@@ -201,7 +206,11 @@ pub fn region_map(s: &Sprite, o: Outline) -> RegionMap {
             regions.push(Region { colour: col, pixels, first: (x as usize, y as usize) });
         }
     }
-    RegionMap { w: s.w, h: s.h, id, outline, regions }
+    if regions.len() > MAX_REGIONS {
+        return Err(format!("sprite: too many regions ({} > {MAX_REGIONS})", regions.len()));
+    }
+    let id = id.into_iter().map(|k| k as u16).collect();
+    Ok(RegionMap { w: s.w, h: s.h, id, outline, regions })
 }
 
 impl RegionMap {
@@ -300,7 +309,7 @@ mod tests {
     #[test]
     fn region_numbering() {
         let s = sp(4, 2, &[R, R, G, C, B, R, G, C]);
-        let m = region_map(&s, Outline::Keep);
+        let m = region_map(&s, Outline::Keep).unwrap();
         assert_eq!(&m.id[0..4], &[1, 1, 2, 0]);
         assert_eq!(&m.id[4..8], &[3, 1, 2, 0]);
         assert_eq!(m.regions[0].pixels, 3);
@@ -316,12 +325,12 @@ mod tests {
             K, R, K,
             K, K, K,
         ]);
-        let d = region_map(&s, Outline::Drop);
+        let d = region_map(&s, Outline::Drop).unwrap();
         assert_eq!(d.regions.len(), 1);
         assert_eq!(d.regions[0].colour, [255, 0, 0]);
         assert_eq!(d.id.iter().filter(|&&i| i == 0).count(), 8);
         assert_eq!(d.outline.iter().filter(|&&o| o).count(), 8);
-        assert_eq!(region_map(&s, Outline::Keep).regions.len(), 2);
+        assert_eq!(region_map(&s, Outline::Keep).unwrap().regions.len(), 2);
     }
 
     #[test]
@@ -329,10 +338,10 @@ mod tests {
         let s = sp(4, 2, &[R, R, G, C, B, R, G, C]);
         let want = "regions 3\n  1   1   2   .\n  3   1   2   .\n\
                     1 ff0000 pixels 3 first 0,0\n2 00ff00 pixels 2 first 2,0\n3 0000ff pixels 1 first 0,1\n";
-        assert_eq!(region_map(&s, Outline::Keep).to_text(), want);
+        assert_eq!(region_map(&s, Outline::Keep).unwrap().to_text(), want);
         // dropped outline shows as #
         let ring = sp(3, 1, &[K, R, C]);
-        assert_eq!(region_map(&ring, Outline::Drop).to_text(), "regions 1\n  #   1   .\n1 ff0000 pixels 1 first 1,0\n");
+        assert_eq!(region_map(&ring, Outline::Drop).unwrap().to_text(), "regions 1\n  #   1   .\n1 ff0000 pixels 1 first 1,0\n");
     }
 
     #[test]
@@ -371,7 +380,7 @@ mod tests {
     fn real_sword_separator() {
         let Some(p) = data_sprites() else { return };
         let s = Sprite::read(&p.join("004-shortsword.png")).unwrap();
-        let m = region_map(&s, Outline::Drop);
+        let m = region_map(&s, Outline::Drop).unwrap();
         let id = |x: usize, y: usize| m.id[x + y * m.w];
         assert_ne!(id(10, 8), 0);
         assert_ne!(id(11, 8), 0);

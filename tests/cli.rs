@@ -413,7 +413,7 @@ fn bad_recipe_row() {
     assert_eq!(code, 2);
     let r = rows(&out);
     assert_eq!(json_field(&r[0], "status"), "error", "{}", r[0]);
-    assert!(r[0].contains("recipe: unknown key thiknes"), "{}", r[0]);
+    assert!(r[0].contains("recipe: part p: unknown key thiknes"), "{}", r[0]);
     assert_eq!(json_field(&r[1], "status"), "ok", "{}", r[1]);
 }
 
@@ -564,4 +564,72 @@ fn blender_converted_row() {
     }
     let (faces, tris) = (json_field(r, "faces").parse::<usize>().unwrap(), json_field(r, "triangles").parse::<usize>().unwrap());
     assert!(faces < tris, "faces {faces} triangles {tris}: {r}");
+}
+
+const SEPARATE_SLAB: &str =
+    r#"{"voximesh_recipe":1,"pieces":"separate","parts":[{"name":"p","rest":true,"recipe":"slab","thickness":2}]}"#;
+
+#[test]
+fn floating_piece_gate_fails() {
+    let d = tmp("floating");
+    let (a, t) = ([200u8, 120, 40, 255], [0u8; 4]);
+    // a 1-px spark one empty row above a 5x3 block: two bodies, the spark has nothing under it
+    let mut px = vec![t; 25];
+    px[2] = a;
+    for p in px.iter_mut().skip(10) {
+        *p = a;
+    }
+    std::fs::write(d.join("006-spark.png"), rgba_png(5, 5, &px)).unwrap();
+    std::fs::write(d.join("006-spark.recipe.json"), SEPARATE_SLAB).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("006-spark.png")), "-o", &s(&out), "--budget", "4096"]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "gate-fail", "{r}");
+    assert_eq!(json_field(r, "bodies"), "2", "{r}");
+    // the spark's bottom is 4 px up; smoothing may move it by part of the 0.5 px band
+    let why = json_field(r, "reason");
+    let z: f64 = why
+        .strip_prefix("body 1 floats: nothing under it (")
+        .and_then(|t| t.strip_suffix(" px above the floor)"))
+        .unwrap_or_else(|| panic!("{r}"))
+        .parse()
+        .unwrap();
+    assert!((3.5..=4.5).contains(&z), "{r}");
+}
+
+#[test]
+fn too_many_regions_is_an_error() {
+    let d = tmp("many_regions");
+    // a 256x257 checkerboard of two colours: every pixel is its own region, 65792 > 65535
+    let (w, h) = (256, 257);
+    let px: Vec<[u8; 4]> =
+        (0..w * h).map(|i| if (i % w + i / w) % 2 == 0 { [200, 120, 40, 255] } else { [40, 120, 200, 255] }).collect();
+    let f = d.join("007-checks.png");
+    std::fs::write(&f, rgba_png(w, h, &px)).unwrap();
+    std::fs::write(d.join("007-checks.recipe.json"), RECIPE).unwrap();
+    let t0 = std::time::Instant::now();
+    let (code, e) = run(&["--regions", &s(&f)]);
+    assert_eq!(code, 1, "{e}");
+    assert!(e.contains("sprite: too many regions (65792 > 65535)"), "{e}");
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&f), "-o", &s(&out)]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "error", "{r}");
+    assert_eq!(json_field(r, "reason"), "sprite: too many regions (65792 > 65535)", "{r}");
+    assert!(t0.elapsed().as_secs() < 20, "{:?}", t0.elapsed());
+}
+
+#[test]
+fn recipe_with_bom_converts() {
+    let d = plank_dir("recipe_bom");
+    let mut b = vec![0xef, 0xbb, 0xbf];
+    b.extend_from_slice(RECIPE.as_bytes());
+    std::fs::write(d.join("002-plank.recipe.json"), b).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(json_field(r, "stage"), "converted", "{r}");
 }

@@ -127,10 +127,11 @@ fn body_min_w(verts: &[[f64; 3]], vb: &[u16], bodies: usize, z0: f64, y_mid: f64
     mw
 }
 
-/// Shifts every body along y so its lowest floor height is 0; checks the result.
-fn rest(m: &mut Mesh, vb: &[u16], bodies: usize, y_mid: f64, floor_deg: f64) -> Result<(), String> {
+/// Shifts every body along y so its lowest floor height is 0 (higher in the picture = further back).
+/// Whether a body then really has something under it is `supported`'s job.
+fn rest(m: &mut Mesh, vb: &[u16], bodies: usize, y_mid: f64, floor_deg: f64) {
     if m.verts.is_empty() {
-        return Ok(());
+        return;
     }
     let alpha = floor_deg.to_radians();
     let z0 = m.verts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
@@ -138,13 +139,66 @@ fn rest(m: &mut Mesh, vb: &[u16], bodies: usize, y_mid: f64, floor_deg: f64) -> 
     for (p, &b) in m.verts.iter_mut().zip(vb) {
         p[1] += mw[b as usize] / alpha.sin();
     }
-    let after = body_min_w(&m.verts, vb, bodies, z0, y_mid, alpha);
-    for (k, &v) in after.iter().enumerate().skip(1) {
-        if v.is_finite() && v.abs() > 1e-6 {
-            return Err(format!("body {k} floats: min w = {v}"));
+}
+
+/// Support distance (voxels): a body's lowest vertices this close to the floor or to a supported
+/// body's surface count as resting on it.
+const SUPPORT: f64 = 0.5;
+
+/// After resting: a body is supported when its lowest point is within `SUPPORT` of the floor
+/// (z = the lowest z of the whole mesh), or when one of its lowest vertices (within `SUPPORT` of its
+/// own lowest z) lies within `SUPPORT` of the surface of another supported body. Iterated to a fixed
+/// point over the bodies in index order. Err names the first unsupported body and its height in
+/// pixels (`scale` voxels per pixel).
+fn supported(m: &Mesh, vb: &[u16], bodies: usize, scale: usize) -> Result<(), String> {
+    if m.verts.is_empty() {
+        return Ok(());
+    }
+    let z0 = m.verts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+    let mut minz = vec![f64::INFINITY; bodies + 1];
+    for (p, &b) in m.verts.iter().zip(vb) {
+        minz[b as usize] = minz[b as usize].min(p[2]);
+    }
+    let mut low: Vec<Vec<[f64; 3]>> = vec![Vec::new(); bodies + 1];
+    for (&p, &b) in m.verts.iter().zip(vb) {
+        if p[2] <= minz[b as usize] + SUPPORT {
+            low[b as usize].push(p);
         }
     }
-    Ok(())
+    let mut tris: Vec<Vec<[[f64; 3]; 3]>> = vec![Vec::new(); bodies + 1];
+    for f in &m.faces {
+        tris[vb[f.v[0] as usize] as usize].push([0, 1, 2].map(|k| m.verts[f.v[k] as usize]));
+    }
+    let near = |p: [f64; 3], c: &[[f64; 3]; 3]| {
+        (0..3).all(|k| {
+            let (lo, hi) = (c[0][k].min(c[1][k]).min(c[2][k]), c[0][k].max(c[1][k]).max(c[2][k]));
+            p[k] >= lo - SUPPORT && p[k] <= hi + SUPPORT
+        }) && point_tri_dist2(p, c[0], c[1], c[2]) <= SUPPORT * SUPPORT
+    };
+    let mut sup: Vec<bool> = minz.iter().map(|&z| !z.is_finite() || z - z0 <= SUPPORT).collect();
+    loop {
+        let mut changed = false;
+        for k in 1..=bodies {
+            if sup[k] {
+                continue;
+            }
+            let on = (1..=bodies).any(|j| j != k && sup[j] && low[k].iter().any(|&p| tris[j].iter().any(|c| near(p, c))));
+            if on {
+                sup[k] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    match (1..=bodies).find(|&k| !sup[k]) {
+        Some(k) => Err(format!(
+            "body {k} floats: nothing under it ({:.1} px above the floor)",
+            (minz[k] - z0) / scale as f64
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Contact distance: a vertex this close to another body's surface counts as touching it.
@@ -248,12 +302,17 @@ pub fn convert(so: &Solid, r: &Recipe, tri_budget: usize) -> Converted {
     let mut mesh = s.lm.to_mesh(|l, c| face_colour(&so.parts[s.pairs[l as usize].1 as usize - 1], r.colour, c, so.scale));
     let rest_ok = if r.pieces == Pieces::Separate {
         let vb = vertex_bodies(&s.lm, &s.pairs);
-        rest(&mut mesh, &vb, so.bodies, so.y_mid, r.floor_deg).and_then(|()| match touching(&mesh, &vb, so.bodies) {
-            Some((k, j)) => Err(format!(
+        rest(&mut mesh, &vb, so.bodies, so.y_mid, r.floor_deg);
+        let mut bad: Vec<String> = Vec::new();
+        if let Some((k, j)) = touching(&mesh, &vb, so.bodies) {
+            bad.push(format!(
                 "bodies {k} and {j} touch (corner contact): use \"outline\": \"keep\" or \"pieces\": \"one\""
-            )),
-            None => Ok(()),
-        })
+            ));
+        }
+        if let Err(e) = supported(&mesh, &vb, so.bodies, so.scale) {
+            bad.push(e);
+        }
+        if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
     } else {
         Ok(())
     };
@@ -478,11 +537,60 @@ mod tests {
         let c = convert(&build(&s, &r).unwrap(), &r, 4096);
         let e = c.rest_ok.expect_err("equal shifts");
         assert!(e.contains("touch"), "{e}");
-        // the same sprites apart by a transparent row: no contact
+        // the same sprites apart by a transparent row: no contact, but the upper one now hangs
+        // 3 px over the floor (2 px of the lower block + the empty row) with nothing under it
         let s = sp(&["rr...", "rr...", ".....", "...rr", "...rr"]);
         let r = rc(4, sep, r#"{"name":"p","rest":true,"recipe":"slab","thickness":3}"#);
         let c = convert(&build(&s, &r).unwrap(), &r, 4096);
+        assert_eq!(c.rest_ok, Err("body 1 floats: nothing under it (3.0 px above the floor)".to_string()));
+        // side by side apart by a transparent column: both on the floor, no contact
+        let s = sp(&["rr.rr", "rr.rr"]);
+        let c = convert(&build(&s, &r).unwrap(), &r, 4096);
         assert!(c.rest_ok.is_ok(), "{:?}", c.rest_ok);
+    }
+
+    /// Axis-aligned box [lo, hi] as 12 triangles (outward winding), appended to `m`.
+    fn tri_box(m: &mut Mesh, lo: [f64; 3], hi: [f64; 3]) {
+        let v: Vec<u32> = (0..8)
+            .map(|i| m.add_vert([0, 1, 2].map(|k| if i >> k & 1 == 1 { hi[k] } else { lo[k] })))
+            .collect();
+        // corner index bits: x = 1, y = 2, z = 4
+        for q in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
+            m.add_face(vec![v[q[0]], v[q[1]], v[q[2]]], [9, 9, 9]);
+            m.add_face(vec![v[q[0]], v[q[2]], v[q[3]]], [9, 9, 9]);
+        }
+    }
+
+    #[test]
+    fn support_stacks() {
+        let body_of = |m: &Mesh, n: &[usize]| -> Vec<u16> {
+            // n[k] = vertex count of body k + 1, in the order the boxes were added
+            n.iter().enumerate().flat_map(|(k, &c)| std::iter::repeat_n(k as u16 + 1, c)).take(m.verts.len()).collect()
+        };
+        // a box on the floor with a smaller box resting on it (0.25 voxel gap): supported
+        let mut m = Mesh::default();
+        tri_box(&mut m, [0.0, 0.0, 0.0], [8.0, 8.0, 8.0]);
+        tri_box(&mut m, [2.0, 2.0, 8.25], [6.0, 6.0, 12.0]);
+        let vb = body_of(&m, &[8, 8]);
+        assert_eq!(supported(&m, &vb, 2, 4), Ok(()));
+        // the same box 2 voxels higher: nothing under it
+        let mut m = Mesh::default();
+        tri_box(&mut m, [0.0, 0.0, 0.0], [8.0, 8.0, 8.0]);
+        tri_box(&mut m, [2.0, 2.0, 10.0], [6.0, 6.0, 12.0]);
+        assert_eq!(supported(&m, &vb, 2, 4), Err("body 2 floats: nothing under it (2.5 px above the floor)".into()));
+        // a three-high stack listed top first: needs the fixed point (body 1 rests on 2, 2 on 3)
+        let mut m = Mesh::default();
+        tri_box(&mut m, [3.0, 3.0, 16.0], [5.0, 5.0, 18.0]);
+        tri_box(&mut m, [2.0, 2.0, 8.0 + 1.0 / 16.0], [6.0, 6.0, 16.0 - 1.0 / 16.0]);
+        tri_box(&mut m, [0.0, 0.0, 0.0], [8.0, 8.0, 8.0]);
+        let vb = body_of(&m, &[8, 8, 8]);
+        assert_eq!(supported(&m, &vb, 3, 4), Ok(()));
+        // two boxes side by side on the floor
+        let mut m = Mesh::default();
+        tri_box(&mut m, [0.0, 0.0, 0.0], [4.0, 4.0, 4.0]);
+        tri_box(&mut m, [6.0, 0.0, 0.25], [9.0, 4.0, 3.0]);
+        let vb = body_of(&m, &[8, 8]);
+        assert_eq!(supported(&m, &vb, 2, 4), Ok(()));
     }
 
     #[test]
