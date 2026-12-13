@@ -169,11 +169,16 @@ pub fn gate(sc: &SpriteScore) -> Result<(), String> {
     if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
 }
 
-/// uwr's in-game picture for an item: `<dir>/<id>.png` when it exists and is 32x32. Scored with
-/// `sprite_match` like any sprite (a 32 px picture is the 1:1 case: no upsample, 8x8 blocks on the grid).
-pub fn ingame_reference(dir: &Path, id: &str) -> Option<Sprite> {
-    let img = crate::png::png_read(&dir.join(format!("{id}.png"))).ok()?;
-    if img.w == 32 && img.h == 32 { Some(Sprite::from_image(img)) } else { None }
+/// uwr's in-game picture for an item: `<dir>/<id>.png`. `Ok(None)` when there is no such file, `Err` with
+/// the note `unreadable` or `not 32x32` when it exists but cannot be used. Scored with `sprite_match` like
+/// any sprite (a 32 px picture is the 1:1 case: no upsample, 8x8 blocks on the 32 grid).
+pub fn ingame_reference(dir: &Path, id: &str) -> Result<Option<Sprite>, &'static str> {
+    let p = dir.join(format!("{id}.png"));
+    if !p.exists() {
+        return Ok(None);
+    }
+    let img = crate::png::png_read(&p).map_err(|_| "unreadable")?;
+    if img.w == 32 && img.h == 32 { Ok(Some(Sprite::from_image(img))) } else { Err("not 32x32") }
 }
 
 #[cfg(test)]

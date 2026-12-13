@@ -405,7 +405,16 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         Target::Blender => budget_limit(budget, target, surf),
     };
     // In-game picture of the item (uwr's own gate reference), when --gate-pics has one.
-    let ingame = cfg.gate_pics.as_ref().and_then(|d| item_number(input).ok().and_then(|id| ingame_reference(d, &id)));
+    let ingame = match (&cfg.gate_pics, item_number(input)) {
+        (Some(d), Ok(id)) => match ingame_reference(d, &id) {
+            Ok(p) => p,
+            Err(note) => {
+                r.warnings.push(format!("gate-pics: {id}.png {note}"));
+                None
+            }
+        },
+        _ => None,
+    };
     r.gate_ref = if ingame.is_some() { "in-game" } else { "original" }.into();
     // Low uwr budgets double until the gates pass (4096 is the last try); everything else tries once.
     let mut ladder = vec![first];

@@ -60,7 +60,7 @@ Tests that need real model files read the folder in `VOXIMESH_TEST_DATA` (it hol
   32x32, the sprite gate (and the budget ladder) scores against that picture with the same rules (opaque black
   ignored both ways, silhouette >= 0.95, colour <= 90, 8x8 blocks on the 32 grid). Without a picture the gate
   falls back to the original sprite. Without this option the gate is a stand-in scored against the original
-  sprite, so an `ok` row can still fail uwr's own gate.
+  sprite, so an `ok` row can still fail uwr's own gate. A folder that does not exist (or an empty value) is a usage error (exit 1); a picture that is present but unreadable or not 32x32 falls back to the original and adds a row warning `gate-pics: NNN.png unreadable` / `not 32x32`.
 - A list file has one path per line (`#` comments); relative paths are relative to the list file's folder.
 - Recipe lookup per input: the `--recipe` file; else `<recipes dir>/<name>.recipe.json` when `--recipes` is given and
   the file exists; else `<input folder>/<name>.recipe.json` when it exists (only without `--recipes`); else no

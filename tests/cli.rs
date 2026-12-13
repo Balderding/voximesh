@@ -85,7 +85,7 @@ fn budget_number() {
     assert!(r.contains("\"reason\": \"12 triangles > 10\""), "{r}");
     assert!(r.contains("slab (unconverted)"));
     let out2 = d.join("out2");
-    let (code, _) = run(&[&s(&f), "-o", &s(&out2), "--budget", "20"]);
+    let (code, _) = run(&[&s(&f), "-o", &s(&out2), "--budget", "12"]);
     assert_eq!(code, 0);
     let (code, _) = run(&[&s(&f), "-o", &s(&d.join("out3")), "--target", "blender", "--budget", "6"]);
     assert_eq!(code, 0);
@@ -848,4 +848,51 @@ fn gate_pics_ladder_uses_the_picture() {
     let (ra, rb) = (rows(&a).remove(0), rows(&b).remove(0));
     let (ta, tb) = (json_field(&ra, "tries").parse::<usize>().unwrap(), json_field(&rb, "tries").parse::<usize>().unwrap());
     assert!(tb < ta, "in-game {tb} tries, original {ta}: {rb} / {ra}");
+}
+
+#[test]
+fn gate_pics_missing_folder_is_usage_error() {
+    let d = square_dir("gp_nodir");
+    let nope = d.join("no-such-folder");
+    let (code, e) = run(&[&s(&d.join("007-sq.png")), "-o", &s(&d.join("out")), "--gate-pics", &s(&nope)]);
+    assert_eq!(code, 1, "{e}");
+    assert!(e.contains("no-such-folder"), "{e}");
+    let (code, e, _) = run_row_code(&d, &nope);
+    assert_eq!(code, 1, "{e}");
+    assert!(e.contains("no-such-folder"), "{e}");
+}
+
+fn run_row_code(d: &Path, env: &Path) -> (i32, String, ()) {
+    let o = Command::new(env!("CARGO_BIN_EXE_voximesh"))
+        .args([&s(&d.join("007-sq.png")), "-o", &s(&d.join("out"))])
+        .env("VOXIMESH_GATE_PICS", env)
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    (o.status.code().unwrap(), String::from_utf8_lossy(&o.stderr).into_owned(), ())
+}
+
+#[test]
+fn gate_pics_empty_value_is_usage_error() {
+    let d = square_dir("gp_empty");
+    let (code, e) = run(&[&s(&d.join("007-sq.png")), "-o", &s(&d.join("out")), "--gate-pics", ""]);
+    assert_eq!(code, 1, "{e}");
+    assert!(e.contains("--gate-pics"), "{e}");
+}
+
+#[test]
+fn gate_pics_bad_picture_warns_and_falls_back() {
+    let d = square_dir("gp_warn");
+    let pics = d.join("pics");
+    std::fs::create_dir_all(&pics).unwrap();
+    std::fs::write(pics.join("007.png"), b"not a png").unwrap();
+    let (_, r, txt) = run_row(&d, &["--gate-pics", &s(&pics)], None);
+    assert_eq!(json_field(&r, "gate_ref"), "original", "{r}");
+    assert_eq!(json_field(&r, "status"), "ok", "{r}");
+    assert!(r.contains("\"warnings\": [\"gate-pics: 007.png unreadable\"]"), "{r}");
+    assert!(txt.contains("warning: gate-pics: 007.png unreadable"), "{txt}");
+    std::fs::write(pics.join("007.png"), rgba_png(16, 16, &vec![RED; 256])).unwrap();
+    let (_, r, _) = run_row(&d, &["--gate-pics", &s(&pics)], None);
+    assert!(r.contains("\"warnings\": [\"gate-pics: 007.png not 32x32\"]"), "{r}");
+    assert_eq!(json_field(&r, "gate_ref"), "original", "{r}");
 }

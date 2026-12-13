@@ -60,7 +60,13 @@ fn main() {
             "--batch" => batch = Some(val("--batch")),
             "--recipe" => cfg.recipe = Some(PathBuf::from(val("--recipe"))),
             "--recipes" => cfg.recipes_dir = Some(PathBuf::from(val("--recipes"))),
-            "--gate-pics" => cfg.gate_pics = Some(PathBuf::from(val("--gate-pics"))),
+            "--gate-pics" => {
+                let v = val("--gate-pics");
+                if v.is_empty() {
+                    bad("--gate-pics needs a folder");
+                }
+                cfg.gate_pics = Some(PathBuf::from(v));
+            }
             "--voxels" => cfg.voxels = true,
             "--regions" => regions = Some(val("--regions")),
             "--outline" => {
@@ -123,6 +129,11 @@ fn main() {
     }
     if cfg.gate_pics.is_none() {
         cfg.gate_pics = std::env::var_os("VOXIMESH_GATE_PICS").filter(|v| !v.is_empty()).map(PathBuf::from);
+    }
+    if let Some(d) = &cfg.gate_pics {
+        if !d.is_dir() {
+            bad(&format!("gate-pics folder {} does not exist", d.display()));
+        }
     }
     let out = PathBuf::from(out.unwrap_or_else(|| bad("-o <outdir> is required")));
     let budget = budget.unwrap_or(match target {
