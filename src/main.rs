@@ -10,6 +10,9 @@ mod json;
 mod mesh;
 mod out_glb;
 mod out_obj;
+// used from stage0 in Task 2
+#[cfg(test)]
+mod outline2d;
 mod png;
 mod quads;
 mod recipe;
