@@ -6,3 +6,4 @@ docs/superpowers/
 .superpowers/
 local-env.cmd
 __pycache__/
+dist/

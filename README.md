@@ -8,6 +8,20 @@ shape the voxels *mean*, not their stair steps.
 > written as uwr OBJ or Blender OBJ/glb, single or in batches with a report. Drawn faces and the window/MCP parts
 > are not built yet (the list below is the plan).
 
+## Download and run
+
+Download `voximesh-<version>-windows-x64.zip` from the Releases page of this repository, unzip it anywhere and
+run it from a command prompt in that folder (`voximesh.exe` with no arguments prints the usage):
+
+```
+voximesh.exe --regions sprite.png
+voximesh.exe sprite.png -o out --recipe sprite.recipe.json
+```
+
+The zip holds `voximesh.exe`, this README, the licence and the `recipes/` folder. Requirements: Windows x64.
+Blender is needed only for the optional `tools/` scripts, and Python with PIL only for those scripts. The
+sections below describe the command line in full.
+
 ## What it will do
 
 - **Voxels → mesh, at a budget you set.** Give a face count or a preset (`low` for games, `high` for further
