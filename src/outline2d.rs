@@ -231,35 +231,52 @@ pub fn edge_dist(loops: &[Loop], u: f64, v: f64) -> f64 {
     best
 }
 
-/// Even-odd inside test; a point exactly on an edge counts as inside.
-pub fn inside(loops: &[Loop], u: f64, v: f64) -> bool {
-    if edge_dist(loops, u, v) < 1e-12 {
-        return true;
-    }
+type Seg = ((f64, f64), (f64, f64));
+
+fn segments(loops: &[Loop]) -> impl Iterator<Item = Seg> + '_ {
+    loops.iter().flat_map(|lp| (0..lp.len()).map(move |i| (lp[i], lp[(i + 1) % lp.len()])))
+}
+
+/// Even-odd test over segments; a point exactly on a segment counts as inside.
+fn inside_segs(segs: impl Iterator<Item = Seg>, u: f64, v: f64) -> bool {
     let mut odd = false;
-    for lp in loops {
-        let n = lp.len();
-        for i in 0..n {
-            let (a, b) = (lp[i], lp[(i + 1) % n]);
-            if (a.1 > v) != (b.1 > v) {
-                let x = a.0 + (v - a.1) * (b.0 - a.0) / (b.1 - a.1);
-                if x > u {
-                    odd = !odd;
-                }
+    for (a, b) in segs {
+        if u >= a.0.min(b.0) - 1e-12
+            && u <= a.0.max(b.0) + 1e-12
+            && v >= a.1.min(b.1) - 1e-12
+            && v <= a.1.max(b.1) + 1e-12
+            && seg_dist((u, v), a, b) < 1e-12
+        {
+            return true;
+        }
+        if (a.1 > v) != (b.1 > v) {
+            let x = a.0 + (v - a.1) * (b.0 - a.0) / (b.1 - a.1);
+            if x > u {
+                odd = !odd;
             }
         }
     }
     odd
 }
 
+/// Even-odd inside test; a point exactly on an edge counts as inside.
+pub fn inside(loops: &[Loop], u: f64, v: f64) -> bool {
+    inside_segs(segments(loops), u, v)
+}
+
 /// Fraction of the n x n sub-grid centres of pixel (px, py) that lie inside the loops.
 pub fn coverage(loops: &[Loop], px: usize, py: usize, h: usize, n: usize) -> f64 {
     let (u0, v0) = (px as f64, (h - 1 - py) as f64);
+    // Only segments reaching the pixel's row band and not wholly left of it can touch a sample
+    // (on an edge, or crossing the ray to +u); the rest change nothing.
+    let near: Vec<Seg> = segments(loops)
+        .filter(|(a, b)| a.1.max(b.1) >= v0 - 1e-9 && a.1.min(b.1) <= v0 + 1.0 + 1e-9 && a.0.max(b.0) >= u0 - 1e-9)
+        .collect();
     let mut hits = 0usize;
     for j in 0..n {
         for i in 0..n {
             let (u, v) = (u0 + (i as f64 + 0.5) / n as f64, v0 + (j as f64 + 0.5) / n as f64);
-            if inside(loops, u, v) {
+            if inside_segs(near.iter().copied(), u, v) {
                 hits += 1;
             }
         }
@@ -267,46 +284,77 @@ pub fn coverage(loops: &[Loop], px: usize, py: usize, h: usize, n: usize) -> f64
     hits as f64 / (n * n) as f64
 }
 
-/// Majority check (rule 4) for every pixel in the box [x0, x1] x [y0, y1] (pixel coordinates).
-fn majority_ok(loops: &[Loop], mask: &[bool], w: usize, h: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> bool {
-    let on = |px: i64, py: i64| px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h && mask[px as usize + py as usize * w];
-    for py in y0..=y1 {
-        for px in x0..=x1 {
-            if mask[px + py * w] {
-                if coverage(loops, px, py, h, CHECK_N) < 0.5 {
-                    return false;
-                }
-            } else {
-                let (x, y) = (px as i64, py as i64);
-                let near = (-1..=1).any(|dy| (-1..=1).any(|dx| on(x + dx, y + dy)));
-                if near && coverage(loops, px, py, h, CHECK_N) > 0.5 {
-                    return false;
-                }
+/// True when any point along the candidate loop (8 samples per segment) lies more than
+/// MAX_SHIFT from the pixel path.
+fn too_far(cand: &Loop, path: &[Loop]) -> bool {
+    segments(std::slice::from_ref(cand)).any(|(a, b)| {
+        (0..8).any(|s| {
+            let f = s as f64 / 8.0;
+            edge_dist(path, a.0 + f * (b.0 - a.0), a.1 + f * (b.1 - a.1)) > MAX_SHIFT + 1e-9
+        })
+    })
+}
+
+/// A pixel mask with its size.
+struct Mask<'a> {
+    m: &'a [bool],
+    w: usize,
+    h: usize,
+}
+
+impl Mask<'_> {
+    fn on(&self, px: i64, py: i64) -> bool {
+        px >= 0 && py >= 0 && (px as usize) < self.w && (py as usize) < self.h && self.m[px as usize + py as usize * self.w]
+    }
+}
+
+/// Majority check (rule 4) for the given pixels: on-mask coverage > 0.5, off-mask 8-neighbours <= 0.5.
+fn majority_ok(loops: &[Loop], mask: &Mask, pixels: &[(usize, usize)]) -> bool {
+    for &(px, py) in pixels {
+        let (x, y) = (px as i64, py as i64);
+        if mask.on(x, y) {
+            // Strict: a pixel the outline keeps must stay more than half inside.
+            if coverage(loops, px, py, mask.h, CHECK_N) <= 0.5 {
+                return false;
+            }
+        } else {
+            let near = (-1..=1).any(|dy| (-1..=1).any(|dx| mask.on(x + dx, y + dy)));
+            if near && coverage(loops, px, py, mask.h, CHECK_N) > 0.5 {
+                return false;
             }
         }
     }
     true
 }
 
+/// Pixels (sorted by row, then column) within 1.5 px of a vertex of the unit loop: every pixel a
+/// change of this loop can touch, since the smoothed loop stays within 0.5 px of the pixel path.
+fn pixels_near(lp: &UnitLoop, w: usize, h: usize) -> Vec<(usize, usize)> {
+    let mut mark = vec![false; w * h];
+    for &(u, v) in lp {
+        for px in (u - 2).max(0)..=(u + 1).min(w as i64 - 1) {
+            // Cell rows vy in [v-2, v+1], py = h-1-vy.
+            for vy in (v - 2).max(0)..=(v + 1).min(h as i64 - 1) {
+                mark[px as usize + (h - 1 - vy as usize) * w] = true;
+            }
+        }
+    }
+    (0..w * h).filter(|&i| mark[i]).map(|i| (i % w, i / w)).collect()
+}
+
 /// Smoothed boundary loops (see the module notes). Loops come in the same order as `pixel_loops`.
 pub fn smooth_loops(mask: &[bool], w: usize, h: usize) -> Vec<Loop> {
     let units = unit_loops(mask, w, h);
+    let mk = Mask { m: mask, w, h };
     let mut loops: Vec<Loop> = units.iter().map(|lp| simplify(&to_f(lp))).collect();
     for (i, lp) in units.iter().enumerate() {
         let path = [loops[i].clone()];
         let cand = smooth_one(lp);
-        if cand.iter().any(|&(u, v)| edge_dist(&path, u, v) > MAX_SHIFT + 1e-9) {
+        if too_far(&cand, &path) {
             continue;
         }
-        // Pixels a change of this loop can touch: its own box plus one pixel around.
-        let (umin, umax) = (lp.iter().map(|p| p.0).min().unwrap_or(0), lp.iter().map(|p| p.0).max().unwrap_or(0));
-        let (vmin, vmax) = (lp.iter().map(|p| p.1).min().unwrap_or(0), lp.iter().map(|p| p.1).max().unwrap_or(0));
-        let x0 = (umin - 1).max(0) as usize;
-        let x1 = (umax as usize).min(w - 1);
-        let y0 = (h as i64 - 1 - vmax).max(0) as usize;
-        let y1 = ((h as i64 - vmin) as usize).min(h - 1);
         let old = std::mem::replace(&mut loops[i], cand);
-        if !majority_ok(&loops, mask, w, h, x0, x1, y0, y1) {
+        if !majority_ok(&loops, &mk, &pixels_near(lp, w, h)) {
             loops[i] = old;
         }
     }
@@ -425,7 +473,7 @@ mod tests {
         for (name, (m, w, h)) in [("stair", stair()), ("disc", disc())] {
             let loops = smooth_loops(&m, w, h);
             let (lo, hi) = majority(&loops, &m, w, h);
-            assert!(lo >= 0.5 && hi <= 0.5, "{name}: on-mask min {lo}, off-mask max {hi}");
+            assert!(lo > 0.5 && hi <= 0.5, "{name}: on-mask min {lo}, off-mask max {hi}");
             // The disc must really be smoothed, not fall back to its pixel path.
             assert_ne!(loops, pixel_loops(&m, w, h), "{name} fell back to its pixel path");
         }
@@ -439,8 +487,12 @@ mod tests {
         let spike = (mask_of(7, 12, &px), 7, 12);
         for (name, (m, w, h)) in [("single", single), ("spike", spike)] {
             let loops = smooth_loops(&m, w, h);
+            if name == "single" {
+                // Smoothed it would keep exactly half its samples (0.42 of its area): falls back.
+                assert_eq!(loops, pixel_loops(&m, w, h), "lone pixel must stay square");
+            }
             let (lo, hi) = majority(&loops, &m, w, h);
-            assert!(lo >= 0.5 && hi <= 0.5, "{name}: on-mask min {lo}, off-mask max {hi}");
+            assert!(lo > 0.5 && hi <= 0.5, "{name}: on-mask min {lo}, off-mask max {hi}");
         }
     }
 
@@ -491,6 +543,23 @@ mod tests {
     }
 
     #[test]
+    fn big_disc_is_fast() {
+        let (w, h) = (128, 128);
+        let m: Vec<bool> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f64 - 63.5, (i / w) as f64 - 63.5);
+                x * x + y * y <= 60.0 * 60.0
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let loops = smooth_loops(&m, w, h);
+        let secs = t.elapsed().as_secs_f64();
+        assert_eq!(loops.len(), 1);
+        assert_ne!(loops, pixel_loops(&m, w, h), "big disc fell back to its pixel path");
+        assert!(secs < 1.0, "128x128 disc took {secs} s");
+    }
+
+    #[test]
     fn deterministic() {
         let (m, w, h) = disc();
         let (a, b) = (smooth_loops(&m, w, h), smooth_loops(&m, w, h));
@@ -498,3 +567,4 @@ mod tests {
         assert_eq!(bits(&a), bits(&b));
     }
 }
+
