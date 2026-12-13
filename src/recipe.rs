@@ -58,10 +58,17 @@ pub struct Recipe {
     /// Region ids taken out of the sprite before stage 0 (not modelled; the gates treat their pixels
     /// like black ones, counting neither way).
     pub drop: Vec<u16>,
+    /// Pixels with max(r, g, b) <= this, 8-connected through such pixels to the background, are the
+    /// outline (0 = only pure black, the old rule); see `sprite::outline_mask_dark`.
+    pub outline_dark: u8,
+    /// Neighbouring regions within this colour distance join one region (0 = off).
+    pub merge: u32,
 }
 
-const TOP_KEYS: [&str; 11] =
-    ["voximesh_recipe", "item", "scale", "outline", "pieces", "colour", "band", "floor_deg", "smooth", "parts", "drop"];
+const TOP_KEYS: [&str; 13] = [
+    "voximesh_recipe", "item", "scale", "outline", "pieces", "colour", "band", "floor_deg", "smooth", "parts", "drop",
+    "outline_dark", "merge",
+];
 const PART_KEYS: [&str; 6] = ["name", "regions", "colours", "rest", "recipe", "shift"];
 
 fn num(key: &str, v: &Json) -> Result<f64, String> {
@@ -103,8 +110,11 @@ fn range(key: &str, v: &Json, lo: f64, hi: f64, lo_open: bool) -> Result<f64, St
     Ok(n)
 }
 
+/// Longest length in sprite pixels (a 128 px picture needs more than the 32 of a 32 px one).
+pub const MAX_LEN: f64 = 128.0;
+
 fn length(key: &str, v: &Json) -> Result<f64, String> {
-    range(key, v, 0.0, 32.0, true)
+    range(key, v, 0.0, MAX_LEN, true)
 }
 
 fn axis(v: &Json) -> Result<Axis, String> {
@@ -203,7 +213,7 @@ fn part_body(o: &[(String, Json)], name: String) -> Result<PartSpec, String> {
         }
     }
     let rest = get("rest").map(|v| boolean("rest", v)).unwrap_or(Ok(false))?;
-    let shift = get("shift").map(|v| range("shift", v, -16.0, 16.0, false)).unwrap_or(Ok(0.0))?;
+    let shift = get("shift").map(|v| range("shift", v, -MAX_LEN / 2.0, MAX_LEN / 2.0, false)).unwrap_or(Ok(0.0))?;
     Ok(PartSpec { name, regions, colours, rest, shape, shift })
 }
 
@@ -281,7 +291,32 @@ pub fn parse_recipe(text_in: &str) -> Result<Recipe, String> {
             drop.push(n as u16);
         }
     }
-    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, smooth, parts, drop })
+    let outline_dark = match get("outline_dark") {
+        None => 0,
+        Some(v) => {
+            let n = whole("outline_dark", v)?;
+            if !(0..=255).contains(&n) {
+                return Err(format!("recipe: outline_dark {n} is outside [0, 255]"));
+            }
+            n as u8
+        }
+    };
+    let merge = match get("merge") {
+        None => 0,
+        Some(v) => {
+            let n = whole("merge", v)?;
+            if !(0..=765).contains(&n) {
+                return Err(format!("recipe: merge {n} is outside [0, 765]"));
+            }
+            n as u32
+        }
+    };
+    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, smooth, parts, drop, outline_dark, merge })
+}
+
+/// The region map the recipe sees (its outline rule, dark threshold and merge distance).
+pub fn regions_of(s: &crate::sprite::Sprite, r: &Recipe) -> Result<RegionMap, String> {
+    crate::sprite::region_map_with(s, r.outline, r.outline_dark, r.merge)
 }
 
 pub fn load(path: &Path) -> Result<Recipe, String> {
@@ -378,6 +413,7 @@ mod tests {
         assert_eq!(r.band, 0.5);
         assert_eq!(r.floor_deg, 58.0);
         assert!(r.smooth);
+        assert_eq!((r.outline_dark, r.merge), (0, 0));
         assert_eq!(r.parts[0].shape, Shape::Slab { thickness: 1.0 });
         assert!(r.parts[0].rest);
         assert_eq!(r.parts[0].shift, 0.0);
@@ -417,7 +453,14 @@ mod tests {
         assert!(bad(one(r#","floor_deg":90"#)).contains("floor_deg"));
         assert!(bad(one(r#","smooth":1"#)).contains("smooth must be true or false"));
         assert!(!parse_recipe(&one(r#","smooth":false"#)).unwrap().smooth);
-        assert!(bad(one("").replace(r#""thickness":1"#, r#""thickness":33"#)).contains("33"));
+        assert!(bad(one("").replace(r#""thickness":1"#, r#""thickness":129"#)).contains("129"));
+        let deep = parse_recipe(&one("").replace(r#""thickness":1"#, r#""thickness":83.2"#)).unwrap();
+        assert_eq!(deep.parts[0].shape, Shape::Slab { thickness: 83.2 });
+        assert!(bad(one(r#","outline_dark":256"#)).contains("outline_dark 256"));
+        assert!(bad(one(r#","outline_dark":1.5"#)).contains("outline_dark"));
+        assert!(bad(one(r#","merge":766"#)).contains("merge 766"));
+        let r = parse_recipe(&one(r#","outline_dark":41,"merge":50"#)).unwrap();
+        assert_eq!((r.outline_dark, r.merge), (41, 50));
     }
 
     #[test]
@@ -429,13 +472,13 @@ mod tests {
         let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab","thiknes":1}"#));
         assert_eq!(e, "recipe: part guard: unknown key thiknes");
         let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab","thickness":0}"#));
-        assert_eq!(e, "recipe: part guard: thickness 0 is outside (0, 32]");
+        assert_eq!(e, "recipe: part guard: thickness 0 is outside (0, 128]");
         let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab"}"#));
         assert_eq!(e, "recipe: part guard needs thickness");
         let e = bad(two(r#"{"name":"guard","rest":true}"#));
         assert_eq!(e, "recipe: part guard needs a recipe key");
-        let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab","thickness":1,"shift":20}"#));
-        assert!(e.starts_with("recipe: part guard: shift 20"), "{e}");
+        let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab","thickness":1,"shift":70}"#));
+        assert!(e.starts_with("recipe: part guard: shift 70"), "{e}");
         let e = bad(two(r#"{"name":"guard","rest":"yes","recipe":"slab","thickness":1}"#));
         assert_eq!(e, "recipe: part guard: rest must be true or false");
         // a part without a name cannot be named

@@ -27,7 +27,7 @@ use job::Budget;
 use out_obj::Target;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep]";
+const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] [--merge N]";
 
 fn bad(msg: &str) -> ! {
     eprintln!("voximesh: {msg}\n{USAGE}");
@@ -53,6 +53,8 @@ fn main() {
     let mut cfg = job::Cfg::default();
     let mut regions: Option<String> = None;
     let mut outline: Option<sprite::Outline> = None;
+    let mut outline_dark: Option<u8> = None;
+    let mut merge: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -85,6 +87,18 @@ fn main() {
                     "drop" => sprite::Outline::Drop,
                     "keep" => sprite::Outline::Keep,
                     o => bad(&format!("unknown outline {o}")),
+                })
+            }
+            "--outline-dark" => {
+                outline_dark = Some(match val("--outline-dark").parse::<u8>() {
+                    Ok(n) => n,
+                    _ => bad("--outline-dark needs a number 0 to 255"),
+                })
+            }
+            "--merge" => {
+                merge = Some(match val("--merge").parse::<u32>() {
+                    Ok(n) if n <= 765 => n,
+                    _ => bad("--merge needs a number 0 to 765"),
                 })
             }
             "--target" => {
@@ -122,12 +136,16 @@ fn main() {
     }
     if let Some(p) = regions {
         if input.is_some() || batch.is_some() || out.is_some() {
-            bad("--regions takes only its input and --outline");
+            bad("--regions takes only its input, --outline, --outline-dark and --merge");
         }
+        let o = outline.unwrap_or(sprite::Outline::Drop);
         match sprite::Sprite::read(Path::new(&p)) {
-            Ok(s) => match sprite::region_map(&s, outline.unwrap_or(sprite::Outline::Drop)) {
+            Ok(s) => match sprite::region_map_with(&s, o, outline_dark.unwrap_or(0), merge.unwrap_or(0)) {
                 Ok(m) => {
-                    print!("{}", m.to_text());
+                    // a closed pipe (`| head`) is not an error: stop quietly
+                    use std::io::Write;
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(m.to_text_compact().as_bytes()).and_then(|_| out.flush());
                     return;
                 }
                 Err(e) => {
@@ -141,8 +159,8 @@ fn main() {
             }
         }
     }
-    if outline.is_some() {
-        bad("--outline goes with --regions");
+    if outline.is_some() || outline_dark.is_some() || merge.is_some() {
+        bad("--outline, --outline-dark and --merge go with --regions");
     }
     let mut gate_src = "gate-pics";
     if cfg.gate_pics.is_none() {

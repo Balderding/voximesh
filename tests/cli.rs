@@ -461,6 +461,56 @@ fn regions_prints_map() {
     assert!(String::from_utf8_lossy(&o.stdout).starts_with("regions 2"));
     assert_eq!(run(&["--regions", &s(&d.join("missing.png"))]).0, 1);
     assert_eq!(run(&["--regions", &s(&f), "--outline", "keep"]).0, 0);
+    assert_eq!(run(&["--regions", &s(&f), "--merge", "766"]).0, 1);
+    assert_eq!(run(&[&s(&f), "-o", &s(&d.join("out")), "--merge", "40"]).0, 1);
+}
+
+/// A 128 px picture of 2-colour stripes 1 px wide, 20 apart in colour: thousands of regions, or 1 merged.
+fn stripes_png() -> Vec<u8> {
+    let px: Vec<[u8; 4]> = (0..128 * 128).map(|i| if (i % 128) % 2 == 0 { [200, 120, 40, 255] } else { [210, 130, 40, 255] }).collect();
+    rgba_png(128, 128, &px)
+}
+
+#[test]
+fn regions_merge_and_compact_map() {
+    let d = tmp("regions_merge");
+    let f = d.join("001-stripes.png");
+    std::fs::write(&f, stripes_png()).unwrap();
+    let out = |extra: &[&str]| {
+        let mut a = vec!["--regions", f.to_str().unwrap()];
+        a.extend_from_slice(extra);
+        let o = Command::new(env!("CARGO_BIN_EXE_voximesh")).args(&a).creation_flags(0x08000000).output().unwrap();
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let t = out(&[]);
+    assert!(t.starts_with("regions 128 (map 32x32, one cell = 4x4 px, most common region)\n"), "{}", &t[..80]);
+    assert_eq!(t.lines().count(), 1 + 32 + 128);
+    let t = out(&["--merge", "20"]);
+    assert!(t.starts_with("regions 1 (map 32x32"), "{}", &t[..80]);
+    assert!(t.ends_with("1 c87828 pixels 16384 first 0,0\n"), "{t}");
+}
+
+#[test]
+fn regions_closed_pipe_is_quiet() {
+    use std::process::Stdio;
+    let d = tmp("regions_pipe");
+    let f = d.join("001-checks.png");
+    // a checkerboard: 16384 one-pixel regions, a long region list
+    let px: Vec<[u8; 4]> = (0..128 * 128).map(|i| if (i % 128 + i / 128) % 2 == 0 { [200, 120, 40, 255] } else { [40, 120, 200, 255] }).collect();
+    std::fs::write(&f, rgba_png(128, 128, &px)).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_voximesh"))
+        .args(["--regions", &s(&f)])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x08000000)
+        .spawn()
+        .unwrap();
+    drop(c.stdout.take()); // the reader goes away (like `| head`)
+    let o = c.wait_with_output().unwrap();
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(!e.contains("panicked") && !e.contains("failed printing"), "{e}");
+    assert_eq!(o.status.code(), Some(0), "{e}");
 }
 
 #[test]

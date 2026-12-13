@@ -5,7 +5,7 @@ use crate::flat::{self, Flat};
 use crate::grid::Grid;
 use crate::png::{png_read, Image};
 use crate::vox;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Row-major, row 0 = top, straight RGBA.
@@ -141,6 +141,44 @@ pub fn outline_mask(s: &Sprite) -> Vec<bool> {
     net
 }
 
+/// The outline for a dark threshold `t`. `t == 0` is `outline_mask` (only pure black). Above 0: the
+/// pixels with max(r, g, b) <= t that are 8-connected through such pixels to a transparent pixel or the
+/// picture edge (a dark outline that is not pure black, as in 128 px pixel art).
+pub fn outline_mask_dark(s: &Sprite, t: u8) -> Vec<bool> {
+    if t == 0 {
+        return outline_mask(s);
+    }
+    let (w, h) = (s.w as i32, s.h as i32);
+    let idx = |x: i32, y: i32| (x + y * w) as usize;
+    let dark = |x: i32, y: i32| {
+        let p = s.at(x, y);
+        p[3] > 0 && p[0].max(p[1]).max(p[2]) <= t
+    };
+    let mut net = vec![false; s.w * s.h];
+    let mut stack = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let open = (-1..=1).any(|dy| (-1..=1).any(|dx| !s.opaque(x + dx, y + dy)));
+            if dark(x, y) && open {
+                net[idx(x, y)] = true;
+                stack.push((x, y));
+            }
+        }
+    }
+    while let Some((x, y)) = stack.pop() {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx >= 0 && ny >= 0 && nx < w && ny < h && dark(nx, ny) && !net[idx(nx, ny)] {
+                    net[idx(nx, ny)] = true;
+                    stack.push((nx, ny));
+                }
+            }
+        }
+    }
+    net
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outline {
     Drop,
@@ -170,9 +208,93 @@ pub const MAX_REGIONS: usize = u16::MAX as usize;
 /// Body = opaque and (not outline, or `o == Keep`); regions = 4-connected components of equal RGB
 /// among body pixels, numbered from 1 in row-major order of their first pixel.
 /// Err `sprite: too many regions (N > 65535)` when the ids do not fit in u16.
+#[cfg(test)]
 pub fn region_map(s: &Sprite, o: Outline) -> Result<RegionMap, String> {
+    region_map_with(s, o, 0, 0)
+}
+
+/// Colour distance of the sprite gate: |dr| + |dg| + |db|.
+pub fn colour_dist(a: [u8; 3], b: [u8; 3]) -> u32 {
+    (0..3).map(|k| (a[k] as i32 - b[k] as i32).unsigned_abs()).sum()
+}
+
+/// `region_map` with the outline of `outline_mask_dark(s, dark)` and, for `merge > 0`, neighbouring
+/// regions joined: regions are taken as anchors largest first (ties: first pixel in row-major
+/// order); an anchor takes every region reachable through 4-neighbouring regions whose colour is
+/// within `merge` of the anchor's own colour (`colour_dist`; no chaining away from the anchor). A merged
+/// region keeps the anchor's colour; regions are numbered by first pixel as before.
+pub fn region_map_with(s: &Sprite, o: Outline, dark: u8, merge: u32) -> Result<RegionMap, String> {
+    let m = base_regions(s, o, dark)?;
+    if merge == 0 || m.regions.len() < 2 {
+        return Ok(m);
+    }
+    Ok(merge_regions(m, s.w, merge))
+}
+
+fn merge_regions(m: RegionMap, w: usize, merge: u32) -> RegionMap {
+    let n = m.regions.len();
+    let h = m.h;
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for y in 0..h {
+        for x in 0..w {
+            let a = m.id[x + y * w] as usize;
+            if a == 0 {
+                continue;
+            }
+            for (nx, ny) in [(x + 1, y), (x, y + 1)] {
+                if nx < w && ny < h {
+                    let b = m.id[nx + ny * w] as usize;
+                    if b != 0 && b != a {
+                        adj[a - 1].insert(b - 1);
+                        adj[b - 1].insert(a - 1);
+                    }
+                }
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    // ids are already in row-major order of first pixel, so the index breaks ties
+    order.sort_by_key(|&k| (std::cmp::Reverse(m.regions[k].pixels), k));
+    let mut group = vec![usize::MAX; n];
+    let mut anchors: Vec<usize> = Vec::new();
+    for &a in &order {
+        if group[a] != usize::MAX {
+            continue;
+        }
+        let g = anchors.len();
+        anchors.push(a);
+        group[a] = g;
+        let mut stack = vec![a];
+        while let Some(r) = stack.pop() {
+            for &b in &adj[r] {
+                if group[b] == usize::MAX && colour_dist(m.regions[b].colour, m.regions[a].colour) <= merge {
+                    group[b] = g;
+                    stack.push(b);
+                }
+            }
+        }
+    }
+    // new numbers: groups by their first pixel (the lowest old id in the group)
+    let mut first_old = vec![usize::MAX; anchors.len()];
+    for k in 0..n {
+        first_old[group[k]] = first_old[group[k]].min(k);
+    }
+    let mut gorder: Vec<usize> = (0..anchors.len()).collect();
+    gorder.sort_by_key(|&g| first_old[g]);
+    let mut new_id = vec![0u16; anchors.len()];
+    let mut regions = Vec::with_capacity(anchors.len());
+    for (i, &g) in gorder.iter().enumerate() {
+        new_id[g] = i as u16 + 1;
+        let pixels = (0..n).filter(|&k| group[k] == g).map(|k| m.regions[k].pixels).sum();
+        regions.push(Region { colour: m.regions[anchors[g]].colour, pixels, first: m.regions[first_old[g]].first });
+    }
+    let id = m.id.iter().map(|&k| if k == 0 { 0 } else { new_id[group[k as usize - 1]] }).collect();
+    RegionMap { w: m.w, h: m.h, id, outline: m.outline, regions }
+}
+
+fn base_regions(s: &Sprite, o: Outline, dark: u8) -> Result<RegionMap, String> {
     let (w, h) = (s.w as i32, s.h as i32);
-    let outline = outline_mask(s);
+    let outline = outline_mask_dark(s, dark);
     let body = |x: i32, y: i32| -> bool {
         s.opaque(x, y) && (o == Outline::Keep || !outline[(x + y * w) as usize])
     };
@@ -232,6 +354,58 @@ impl RegionMap {
             t.push_str(&row.join(" "));
             t.push('\n');
         }
+        self.push_list(&mut t);
+        t
+    }
+
+    /// `to_text` for pictures up to 32 px per side; larger ones print a map of b x b px cells
+    /// (b = ceil(max side / 32)), each cell showing its most common token (ties: a region before
+    /// `#` before `.`, then the lower id), and the same region list.
+    pub fn to_text_compact(&self) -> String {
+        let side = self.w.max(self.h);
+        if side <= 32 {
+            return self.to_text();
+        }
+        let b = side.div_ceil(32);
+        let (cw, ch) = (self.w.div_ceil(b), self.h.div_ceil(b));
+        let mut t = format!("regions {} (map {cw}x{ch}, one cell = {b}x{b} px, most common region)\n", self.regions.len());
+        for cy in 0..ch {
+            let row: Vec<String> = (0..cw)
+                .map(|cx| {
+                    // key: 0.. region id, then u32::MAX - 1 for '#', u32::MAX for '.'
+                    let mut count: BTreeMap<u32, usize> = BTreeMap::new();
+                    for y in cy * b..((cy + 1) * b).min(self.h) {
+                        for x in cx * b..((cx + 1) * b).min(self.w) {
+                            let i = x + y * self.w;
+                            let key = match self.id[i] {
+                                0 if self.outline[i] => u32::MAX - 1,
+                                0 => u32::MAX,
+                                n => n as u32,
+                            };
+                            *count.entry(key).or_insert(0) += 1;
+                        }
+                    }
+                    let mut best = (0usize, u32::MAX);
+                    for (&k, &c) in &count {
+                        if c > best.0 {
+                            best = (c, k);
+                        }
+                    }
+                    match best.1 {
+                        u32::MAX => format!("{:>3}", "."),
+                        k if k == u32::MAX - 1 => format!("{:>3}", "#"),
+                        k => format!("{:>3}", k),
+                    }
+                })
+                .collect();
+            t.push_str(&row.join(" "));
+            t.push('\n');
+        }
+        self.push_list(&mut t);
+        t
+    }
+
+    fn push_list(&self, t: &mut String) {
         for (k, r) in self.regions.iter().enumerate() {
             t.push_str(&format!(
                 "{} {:02x}{:02x}{:02x} pixels {} first {},{}\n",
@@ -244,7 +418,6 @@ impl RegionMap {
                 r.first.1
             ));
         }
-        t
     }
 }
 
@@ -342,6 +515,104 @@ mod tests {
         // dropped outline shows as #
         let ring = sp(3, 1, &[K, R, C]);
         assert_eq!(region_map(&ring, Outline::Drop).unwrap().to_text(), "regions 1\n  #   1   .\n1 ff0000 pixels 1 first 1,0\n");
+    }
+
+    #[test]
+    fn dark_outline_rule() {
+        const D: [u8; 4] = [20, 10, 5, 255]; // max 20
+        const E: [u8; 4] = [21, 0, 0, 255]; // max 21, too light for 20
+        #[rustfmt::skip]
+        let s = sp(6, 5, &[
+            C, D, D, D, D, C,
+            D, R, R, R, R, D,
+            D, R, D, R, E, D,
+            C, R, R, R, R, D,
+            C, C, D, D, D, C,
+        ]);
+        // threshold 0 is today's rule: only pure black, so nothing here
+        assert_eq!(outline_mask_dark(&s, 0), outline_mask(&s));
+        assert!(outline_mask_dark(&s, 0).iter().all(|&o| !o));
+        let m = outline_mask_dark(&s, 20);
+        let at = |x: usize, y: usize| m[x + y * 6];
+        for (x, y) in [(1, 0), (4, 0), (0, 1), (0, 2), (5, 1), (5, 3), (2, 4), (4, 4)] {
+            assert!(at(x, y), "ring pixel ({x},{y})");
+        }
+        // an inner dark pixel not reaching the ring through dark pixels stays body; E is too light
+        assert!(!at(2, 2), "inner dark pixel");
+        assert!(!at(4, 2), "max 21 > 20");
+        assert!(!at(1, 1));
+        assert_eq!(m.iter().filter(|&&o| o).count(), 12);
+        // 8-connected: a dark pixel touching the ring only at a corner joins it
+        #[rustfmt::skip]
+        let s = sp(4, 4, &[
+            D, D, D, D,
+            D, R, R, D,
+            D, R, D, R,
+            D, D, R, R,
+        ]);
+        let m = outline_mask_dark(&s, 20);
+        assert!(m[2 + 2 * 4], "corner-touching dark pixel joins the outline");
+        // a kept outline: dark ring pixels are body; dropped: they are not
+        let d = region_map_with(&s, Outline::Drop, 20, 0).unwrap();
+        assert_eq!(d.id.iter().filter(|&&i| i != 0).count(), 6);
+        let k = region_map_with(&s, Outline::Keep, 20, 0).unwrap();
+        assert_eq!(k.id.iter().filter(|&&i| i != 0).count(), 16);
+        assert_eq!(k.outline, m);
+    }
+
+    #[test]
+    fn merge_joins_near_colours() {
+        const R2: [u8; 4] = [235, 10, 10, 255]; // 40 from R
+        const R3: [u8; 4] = [215, 20, 20, 255]; // 40 from R2, 80 from R
+        #[rustfmt::skip]
+        let s = sp(5, 2, &[
+            R, R2, R3, G, G,
+            R, R2, R3, B, B,
+        ]);
+        // merge 0 is today: one region per colour patch
+        let m0 = region_map_with(&s, Outline::Keep, 0, 0).unwrap();
+        assert_eq!(m0.regions.len(), 5);
+        assert_eq!(m0.to_text(), region_map(&s, Outline::Keep).unwrap().to_text());
+        // merge 40: the anchor is the largest region (ties: first in row-major order), R; R2 is within 40
+        // of R and joins, R3 is 80 from R and does not (no chaining through R2)
+        let m = region_map_with(&s, Outline::Keep, 0, 40).unwrap();
+        assert_eq!(m.regions.len(), 4);
+        assert_eq!(&m.id[0..5], &[1, 1, 2, 3, 3]);
+        assert_eq!(&m.id[5..10], &[1, 1, 2, 4, 4]);
+        assert_eq!(m.regions[0].colour, [255, 0, 0]);
+        assert_eq!(m.regions[0].pixels, 4);
+        assert_eq!(m.regions[0].first, (0, 0));
+        // the larger region anchors: a 3-px R2 patch takes the 1-px R beside it, and keeps its colour
+        let s = sp(4, 1, &[R, R2, R2, R2]);
+        let m = region_map_with(&s, Outline::Keep, 0, 40).unwrap();
+        assert_eq!(m.regions.len(), 1);
+        assert_eq!(m.regions[0].colour, [235, 10, 10]);
+        assert_eq!(m.regions[0].first, (0, 0));
+        // regions that are not neighbours never merge
+        let s = sp(3, 1, &[R, C, R2]);
+        assert_eq!(region_map_with(&s, Outline::Keep, 0, 40).unwrap().regions.len(), 2);
+    }
+
+    #[test]
+    fn big_map_is_compact() {
+        // up to 32 px per side the full map (unchanged); larger pictures print one cell per block
+        let s = sp(4, 2, &[R, R, G, C, B, R, G, C]);
+        let m = region_map(&s, Outline::Keep).unwrap();
+        assert_eq!(m.to_text(), m.to_text_compact());
+        let mut px = vec![C; 128 * 128];
+        for y in 0..64 {
+            for x in 0..128 {
+                px[x + y * 128] = if x < 64 { R } else { G };
+            }
+        }
+        let s = sp(128, 128, &px);
+        let t = region_map(&s, Outline::Keep).unwrap().to_text_compact();
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines[0], "regions 2 (map 32x32, one cell = 4x4 px, most common region)");
+        assert_eq!(lines.len(), 1 + 32 + 2);
+        assert_eq!(lines[1], format!("{}{}", "  1 ".repeat(16), "  2 ".repeat(16)).trim_end());
+        assert_eq!(lines[32], vec!["  ."; 32].join(" "));
+        assert_eq!(lines[33], "1 ff0000 pixels 4096 first 0,0");
     }
 
     #[test]

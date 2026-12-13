@@ -1,8 +1,8 @@
 //! Stage 0: a sprite plus a recipe become 3D voxels (slab, box, roll, blade, dome, ball, rim).
 
 use crate::outline2d::{block_factor, edge_dist, inside, smooth_loops_k, Cells, Loop};
-use crate::recipe::{assign, Axis, ColourMode, PartSpec, Pieces, Recipe, Shape};
-use crate::sprite::{region_map, RegionMap, Sprite};
+use crate::recipe::{assign, regions_of, Axis, ColourMode, PartSpec, Pieces, Recipe, Shape};
+use crate::sprite::{RegionMap, Sprite};
 use crate::vox::VoxModel;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -38,6 +38,9 @@ pub struct Solid {
     pub px_part: Vec<u16>,
     /// Per sprite pixel: in a region the recipe drops (not modelled, background for the gates).
     pub dropped: Vec<bool>,
+    /// Per sprite pixel: left out of the sprite gate like a black pixel: `dropped`, plus the outline of a
+    /// recipe `outline_dark` above 0 (with 0 this equals `dropped`).
+    pub ignore: Vec<bool>,
     /// Per body (index = body - 1), `pieces: separate` only: front footprint in sprite pixels and
     /// the region ids in it (ascending). Empty for `pieces: one`.
     pub body_px: Vec<(usize, Vec<u16>)>,
@@ -327,10 +330,12 @@ fn pixel_dist(w: usize, h: usize, i: usize, u: f64, v: f64) -> f64 {
 /// the part holding the point strictly wins, else the lower part. So the border is
 /// smooth like an outer outline, and every column still has exactly one owner.
 #[allow(clippy::too_many_arguments)]
-fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], lab: &[u32], nb: usize, scale: usize, n_recipe: usize, k: usize) -> Vec<u32> {
+fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[bool], lab: &[u32], nb: usize, scale: usize, n_recipe: usize, k: usize) -> Vec<u32> {
     let (w, h) = (s.w, s.h);
     let (cw, ch, sc) = (w * scale, h * scale, scale as f64);
-    let care: Vec<bool> = s.px.iter().map(|p| !(p[3] > 0 && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0)).collect();
+    // the gate does not score black pixels, nor a dark outline (recipe outline_dark)
+    let care: Vec<bool> =
+        s.px.iter().zip(dark_line).map(|(p, &d)| !d && !(p[3] > 0 && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0)).collect();
     let cells = Cells { size: h as f64 / 32.0, care: &care };
     let unions: Vec<Vec<Loop>> = (1..=nb as u32)
         .map(|b| {
@@ -605,13 +610,13 @@ fn profile(
     }
 }
 
-fn part_info(s: &Sprite, px_part: &[u16], pi1: u16, name: &str, mode: ColourMode, bridge: bool) -> PartInfo {
+fn part_info(s: &Sprite, px_part: &[u16], dark_line: &[bool], pi1: u16, name: &str, mode: ColourMode, bridge: bool) -> PartInfo {
     let (w, h) = (s.w, s.h);
     let mut count: BTreeMap<[u8; 3], usize> = BTreeMap::new();
     let mut tones: Vec<([u8; 3], f64, f64)> = Vec::new(); // (rgb, u, v) of every part pixel
     for py in 0..h {
         for px in 0..w {
-            if px_part[px + py * w] != pi1 {
+            if px_part[px + py * w] != pi1 || dark_line[px + py * w] {
                 continue;
             }
             let p = s.px[px + py * w];
@@ -696,10 +701,13 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         return Err("sprite is empty".to_string());
     }
     let (w, h, scale) = (s.w, s.h, r.scale);
-    let m = region_map(s, r.outline)?;
+    let m = regions_of(s, r)?;
     let reg_part = assign(r, &m)?;
     let mut px_part: Vec<u16> = m.id.iter().map(|&k| if k == 0 { 0 } else { reg_part[k as usize - 1] }).collect();
     let dropped: Vec<bool> = m.id.iter().map(|&k| k != 0 && reg_part[k as usize - 1] == 0).collect();
+    // a dark (not pure black) outline counts like black: not scored, not a part colour
+    let dark_line: Vec<bool> = m.outline.iter().map(|&o| o && r.outline_dark > 0).collect();
+    let ignore: Vec<bool> = dropped.iter().zip(&dark_line).map(|(&a, &b)| a || b).collect();
     let mut specs = r.parts.clone();
     if r.pieces == Pieces::One {
         bridge(&m, &dropped, &mut px_part, &mut specs, r.parts.len())?;
@@ -709,7 +717,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     let k = block_factor(w, h, |i, j| s.px[i] == s.px[j]);
     let (lab, nb) = front_components(w, h, &px_part);
     let col_px: Vec<u32> = if r.smooth {
-        smooth_owners(s, &px_part, &dropped, &lab, nb, scale, r.parts.len(), k)
+        smooth_owners(s, &px_part, &dropped, &dark_line, &lab, nb, scale, r.parts.len(), k)
     } else {
         (0..cw * ch)
             .map(|k| {
@@ -790,7 +798,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     let parts: Vec<PartInfo> = specs
         .iter()
         .enumerate()
-        .map(|(pi, sp)| part_info(s, &px_part, pi as u16 + 1, &sp.name, r.colour, pi >= r.parts.len()))
+        .map(|(pi, sp)| part_info(s, &px_part, &dark_line, pi as u16 + 1, &sp.name, r.colour, pi >= r.parts.len()))
         .collect();
     let so = Solid {
         w: cw,
@@ -804,6 +812,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         bodies,
         px_part,
         dropped,
+        ignore,
         body_px,
         smooth: r.smooth,
         col_px,
@@ -1011,6 +1020,7 @@ pub fn to_vox(so: &Solid, s: &Sprite) -> Result<VoxModel, String> {
 mod tests {
     use super::*;
     use crate::recipe::parse_recipe;
+    use crate::sprite::region_map;
     use crate::testutil::data_sprites;
     use crate::vox;
 
@@ -1030,6 +1040,7 @@ mod tests {
                     'k' => [0, 0, 0, 255],
                     'a' => [100, 0, 0, 255],
                     'c' => [200, 0, 0, 255],
+                    'd' => [30, 20, 10, 255],
                     o => panic!("bad char {o}"),
                 });
             }
@@ -1056,7 +1067,7 @@ mod tests {
     }
 
     fn checks(so: &Solid, s: &Sprite, r: &Recipe) {
-        let m = region_map(s, r.outline).unwrap();
+        let m = regions_of(s, r).unwrap();
         front_ok(so, s, &m).unwrap();
         let v = to_vox(so, s).unwrap();
         let sprite_cols: BTreeSet<[u8; 3]> = s.px.iter().filter(|p| p[3] > 0).map(|p| [p[0], p[1], p[2]]).collect();
@@ -1270,6 +1281,32 @@ mod tests {
         let so = build(&s, &rc(1, r#","outline":"keep""#, parts)).unwrap();
         assert_eq!(so.parts[0].colour, [0, 0, 0]);
         assert_eq!(so.parts[1].colour, [255, 0, 0]);
+    }
+
+    #[test]
+    fn dark_outline_is_dropped_and_ignored() {
+        let s = sp(&["dddddd", "drrrrd", "drccrd", "drrrrd", "dddddd"]);
+        let part = rest(r#""slab","thickness":1"#);
+        // default: only pure black is outline, so the dark ring is part of the body
+        let so = build(&s, &rc(1, r#","smooth":false"#, &part)).unwrap();
+        assert_eq!(so.px_part.iter().filter(|&&p| p != 0).count(), 30);
+        assert_eq!(so.ignore, so.dropped);
+        // outline_dark 30: the ring is outline, dropped, ignored by the gate, not in the part colour
+        for extra in [r#","smooth":false,"outline_dark":30"#, r#","outline_dark":30"#] {
+            let r = rc(1, extra, &part);
+            let so = build(&s, &r).unwrap();
+            checks(&so, &s, &r);
+            assert_eq!(so.px_part.iter().filter(|&&p| p != 0).count(), 12);
+            assert_eq!(so.ignore.iter().filter(|&&i| i).count(), 18);
+            assert!(so.dropped.iter().all(|&d| !d));
+            assert_eq!(so.parts[0].colour, [255, 0, 0]);
+        }
+        // kept: the ring is body but still ignored by the gate and left out of the part colour
+        let r = rc(1, r#","smooth":false,"outline":"keep","outline_dark":30"#, &part);
+        let so = build(&s, &r).unwrap();
+        assert_eq!(so.px_part.iter().filter(|&&p| p != 0).count(), 30);
+        assert_eq!(so.ignore.iter().filter(|&&i| i).count(), 18);
+        assert_eq!(so.parts[0].colour, [255, 0, 0]);
     }
 
     #[test]

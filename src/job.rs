@@ -8,7 +8,7 @@ use crate::out_glb::write_glb;
 use crate::out_obj::{to_blender_space, to_uwr_space, uwr_header, write_obj, Target};
 use crate::quads::tris_to_quads;
 use crate::recipe::{self, Recipe};
-use crate::sprite::{flat_grid, region_map, Sprite};
+use crate::sprite::{flat_grid, Sprite};
 use crate::spritegate::{gate, ignore_scaled, ingame_reference, sprite_match, with_ignored};
 use crate::stage0;
 use crate::vox;
@@ -394,7 +394,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             return r;
         }
     };
-    let rmap = match region_map(&sprite, recipe.outline) {
+    let rmap = match recipe::regions_of(&sprite, &recipe) {
         Ok(m) => m,
         Err(e) => {
             r.reason = e;
@@ -431,8 +431,8 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     }
     // Dropped regions (recipe "drop") count neither way in the sprite gate: on the original directly, and on
     // the in-game picture as the k x k cells of each dropped original pixel (when the sizes scale exactly).
-    let orig = with_ignored(&sprite, &so.dropped);
-    let ingame = ingame.map(|p| match ignore_scaled(&so.dropped, sprite.w, sprite.h, p.w, p.h) {
+    let orig = with_ignored(&sprite, &so.ignore);
+    let ingame = ingame.map(|p| match ignore_scaled(&so.ignore, sprite.w, sprite.h, p.w, p.h) {
         Some(mask) => with_ignored(&p, &mask),
         None => {
             r.warnings.push(format!(
