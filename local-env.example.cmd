@@ -9,3 +9,5 @@ set PATH=C:\path\to\gcc\mingw64\bin;%PATH%
 @rem set VOXIMESH_TEST_DATA=C:\path\to\vox
 @rem Optional: folder with the original 16x16 sprite PNGs (e.g. 004-shortsword.png); without it the sprite tests skip:
 @rem set VOXIMESH_SPRITES=C:\path\to\sprites
+@rem Optional: folder with the in-game 32x32 item pictures (e.g. 004.png); the sprite gate scores against them (same as --gate-pics):
+@rem set VOXIMESH_GATE_PICS=C:\path\to\pictures

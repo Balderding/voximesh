@@ -46,8 +46,8 @@ Tests that need real model files read the folder in `VOXIMESH_TEST_DATA` (it hol
 
 ## Command line
 
-- `voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--voxels]`
-- `voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--voxels]`
+- `voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels]`
+- `voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels]`
   (default jobs min(16, cores), at most 18). A folder collects `*.vox` and `*.png`, sorted by lower-case name; an
   item id present as both is a duplicate error row. `--recipe` goes with one input only (with `--batch` it is a
   usage error, exit 1); use `--recipes <dir>` for a batch.
@@ -55,6 +55,12 @@ Tests that need real model files read the folder in `VOXIMESH_TEST_DATA` (it hol
   Recipes) to stdout and exits 0; an unreadable input exits 1 with the reason.
 - `--voxels`: converted rows also write `<name>.stage0.vox`, the stage 0 voxels (every voxel in the exact colour
   of the sprite pixel in front of it), for looking at in a voxel editor.
+- `--gate-pics <dir>` (or the env var `VOXIMESH_GATE_PICS`; the flag wins): folder of uwr's in-game 32x32 item
+  pictures `<id>.png`. For an input whose name starts with a 3-digit id `NNN`, when `<dir>/NNN.png` exists and is
+  32x32, the sprite gate (and the budget ladder) scores against that picture with the same rules (opaque black
+  ignored both ways, silhouette >= 0.95, colour <= 90, 8x8 blocks on the 32 grid). Without a picture the gate
+  falls back to the original sprite. Without this option the gate is a stand-in scored against the original
+  sprite, so an `ok` row can still fail uwr's own gate.
 - A list file has one path per line (`#` comments); relative paths are relative to the list file's folder.
 - Recipe lookup per input: the `--recipe` file; else `<recipes dir>/<name>.recipe.json` when `--recipes` is given and
   the file exists; else `<input folder>/<name>.recipe.json` when it exists (only without `--recipes`); else no
@@ -144,6 +150,7 @@ Every run writes `report.json` and `report.txt` into the output folder (one row 
 | `silhouette`, `colour` | converted rows: how well the mesh seen from the sprite camera matches the sprite. `silhouette` is the share of picture pixels with the right inside/outside (1 = identical), `colour` the average colour distance on body pixels (0 = identical); `null` for slabs. report.txt shows them as `sil 0.973 col 41` |
 | `recipe` | file name of the recipe used, empty without one |
 | `tries` | budgets tried: 1 normally; a converted uwr row on `--budget low` climbs a ladder (see below) and reports how many steps it took; report.txt adds `tries N` when more than 1 |
+| `gate_ref` | what the sprite gate scored against: `original` (the input sprite) or `in-game` (the `--gate-pics` picture); empty for rows without a gate. With `in-game`, `silhouette` and `colour` are the in-game scores and the row also has `silhouette_original` and `colour_original`; report.txt adds ` ref in-game` |
 | `outputs` | files written (NNN.obj, NNN.mtl, `.glb` for the Blender target, `.stage0.vox` with `--voxels`) |
 
 The gates below (closed and manifold, triangle cap, pieces, resting and contact, sprite match) apply to the uwr

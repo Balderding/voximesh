@@ -26,7 +26,7 @@ use job::Budget;
 use out_obj::Target;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--voxels]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--voxels]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep]";
+const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep]";
 
 fn bad(msg: &str) -> ! {
     eprintln!("voximesh: {msg}\n{USAGE}");
@@ -60,6 +60,7 @@ fn main() {
             "--batch" => batch = Some(val("--batch")),
             "--recipe" => cfg.recipe = Some(PathBuf::from(val("--recipe"))),
             "--recipes" => cfg.recipes_dir = Some(PathBuf::from(val("--recipes"))),
+            "--gate-pics" => cfg.gate_pics = Some(PathBuf::from(val("--gate-pics"))),
             "--voxels" => cfg.voxels = true,
             "--regions" => regions = Some(val("--regions")),
             "--outline" => {
@@ -119,6 +120,9 @@ fn main() {
     }
     if outline.is_some() {
         bad("--outline goes with --regions");
+    }
+    if cfg.gate_pics.is_none() {
+        cfg.gate_pics = std::env::var_os("VOXIMESH_GATE_PICS").filter(|v| !v.is_empty()).map(PathBuf::from);
     }
     let out = PathBuf::from(out.unwrap_or_else(|| bad("-o <outdir> is required")));
     let budget = budget.unwrap_or(match target {

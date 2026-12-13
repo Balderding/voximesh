@@ -6,6 +6,7 @@
 
 use crate::mesh::Mesh;
 use crate::sprite::Sprite;
+use std::path::Path;
 
 pub const SIL_MIN: f64 = 0.95;
 pub const COL_MAX: f64 = 90.0;
@@ -166,6 +167,13 @@ pub fn gate(sc: &SpriteScore) -> Result<(), String> {
         bad.push(format!("colour {:.0} > {}", sc.colour, COL_MAX));
     }
     if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+}
+
+/// uwr's in-game picture for an item: `<dir>/<id>.png` when it exists and is 32x32. Scored with
+/// `sprite_match` like any sprite (a 32 px picture is the 1:1 case: no upsample, 8x8 blocks on the grid).
+pub fn ingame_reference(dir: &Path, id: &str) -> Option<Sprite> {
+    let img = crate::png::png_read(&dir.join(format!("{id}.png"))).ok()?;
+    if img.w == 32 && img.h == 32 { Some(Sprite::from_image(img)) } else { None }
 }
 
 #[cfg(test)]

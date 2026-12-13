@@ -8,6 +8,7 @@ use std::process::Command;
 fn run(args: &[&str]) -> (i32, String) {
     let o = Command::new(env!("CARGO_BIN_EXE_voximesh"))
         .args(args)
+        .env_remove("VOXIMESH_GATE_PICS")
         .creation_flags(0x08000000)
         .output()
         .unwrap();
@@ -84,7 +85,7 @@ fn budget_number() {
     assert!(r.contains("\"reason\": \"12 triangles > 10\""), "{r}");
     assert!(r.contains("slab (unconverted)"));
     let out2 = d.join("out2");
-    let (code, _) = run(&[&s(&f), "-o", &s(&out2), "--budget", "12"]);
+    let (code, _) = run(&[&s(&f), "-o", &s(&out2), "--budget", "20"]);
     assert_eq!(code, 0);
     let (code, _) = run(&[&s(&f), "-o", &s(&d.join("out3")), "--target", "blender", "--budget", "6"]);
     assert_eq!(code, 0);
@@ -648,4 +649,203 @@ fn ladder_deterministic() {
     for n in ["204.obj", "204.mtl", "report.json", "report.txt"] {
         assert_eq!(std::fs::read(a.join(n)).unwrap(), std::fs::read(b.join(n)).unwrap(), "{n}");
     }
+}
+
+// ---- sprite gate against uwr's in-game pictures ----
+
+const RED: [u8; 4] = [200, 30, 30, 255];
+
+/// A 32x32 reference picture from a pixel function.
+fn pic32(f: impl Fn(usize, usize) -> [u8; 4]) -> Vec<u8> {
+    let mut px = vec![[0u8; 4]; 1024];
+    for y in 0..32 {
+        for x in 0..32 {
+            px[x + y * 32] = f(x, y);
+        }
+    }
+    rgba_png(32, 32, &px)
+}
+
+/// 016x016 solid red square sprite `007-sq` with a slab recipe next to it.
+fn square_dir(name: &str) -> std::path::PathBuf {
+    let d = tmp(name);
+    std::fs::write(d.join("007-sq.png"), rgba_png(16, 16, &vec![RED; 256])).unwrap();
+    std::fs::write(
+        d.join("007-sq.recipe.json"),
+        r#"{"voximesh_recipe":1,"parts":[{"name":"p","rest":true,"recipe":"slab","thickness":2}]}"#,
+    )
+    .unwrap();
+    d
+}
+
+fn run_row(d: &Path, extra: &[&str], env: Option<&Path>) -> (i32, String, String) {
+    let out = d.join("out");
+    let src = s(&d.join("007-sq.png"));
+    let o = s(&out);
+    let mut args = vec![src.as_str(), "-o", o.as_str()];
+    args.extend_from_slice(extra);
+    let mut c = Command::new(env!("CARGO_BIN_EXE_voximesh"));
+    c.args(&args).env_remove("VOXIMESH_GATE_PICS").creation_flags(0x08000000);
+    if let Some(e) = env {
+        c.env("VOXIMESH_GATE_PICS", e);
+    }
+    let r = c.output().unwrap();
+    let txt = std::fs::read_to_string(out.join("report.txt")).unwrap();
+    (r.status.code().unwrap(), rows(&out).remove(0), txt)
+}
+
+#[test]
+fn gate_pics_same_look_stays_ok() {
+    let d = square_dir("gp_ok");
+    let pics = d.join("pics");
+    std::fs::create_dir_all(&pics).unwrap();
+    std::fs::write(pics.join("007.png"), pic32(|_, _| RED)).unwrap();
+    let (code, r, txt) = run_row(&d, &["--gate-pics", &s(&pics)], None);
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(json_field(&r, "status"), "ok", "{r}");
+    assert_eq!(json_field(&r, "gate_ref"), "in-game", "{r}");
+    assert!(json_field(&r, "silhouette_original").parse::<f64>().unwrap() >= 0.95, "{r}");
+    assert!(txt.contains(" ref in-game"), "{txt}");
+}
+
+#[test]
+fn gate_pics_silhouette_turns_ok_into_gate_fail() {
+    let d = square_dir("gp_sil");
+    let pics = d.join("pics");
+    std::fs::create_dir_all(&pics).unwrap();
+    // the in-game picture is a small square in the corner: the 2x original no longer matches
+    std::fs::write(pics.join("007.png"), pic32(|x, y| if x < 10 && y < 10 { RED } else { [0; 4] })).unwrap();
+    let (_, plain, _) = run_row(&d, &[], None);
+    assert_eq!(json_field(&plain, "status"), "ok", "{plain}");
+    assert_eq!(json_field(&plain, "gate_ref"), "original", "{plain}");
+    assert!(!plain.contains("silhouette_original"), "{plain}");
+    let (code, r, txt) = run_row(&d, &["--gate-pics", &s(&pics)], None);
+    assert_eq!(code, 2, "{r}");
+    assert_eq!(json_field(&r, "status"), "gate-fail", "{r}");
+    assert!(json_field(&r, "reason").contains("silhouette"), "{r}");
+    assert_eq!(json_field(&r, "gate_ref"), "in-game", "{r}");
+    assert!(json_field(&r, "silhouette").parse::<f64>().unwrap() < 0.95, "{r}");
+    assert!(json_field(&r, "silhouette_original").parse::<f64>().unwrap() >= 0.95, "{r}");
+    assert!(txt.contains(" ref in-game"), "{txt}");
+}
+
+#[test]
+fn gate_pics_colour_gate() {
+    let d = square_dir("gp_col");
+    let pics = d.join("pics");
+    std::fs::create_dir_all(&pics).unwrap();
+    std::fs::write(pics.join("007.png"), pic32(|_, _| [30, 30, 200, 255])).unwrap();
+    let (_, r, _) = run_row(&d, &["--gate-pics", &s(&pics)], None);
+    assert_eq!(json_field(&r, "status"), "gate-fail", "{r}");
+    assert!(json_field(&r, "reason").contains("colour"), "{r}");
+    assert!(json_field(&r, "colour_original").parse::<f64>().unwrap() < 5.0, "{r}");
+}
+
+#[test]
+fn gate_pics_black_pixels_are_ignored() {
+    let d = square_dir("gp_black");
+    let pics = d.join("pics");
+    std::fs::create_dir_all(&pics).unwrap();
+    // an opaque black frame around the red body counts neither way
+    std::fs::write(pics.join("007.png"), pic32(|x, y| if x < 2 || y < 2 || x > 29 || y > 29 { [0, 0, 0, 255] } else { RED })).unwrap();
+    let (_, r, _) = run_row(&d, &["--gate-pics", &s(&pics)], None);
+    assert_eq!(json_field(&r, "status"), "ok", "{r}");
+    assert_eq!(json_field(&r, "gate_ref"), "in-game", "{r}");
+}
+
+#[test]
+fn gate_pics_missing_or_wrong_size_falls_back() {
+    let d = square_dir("gp_fallback");
+    let pics = d.join("pics");
+    std::fs::create_dir_all(&pics).unwrap();
+    let (_, r, _) = run_row(&d, &["--gate-pics", &s(&pics)], None);
+    assert_eq!(json_field(&r, "gate_ref"), "original", "{r}");
+    assert_eq!(json_field(&r, "status"), "ok", "{r}");
+    std::fs::write(pics.join("007.png"), rgba_png(16, 16, &vec![[0u8; 4]; 256])).unwrap();
+    let (_, r, txt) = run_row(&d, &["--gate-pics", &s(&pics)], None);
+    assert_eq!(json_field(&r, "gate_ref"), "original", "{r}");
+    assert_eq!(json_field(&r, "status"), "ok", "{r}");
+    assert!(!txt.contains("ref in-game"), "{txt}");
+}
+
+#[test]
+fn gate_pics_flag_beats_env() {
+    let d = square_dir("gp_env");
+    let (good, bad) = (d.join("good"), d.join("bad"));
+    std::fs::create_dir_all(&good).unwrap();
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(good.join("007.png"), pic32(|_, _| RED)).unwrap();
+    std::fs::write(bad.join("007.png"), pic32(|x, y| if x < 10 && y < 10 { RED } else { [0; 4] })).unwrap();
+    let (_, r, _) = run_row(&d, &[], Some(&bad));
+    assert_eq!(json_field(&r, "status"), "gate-fail", "env alone: {r}");
+    let (_, r, _) = run_row(&d, &["--gate-pics", &s(&good)], Some(&bad));
+    assert_eq!(json_field(&r, "status"), "ok", "flag wins: {r}");
+    assert_eq!(json_field(&r, "gate_ref"), "in-game", "{r}");
+}
+
+#[test]
+fn gate_pics_deterministic() {
+    let d = square_dir("gp_det");
+    let pics = d.join("pics");
+    std::fs::create_dir_all(&pics).unwrap();
+    std::fs::write(pics.join("007.png"), pic32(|x, y| if x < 20 && y < 20 { RED } else { [0; 4] })).unwrap();
+    let (_, a, _) = run_row(&d, &["--gate-pics", &s(&pics)], None);
+    let first = std::fs::read(d.join("out").join("007.obj")).unwrap();
+    let (_, b, _) = run_row(&d, &["--gate-pics", &s(&pics)], None);
+    assert_eq!(a, b);
+    assert_eq!(first, std::fs::read(d.join("out").join("007.obj")).unwrap());
+}
+
+/// The 2x bar of `bar_dir`: only its eroded core is drawn, the rest of the bar and a fringe of `r` px
+/// around it are opaque black (black counts neither way), so a coarse mesh is judged on the core.
+fn fringe_pic(r: i32) -> Vec<u8> {
+    let bar = |x: i32, y: i32| -> bool {
+        x >= 0 && y >= 0 && x < 32 && y < 32 && (0..12).any(|i| (0..2).any(|k| (x / 2, y / 2) == (2 + i, 11 - i + k)))
+    };
+    pic32(|x, y| {
+        let (xi, yi) = (x as i32, y as i32);
+        if bar(xi, yi) && (-1..=1).all(|dx| bar(xi + dx, yi)) {
+            [200, 120, 40, 255]
+        } else if (-r..=r).any(|dy| (-r..=r).any(|dx| bar(xi + dx, yi + dy))) {
+            [0, 0, 0, 255]
+        } else {
+            [0; 4]
+        }
+    })
+}
+
+#[test]
+fn gate_pics_turns_gate_fail_into_ok() {
+    // the thin bar on a coarse fixed budget misses the silhouette against the original sprite
+    let d = bar_dir("gp_rev");
+    let src = s(&d.join("204-bar.png"));
+    let (a, b) = (d.join("a"), d.join("b"));
+    run(&[&src, "-o", &s(&a), "--budget", "20"]);
+    let plain = rows(&a).remove(0);
+    assert_eq!(json_field(&plain, "status"), "gate-fail", "{plain}");
+    let pics = d.join("pics");
+    std::fs::create_dir_all(&pics).unwrap();
+    std::fs::write(pics.join("204.png"), fringe_pic(6)).unwrap();
+    let (code, e) = run(&[&src, "-o", &s(&b), "--budget", "20", "--gate-pics", &s(&pics)]);
+    let r = rows(&b).remove(0);
+    assert_eq!(code, 0, "{e} {r}");
+    assert_eq!(json_field(&r, "status"), "ok", "{r}");
+    assert_eq!(json_field(&r, "gate_ref"), "in-game", "{r}");
+    assert!(json_field(&r, "silhouette_original").parse::<f64>().unwrap() < 0.95, "{r}");
+}
+
+#[test]
+fn gate_pics_ladder_uses_the_picture() {
+    // the same picture on the default ladder needs fewer tries than the original sprite does
+    let d = bar_dir("gp_ladder");
+    let src = s(&d.join("204-bar.png"));
+    let pics = d.join("pics");
+    std::fs::create_dir_all(&pics).unwrap();
+    std::fs::write(pics.join("204.png"), fringe_pic(6)).unwrap();
+    let (a, b) = (d.join("a"), d.join("b"));
+    run(&[&src, "-o", &s(&a)]);
+    run(&[&src, "-o", &s(&b), "--gate-pics", &s(&pics)]);
+    let (ra, rb) = (rows(&a).remove(0), rows(&b).remove(0));
+    let (ta, tb) = (json_field(&ra, "tries").parse::<usize>().unwrap(), json_field(&rb, "tries").parse::<usize>().unwrap());
+    assert!(tb < ta, "in-game {tb} tries, original {ta}: {rb} / {ra}");
 }

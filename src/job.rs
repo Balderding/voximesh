@@ -9,7 +9,7 @@ use crate::out_obj::{to_blender_space, to_uwr_space, uwr_header, write_obj, Targ
 use crate::quads::tris_to_quads;
 use crate::recipe::{self, Recipe};
 use crate::sprite::{flat_grid, region_map, Sprite};
-use crate::spritegate::{gate, sprite_match};
+use crate::spritegate::{gate, ingame_reference, sprite_match};
 use crate::stage0;
 use crate::vox;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -31,6 +31,8 @@ pub struct Cfg {
     pub recipes_dir: Option<PathBuf>,
     /// `--voxels`: converted rows also write `<stem>.stage0.vox`.
     pub voxels: bool,
+    /// `--gate-pics` / `VOXIMESH_GATE_PICS`: folder of uwr's in-game 32x32 pictures `<id>.png`.
+    pub gate_pics: Option<PathBuf>,
 }
 
 /// The recipe of an input: `--recipe`; else `<recipes dir>/<stem>.recipe.json` when that file exists;
@@ -110,6 +112,11 @@ pub struct JobResult {
     pub recipe: String,
     /// Budgets tried: 1 for a single try, more when the low-budget ladder climbed.
     pub tries: usize,
+    /// What the sprite gate scored against: "original" or "in-game"; empty for rows without a gate.
+    pub gate_ref: String,
+    /// Scores against the original sprite, only when the gate used the in-game picture.
+    pub silhouette_original: Option<f64>,
+    pub colour_original: Option<f64>,
     pub outputs: Vec<String>,
 }
 
@@ -129,6 +136,9 @@ impl JobResult {
             colour: None,
             recipe: String::new(),
             tries: 1,
+            gate_ref: String::new(),
+            silhouette_original: None,
+            colour_original: None,
             outputs: vec![],
         }
     }
@@ -394,6 +404,9 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         Target::Uwr => budget_limit(budget, target, surf).min(4096),
         Target::Blender => budget_limit(budget, target, surf),
     };
+    // In-game picture of the item (uwr's own gate reference), when --gate-pics has one.
+    let ingame = cfg.gate_pics.as_ref().and_then(|d| item_number(input).ok().and_then(|id| ingame_reference(d, &id)));
+    r.gate_ref = if ingame.is_some() { "in-game" } else { "original" }.into();
     // Low uwr budgets double until the gates pass (4096 is the last try); everything else tries once.
     let mut ladder = vec![first];
     if target == Target::Uwr && *budget == Budget::Low {
@@ -412,7 +425,11 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         }
         let um = uwr_mesh(&c, &so);
         let rep = meshcheck(&um);
-        let sc = sprite_match(&um, &sprite);
+        let sc_orig = sprite_match(&um, &sprite);
+        let sc = match &ingame {
+            Some(p) => sprite_match(&um, p),
+            None => sc_orig,
+        };
         let mut fails: Vec<String> = Vec::new();
         if target == Target::Uwr {
             if let Err(e) = rep.uwr_ok_pieces(c.bodies) {
@@ -427,14 +444,18 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         }
         let done = fails.is_empty() || i + 1 == ladder.len();
         if done {
-            chosen = Some((limit, c, um, rep, sc, fails, i + 1));
+            chosen = Some((limit, c, um, rep, sc, sc_orig, fails, i + 1));
             break;
         }
     }
-    let (limit, c, um, rep, sc, fails, tries) = chosen.expect("ladder has at least one budget");
+    let (limit, c, um, rep, sc, sc_orig, fails, tries) = chosen.expect("ladder has at least one budget");
     r.tries = tries;
     r.silhouette = Some(sc.silhouette);
     r.colour = Some(sc.colour);
+    if ingame.is_some() {
+        r.silhouette_original = Some(sc_orig.silhouette);
+        r.colour_original = Some(sc_orig.colour);
+    }
     r.stage = STAGE_CONVERTED.into();
     let out_mesh = if target == Target::Blender { tris_to_quads(&c.mesh) } else { c.mesh.clone() };
     r.faces = out_mesh.faces.len();
@@ -446,6 +467,9 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         r.stage.clear();
         r.silhouette = None;
         r.colour = None;
+        r.silhouette_original = None;
+        r.colour_original = None;
+        r.gate_ref.clear();
         r.reason = reason;
     };
     if let Err(e) = std::fs::create_dir_all(out_dir) {
@@ -571,7 +595,7 @@ pub fn report_json(rs: &[JobResult]) -> String {
     for (i, r) in rs.iter().enumerate() {
         let outs: Vec<String> = r.outputs.iter().map(|s| json_str(s)).collect();
         o.push_str(&format!(
-            "  {{\"input\": {}, \"status\": {}, \"stage\": {}, \"reason\": {}, \"warnings\": [{}], \"faces\": {}, \"triangles\": {}, \"pieces\": {}, \"bodies\": {}, \"silhouette\": {}, \"colour\": {}, \"recipe\": {}, \"tries\": {}, \"outputs\": [{}]}}{}\n",
+            "  {{\"input\": {}, \"status\": {}, \"stage\": {}, \"reason\": {}, \"warnings\": [{}], \"faces\": {}, \"triangles\": {}, \"pieces\": {}, \"bodies\": {}, \"silhouette\": {}, \"colour\": {}, \"recipe\": {}, \"tries\": {}, \"gate_ref\": {}{}, \"outputs\": [{}]}}{}\n",
             json_str(&r.input),
             json_str(&r.status),
             json_str(&r.stage),
@@ -585,6 +609,11 @@ pub fn report_json(rs: &[JobResult]) -> String {
             num3(r.colour),
             json_str(&r.recipe),
             r.tries,
+            json_str(&r.gate_ref),
+            match (r.silhouette_original, r.colour_original) {
+                (Some(s), Some(c)) => format!(", \"silhouette_original\": {s:.3}, \"colour_original\": {c:.3}"),
+                _ => String::new(),
+            },
             outs.join(", "),
             if i + 1 < rs.len() { "," } else { "" }
         ));
@@ -604,6 +633,9 @@ pub fn report_txt(rs: &[JobResult], jobs: usize) -> String {
         }
         if let (Some(s), Some(c)) = (r.silhouette, r.colour) {
             o.push_str(&format!("  sil {s:.3} col {c:.0}"));
+        }
+        if r.gate_ref == "in-game" {
+            o.push_str(" ref in-game");
         }
         if r.tries > 1 {
             o.push_str(&format!(" tries {}", r.tries));
