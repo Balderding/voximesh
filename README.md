@@ -127,8 +127,9 @@ above 0 and up to 32.
 with `"pieces": "separate"` in its recipe; the tool does not guess and does not hardcode any item. In uwr these
 are, for example, items 025 026 031 149 183 193 198 218 220 221 222 223 271 277 288 298. For `separate`, each bit
 becomes a body that is rested on the tilted floor (higher in the picture = further back, as uwr's food3d does).
-A bit whose front is under 4 sprite pixels is a stray piece and a gate failure; the reason names its regions, so
-the recipe can leave them out with `"drop"`. Bodies that would touch only at a corner are reported (use
+A bit whose front is under 4 sprite pixels and under a quarter of the largest bit's front is a stray piece and a
+gate failure (equal small bits, such as popcorn kernels, are real pieces); the reason names its regions, so the
+recipe can leave them out with `"drop"`. Bodies that would touch only at a corner are reported (use
 `"outline": "keep"` or `"pieces": "one"`). With `one`, a sprite whose parts are not connected is an error row.
 
 ### Report

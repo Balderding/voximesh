@@ -198,15 +198,18 @@ fn supported(m: &Mesh, vb: &[u16], bodies: usize, scale: usize, y_mid: f64, floo
     }
 }
 
-/// Bodies whose front footprint is under this many sprite pixels are stray pieces (`pieces: separate`).
+/// A body (`pieces: separate`) is a stray piece when its front footprint is under this many sprite
+/// pixels AND under 1/4 of the largest body's footprint: equal small pieces (popcorn kernels) are real,
+/// a 1-px spark beside a fire is not.
 const STRAY_PX: usize = 4;
 
 /// `body K is a stray N-px piece: drop its region with "drop": [R]` for each stray body.
 fn strays(so: &Solid) -> Vec<String> {
+    let largest = so.body_px.iter().map(|(n, _)| *n).max().unwrap_or(0);
     so.body_px
         .iter()
         .enumerate()
-        .filter(|(_, (n, _))| *n < STRAY_PX)
+        .filter(|(_, (n, _))| *n < STRAY_PX && *n * 4 < largest)
         .map(|(k, (n, ids))| {
             let r: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
             format!("body {} is a stray {n}-px piece: drop its region with \"drop\": [{}]", k + 1, r.join(", "))
@@ -619,6 +622,29 @@ mod tests {
         let r = rc(4, r#","pieces":"separate""#, r#"{"name":"p","rest":true,"recipe":"slab","thickness":1}"#);
         let c = convert(&build(&s, &r).unwrap(), &r, 4096);
         assert!(c.rest_ok.is_ok(), "{:?}", c.rest_ok);
+    }
+
+    #[test]
+    fn stray_is_relative_to_the_largest_body() {
+        let sep = r#","pieces":"separate""#;
+        let parts = r#"{"name":"p","rest":true,"recipe":"slab","thickness":1}"#;
+        let rest_of = |rows: &[&str]| {
+            let r = rc(4, sep, parts);
+            let so = build(&sp(rows), &r).unwrap();
+            (so.body_px.iter().map(|(n, _)| *n).collect::<Vec<_>>(), convert(&so, &r, 4096).rest_ok)
+        };
+        // six equal 1-px bodies: real pieces
+        let (px, ok) = rest_of(&["r.r.r.r.r.r"]);
+        assert_eq!(px, vec![1; 6]);
+        assert!(ok.is_ok(), "{ok:?}");
+        // a 1-px body beside a 20-px body: stray
+        let (px, e) = rest_of(&["r.rrrrr", "..rrrrr", "..rrrrr", "..rrrrr"]);
+        assert_eq!(px, vec![1, 20]);
+        assert_eq!(e.unwrap_err(), r#"body 1 is a stray 1-px piece: drop its region with "drop": [1]"#);
+        // a 3-px body beside a 10-px body: 3 is not under 10 / 4
+        let (px, ok) = rest_of(&["r.rrrrr", "r.rrrrr", "r......"]);
+        assert_eq!(px, vec![3, 10]);
+        assert!(ok.is_ok(), "{ok:?}");
     }
 
     #[test]
