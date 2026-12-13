@@ -1,6 +1,8 @@
 //! Smooth part outlines: boundary loops of a pixel mask in front units, and a smoothed version
 //! that keeps real corners, turns 1-px stair steps into straight lines and curves, and never
-//! takes a pixel's majority away (a loop that would falls back to its pixel path).
+//! takes a pixel's majority away: where a check fails, the nearest vertices step back toward the
+//! pixel path (chamfer 3/8, chamfer 1/4, kept), down to the loop's whole pixel path. Optionally
+//! the sprite gate's picture cells are checked the same way (`smooth_loops_cells`).
 //!
 //! Front units: u right, v up; pixel (px, py) spans u in [px, px+1], v in [h-1-py, h-py].
 //! Outer loops run counter-clockwise, hole loops clockwise (inside always on the left).
@@ -164,8 +166,26 @@ fn chaikin_closed(p: &[(f64, f64)]) -> Vec<(f64, f64)> {
     out
 }
 
-/// Smoothed version of one unit loop (rules 1-3; the check of rule 4 is done by the caller).
-fn smooth_one(lp: &UnitLoop) -> Loop {
+/// How far the outline is smoothed at a unit vertex: 0 = smooth (edge midpoints + 2 rounds of
+/// Chaikin, rule 3), 1 and 2 = the vertex chamfered at 3/8 and 1/4 px, 3 = the vertex kept.
+const LEVELS: u8 = 3;
+
+fn chamfer_of(level: u8) -> f64 {
+    match level {
+        1 => 0.375,
+        2 => 0.25,
+        _ => 0.0,
+    }
+}
+
+/// One unit loop ready for smoothing: its vertices rotated so edge 0 starts a run, and which of
+/// them are kept corners (between two runs both >= 2 px, rule 2).
+struct Plan {
+    verts: Vec<(f64, f64)>,
+    corner: Vec<bool>,
+}
+
+fn plan(lp: &UnitLoop) -> Plan {
     let n = lp.len();
     let dirs: Vec<usize> = (0..n).map(|i| dir_of(lp[i], lp[(i + 1) % n])).collect();
     // Rotate so edge 0 starts a run (every closed loop turns somewhere).
@@ -182,31 +202,72 @@ fn smooth_one(lp: &UnitLoop) -> Loop {
         }
     }
     let k = runs.len();
-    // Vertex at the start of run j is a corner when runs j-1 and j are both >= 2 px.
-    let corners: Vec<usize> = (0..k).filter(|&j| runs[j].1 >= 2 && runs[(j + k - 1) % k].1 >= 2).map(|j| runs[j].0).collect();
+    let mut corner = vec![false; n];
+    for j in 0..k {
+        if runs[j].1 >= 2 && runs[(j + k - 1) % k].1 >= 2 {
+            corner[runs[j].0] = true;
+        }
+    }
+    Plan { verts, corner }
+}
+
+/// The loop smoothed with a level per vertex (`levels[i]` for `verts[i]`; corners are always
+/// kept). Vertices at level 0 between two pinned ones (corner or level >= 1) form a smooth stretch:
+/// [anchor, edge midpoints.., anchor] with 2 rounds of open Chaikin; a pinned vertex is cut at its
+/// chamfer (the two anchors), or kept at level 3.
+fn build_loop(pl: &Plan, levels: &[u8]) -> Loop {
+    let (v, n) = (&pl.verts, pl.verts.len());
+    let pinned = |i: usize| pl.corner[i] || levels[i] > 0;
     let mid = |i: usize| {
-        let (a, b) = (verts[i], verts[(i + 1) % n]);
+        let (a, b) = (v[i], v[(i + 1) % n]);
         (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1))
     };
-    if corners.is_empty() {
-        let mut p: Vec<(f64, f64)> = (0..n).map(mid).collect();
+    let Some(p0) = (0..n).find(|&i| pinned(i)) else {
+        let mut q: Vec<(f64, f64)> = (0..n).map(mid).collect();
         for _ in 0..2 {
-            p = chaikin_closed(&p);
+            q = chaikin_closed(&q);
         }
-        return simplify(&p);
-    }
+        return simplify(&q);
+    };
+    let c_of = |i: usize| if pl.corner[i] { 0.0 } else { chamfer_of(levels[i]) };
+    let towards = |i: usize, j: usize, c: f64| (v[i].0 + c * (v[j].0 - v[i].0), v[i].1 + c * (v[j].1 - v[i].1));
     let mut out: Vec<(f64, f64)> = Vec::new();
-    for c in 0..corners.len() {
-        let (a, b) = (corners[c], corners[(c + 1) % corners.len()]);
-        let len = if b > a { b - a } else { b + n - a };
-        let mut p = vec![verts[a]];
-        p.extend((0..len).map(|t| mid((a + t) % n)));
-        p.push(verts[b]);
-        for _ in 0..2 {
-            p = chaikin_open(&p);
+    let mut i = p0;
+    loop {
+        // anchors of pinned vertex i
+        let c = c_of(i);
+        let (prev, next) = ((i + n - 1) % n, (i + 1) % n);
+        if c == 0.0 {
+            out.push(v[i]);
+        } else {
+            out.push(towards(i, prev, c));
+            out.push(towards(i, next, c));
         }
-        p.pop();
-        out.extend(p);
+        let b_i = if c == 0.0 { v[i] } else { towards(i, next, c) };
+        // the next pinned vertex
+        let mut j = next;
+        while !pinned(j) {
+            j = (j + 1) % n;
+        }
+        if j != next {
+            let cj = c_of(j);
+            let a_j = if cj == 0.0 { v[j] } else { towards(j, (j + n - 1) % n, cj) };
+            let mut q = vec![b_i];
+            let mut k = i;
+            while k != j {
+                q.push(mid(k));
+                k = (k + 1) % n;
+            }
+            q.push(a_j);
+            for _ in 0..2 {
+                q = chaikin_open(&q);
+            }
+            out.extend(&q[1..q.len() - 1]);
+        }
+        if j == p0 {
+            break;
+        }
+        i = j;
     }
     simplify(&out)
 }
@@ -266,16 +327,20 @@ pub fn inside(loops: &[Loop], u: f64, v: f64) -> bool {
 
 /// Fraction of the n x n sub-grid centres of pixel (px, py) that lie inside the loops.
 pub fn coverage(loops: &[Loop], px: usize, py: usize, h: usize, n: usize) -> f64 {
-    let (u0, v0) = (px as f64, (h - 1 - py) as f64);
-    // Only segments reaching the pixel's row band and not wholly left of it can touch a sample
+    rect_coverage(loops, px as f64, (h - 1 - py) as f64, 1.0, n)
+}
+
+/// Fraction of the n x n sub-grid centres of the square [u0, u0+size] x [v0, v0+size] inside.
+fn rect_coverage(loops: &[Loop], u0: f64, v0: f64, size: f64, n: usize) -> f64 {
+    // Only segments reaching the square's row band and not wholly left of it can touch a sample
     // (on an edge, or crossing the ray to +u); the rest change nothing.
     let near: Vec<Seg> = segments(loops)
-        .filter(|(a, b)| a.1.max(b.1) >= v0 - 1e-9 && a.1.min(b.1) <= v0 + 1.0 + 1e-9 && a.0.max(b.0) >= u0 - 1e-9)
+        .filter(|(a, b)| a.1.max(b.1) >= v0 - 1e-9 && a.1.min(b.1) <= v0 + size + 1e-9 && a.0.max(b.0) >= u0 - 1e-9)
         .collect();
     let mut hits = 0usize;
     for j in 0..n {
         for i in 0..n {
-            let (u, v) = (u0 + (i as f64 + 0.5) / n as f64, v0 + (j as f64 + 0.5) / n as f64);
+            let (u, v) = (u0 + size * (i as f64 + 0.5) / n as f64, v0 + size * (j as f64 + 0.5) / n as f64);
             if inside_segs(near.iter().copied(), u, v) {
                 hits += 1;
             }
@@ -308,23 +373,68 @@ impl Mask<'_> {
     }
 }
 
-/// Majority check (rule 4) for the given pixels: on-mask coverage > 0.5, off-mask 8-neighbours <= 0.5.
-fn majority_ok(loops: &[Loop], mask: &Mask, pixels: &[(usize, usize)]) -> bool {
+/// The sprite gate's picture grid: square cells of `size` px from the top-left corner (32 rows
+/// over the sprite height); a cell is body when the pixel under its centre is on the mask, and
+/// is not scored when that pixel is not `care` (black pixels).
+pub struct Cells<'a> {
+    pub size: f64,
+    pub care: &'a [bool],
+}
+
+/// A square that breaks the checks: (u0, v0, size) in front units.
+type Bad = (f64, f64, f64);
+
+/// Rule 4 on the given pixels (on-mask coverage > 0.5, off-mask 8-neighbours <= 0.5) and, with
+/// `cells`, the gate check on the cells over them (body cells > 0.5, other cells < 0.5, or no
+/// worse than with the pixel path `base`). Returns the squares that fail.
+fn failures(loops: &[Loop], base: &[Loop], mask: &Mask, pixels: &[(usize, usize)], cells: Option<&Cells>) -> Vec<Bad> {
+    let mut bad = Vec::new();
     for &(px, py) in pixels {
         let (x, y) = (px as i64, py as i64);
+        let sq = (px as f64, (mask.h - 1 - py) as f64, 1.0);
         if mask.on(x, y) {
             // Strict: a pixel the outline keeps must stay more than half inside.
             if coverage(loops, px, py, mask.h, CHECK_N) <= 0.5 {
-                return false;
+                bad.push(sq);
             }
         } else {
             let near = (-1..=1).any(|dy| (-1..=1).any(|dx| mask.on(x + dx, y + dy)));
             if near && coverage(loops, px, py, mask.h, CHECK_N) > 0.5 {
-                return false;
+                bad.push(sq);
             }
         }
     }
-    true
+    let Some(c) = cells else { return bad };
+    let (w, h, cs) = (mask.w, mask.h, c.size);
+    let (ncol, nrow) = ((w as f64 / cs).round() as usize, (h as f64 / cs).round() as usize);
+    let mut set: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
+    for &(px, py) in pixels {
+        let (c0, c1) = ((px as f64 / cs).floor() as usize, ((px + 1) as f64 / cs).ceil() as usize);
+        let (r0, r1) = ((py as f64 / cs).floor() as usize, ((py + 1) as f64 / cs).ceil() as usize);
+        for r in r0..r1.min(nrow) {
+            for col in c0..c1.min(ncol) {
+                set.insert((r, col));
+            }
+        }
+    }
+    for (r, col) in set {
+        let px = (((col as f64 + 0.5) * cs).floor() as usize).min(w - 1);
+        let py = (((r as f64 + 0.5) * cs).floor() as usize).min(h - 1);
+        if !c.care[px + py * w] {
+            continue;
+        }
+        let (u0, v0) = (col as f64 * cs, h as f64 - (r + 1) as f64 * cs);
+        let cov = rect_coverage(loops, u0, v0, cs, CHECK_N);
+        let on = mask.m[px + py * w];
+        let ok = if on { cov > 0.5 } else { cov < 0.5 };
+        if !ok {
+            let was = rect_coverage(base, u0, v0, cs, CHECK_N);
+            if (on && cov < was) || (!on && cov > was) {
+                bad.push((u0, v0, cs));
+            }
+        }
+    }
+    bad
 }
 
 /// Pixels (sorted by row, then column) within 1.5 px of a vertex of the unit loop: every pixel a
@@ -344,18 +454,67 @@ fn pixels_near(lp: &UnitLoop, w: usize, h: usize) -> Vec<(usize, usize)> {
 
 /// Smoothed boundary loops (see the module notes). Loops come in the same order as `pixel_loops`.
 pub fn smooth_loops(mask: &[bool], w: usize, h: usize) -> Vec<Loop> {
+    smooth_loops_cells(mask, w, h, None)
+}
+
+/// `smooth_loops`, also keeping the sprite gate's cells (see `Cells`) on the right side of half.
+/// Every vertex within 1 px of a failing pixel or cell steps to its next level (chamfer 3/8,
+/// chamfer 1/4, kept) until the loop passes; all vertices kept is the loop's pixel path.
+pub fn smooth_loops_cells(mask: &[bool], w: usize, h: usize, cells: Option<&Cells>) -> Vec<Loop> {
     let units = unit_loops(mask, w, h);
     let mk = Mask { m: mask, w, h };
     let mut loops: Vec<Loop> = units.iter().map(|lp| simplify(&to_f(lp))).collect();
     for (i, lp) in units.iter().enumerate() {
         let path = [loops[i].clone()];
-        let cand = smooth_one(lp);
-        if too_far(&cand, &path) {
-            continue;
-        }
-        let old = std::mem::replace(&mut loops[i], cand);
-        if !majority_ok(&loops, &mk, &pixels_near(lp, w, h)) {
-            loops[i] = old;
+        let base = loops.clone();
+        let pixels = pixels_near(lp, w, h);
+        let pl = plan(lp);
+        // a lone pixel keeps its square (ruling: it must not shrink to a blob)
+        let start = if lp.len() == 4 { LEVELS } else { 0 };
+        let mut levels = vec![start; pl.verts.len()];
+        loop {
+            if levels.iter().all(|&l| l == LEVELS) {
+                loops[i] = path[0].clone();
+                break;
+            }
+            let cand = build_loop(&pl, &levels);
+            if too_far(&cand, &path) {
+                levels.iter_mut().for_each(|l| *l = (*l + 1).min(LEVELS));
+                continue;
+            }
+            loops[i] = cand;
+            let bad = failures(&loops, &base, &mk, &pixels, cells);
+            if bad.is_empty() {
+                break;
+            }
+            // per failing square, step up the nearest vertices that can still move (within 1 px)
+            let mut bump = vec![false; levels.len()];
+            for &(u0, v0, sz) in &bad {
+                let d = |&(u, v): &(f64, f64)| {
+                    let du = (u0 - u).max(u - (u0 + sz)).max(0.0);
+                    let dv = (v0 - v).max(v - (v0 + sz)).max(0.0);
+                    (du * du + dv * dv).sqrt()
+                };
+                let dmin = (0..levels.len()).filter(|&k| levels[k] < LEVELS).map(|k| d(&pl.verts[k])).fold(f64::INFINITY, f64::min);
+                if dmin > 1.0 {
+                    continue;
+                }
+                for k in 0..levels.len() {
+                    if levels[k] < LEVELS && d(&pl.verts[k]) <= dmin + 1e-9 {
+                        bump[k] = true;
+                    }
+                }
+            }
+            let mut any = false;
+            for k in 0..levels.len() {
+                if bump[k] {
+                    levels[k] += 1;
+                    any = true;
+                }
+            }
+            if !any {
+                levels.iter_mut().for_each(|l| *l = (*l + 1).min(LEVELS));
+            }
         }
     }
     loops
@@ -557,6 +716,32 @@ mod tests {
         assert_eq!(loops.len(), 1);
         assert_ne!(loops, pixel_loops(&m, w, h), "big disc fell back to its pixel path");
         assert!(secs < 1.0, "128x128 disc took {secs} s");
+    }
+
+    #[test]
+    fn gate_cells_hold() {
+        // the stair and the disc on a 2-cells-per-pixel gate grid (a 16-row sprite)
+        for (name, (m, w, h)) in [("stair", stair()), ("disc", disc())] {
+            let care = vec![true; w * h];
+            let cells = Cells { size: 0.5, care: &care };
+            let loops = smooth_loops_cells(&m, w, h, Some(&cells));
+            let paths = pixel_loops(&m, w, h);
+            assert_ne!(loops, paths, "{name} fell back to its pixel path");
+            let (lo, hi) = majority(&loops, &m, w, h);
+            assert!(lo > 0.5 && hi <= 0.5, "{name}: on-mask min {lo}, off-mask max {hi}");
+            for r in 0..2 * h {
+                for c in 0..2 * w {
+                    let on = m[c / 2 + (r / 2) * w];
+                    let cov = rect_coverage(&loops, c as f64 * 0.5, h as f64 - (r + 1) as f64 * 0.5, 0.5, 8);
+                    assert!(if on { cov > 0.5 } else { cov < 0.5 }, "{name}: cell ({c}, {r}) on {on} coverage {cov}");
+                }
+            }
+            for lp in &loops {
+                for &(u, v) in lp {
+                    assert!(edge_dist(&paths, u, v) <= 0.5 + 1e-9);
+                }
+            }
+        }
     }
 
     #[test]

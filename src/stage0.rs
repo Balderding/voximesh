@@ -1,6 +1,6 @@
 //! Stage 0: a sprite plus a recipe become 3D voxels (slab, box, roll, blade, dome, ball, rim).
 
-use crate::outline2d::{edge_dist, inside, pixel_loops, smooth_loops, Loop};
+use crate::outline2d::{edge_dist, inside, pixel_loops, smooth_loops, smooth_loops_cells, Cells, Loop};
 use crate::recipe::{assign, Axis, ColourMode, PartSpec, Pieces, Recipe, Shape};
 use crate::sprite::{region_map, RegionMap, Sprite};
 use crate::vox::VoxModel;
@@ -304,13 +304,18 @@ fn pixel_dist(w: usize, h: usize, i: usize, u: f64, v: f64) -> f64 {
 /// Smooth mode column owners. Each body (4-connected front piece, bridge pixels included) is
 /// smoothed as one union mask; a column inside it goes to the part of the pixel under it, or,
 /// over a non-part pixel, to the nearest part pixel of that body (ties: lower part, then lower
-/// pixel index). Returns the source pixel per column (`u32::MAX` = empty).
-fn smooth_owners(px_part: &[u16], lab: &[u32], nb: usize, w: usize, h: usize, scale: usize) -> Vec<u32> {
+/// pixel index). Returns the source pixel per column (`u32::MAX` = empty). The unions also keep
+/// the sprite gate's picture cells (32 rows over the sprite, black pixels not scored) on the
+/// right side of half.
+fn smooth_owners(s: &Sprite, px_part: &[u16], lab: &[u32], nb: usize, scale: usize) -> Vec<u32> {
+    let (w, h) = (s.w, s.h);
     let (cw, ch, sc) = (w * scale, h * scale, scale as f64);
+    let care: Vec<bool> = s.px.iter().map(|p| !(p[3] > 0 && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0)).collect();
+    let cells = Cells { size: h as f64 / 32.0, care: &care };
     let unions: Vec<Vec<Loop>> = (1..=nb as u32)
         .map(|b| {
             let m: Vec<bool> = lab.iter().map(|&l| l == b).collect();
-            smooth_loops(&m, w, h)
+            smooth_loops_cells(&m, w, h, Some(&cells))
         })
         .collect();
     let nearest = |b: u32, i: usize, u: f64, v: f64| -> Option<usize> {
@@ -602,7 +607,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     let (cw, ch) = (w * scale, h * scale);
     let (lab, nb) = front_components(w, h, &px_part);
     let col_px: Vec<u32> = if r.smooth {
-        smooth_owners(&px_part, &lab, nb, w, h, scale)
+        smooth_owners(s, &px_part, &lab, nb, scale)
     } else {
         (0..cw * ch)
             .map(|k| {
@@ -1209,9 +1214,10 @@ mod tests {
         }
     }
 
-    /// The 8-row 1-px 45-degree band of the outline2d tests, with a 1-px margin.
+    /// The 8-row 1-px 45-degree band of the outline2d tests, with a 1-px margin, on a 32-row
+    /// sprite (the sprite gate's cells are then the pixels).
     fn stair_sprite() -> Sprite {
-        let rows: Vec<String> = (0..10)
+        let rows: Vec<String> = (0..32)
             .map(|y| (0..11).map(|x| if (1..9).contains(&y) && (x == y || x == y + 1) { 'r' } else { '.' }).collect())
             .collect();
         let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
@@ -1228,11 +1234,11 @@ mod tests {
         let s = stair_sprite();
         let r = rc(4, "", &rest(r#""slab","thickness":2"#));
         let so = build(&s, &r).unwrap();
-        // rows away from the end caps (sprite rows 2..=7, voxel rows 8..32)
-        let xs: Vec<usize> = (8..32).map(|z| first_x(&so, z).expect("row filled")).collect();
+        // rows away from the end caps (sprite rows 2..=7, voxel rows 96..120)
+        let xs: Vec<usize> = (96..120).map(|z| first_x(&so, z).expect("row filled")).collect();
         for k in 1..xs.len() {
             let d = xs[k - 1] as i64 - xs[k] as i64;
-            assert_eq!(d, 1, "first x jumps by {d} between voxel rows {} and {}: {xs:?}", k + 7, k + 8);
+            assert_eq!(d, 1, "first x jumps by {d} between voxel rows {} and {}: {xs:?}", k + 95, k + 96);
         }
         checks(&so, &s, &r);
     }
@@ -1342,6 +1348,32 @@ mod tests {
         }
         let e = front_ok(&so, s, &region_map(s, r.outline)).unwrap_err();
         assert_eq!(e, "pixel (4, 4) coverage 0.00 < 0.5");
+    }
+
+    #[test]
+    fn smooth_keeps_sprite_gate() {
+        // 16 px: the gate scores 2x2 cells per pixel, where a plain midpoint stair halves the
+        // corner cells; a disc and a 45-degree band must still pass at 0.95.
+        let rows: Vec<String> = (0..16)
+            .map(|y| {
+                (0..16)
+                    .map(|x| {
+                        let (dx, dy) = (x as f64 - 5.0, y as f64 - 10.0);
+                        let disc = dx * dx + dy * dy <= 16.0;
+                        let band = (2..14).contains(&y) && (x + y == 16 || x + y == 17);
+                        if disc || band { 'r' } else { '.' }
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
+        let s = sp(&refs);
+        let r = rc(4, "", &rest(r#""slab","thickness":2"#));
+        let so = build(&s, &r).unwrap();
+        checks(&so, &s, &r);
+        let c = crate::convert::convert(&so, &r, 4096);
+        let sc = crate::spritegate::sprite_match(&crate::convert::uwr_mesh(&c, &so), &s);
+        assert!(sc.silhouette >= crate::spritegate::SIL_MIN, "silhouette {}", sc.silhouette);
     }
 
     #[test]
