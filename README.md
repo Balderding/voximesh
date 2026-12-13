@@ -198,6 +198,7 @@ missing.
   It uses the uwr render and collage scripts and `tools/sprite_cam.py`.
 - `tools/blender_sheet.py BATCHDIR OUTPREFIX` makes three-column sheets (original | front | 3/4) for Blender
   output. `tools/blender_views.py` is its Blender side.
+- `tools/compare.py OLD_BATCH NEW_BATCH OUT.png [--labels A B] [--jobs 4]` makes a before/after sheet of two batch folders: one row per id found in both (original sprite | A and B from the sprite camera | A and B 3/4 front), with each report.json status, silhouette, colour and triangle count in the row label. It needs `VOXIMESH_SPRITES`, runs at most 4 hidden Blender processes on the CPU, and keeps its renders in `compare-work/` beside OUT.png.
 - `tools/import_check.py` imports OBJ and glb files headless in Blender and prints object and face counts.
 
 ## Licence
