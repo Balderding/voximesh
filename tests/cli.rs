@@ -565,3 +565,87 @@ fn blender_converted_row() {
     let (faces, tris) = (json_field(r, "faces").parse::<usize>().unwrap(), json_field(r, "triangles").parse::<usize>().unwrap());
     assert!(faces < tris, "faces {faces} triangles {tris}: {r}");
 }
+
+/// A thin diagonal plank (2 px wide) on a 16x16 sprite with the plank recipe of the uwr set: the first
+/// low budget is too coarse for the silhouette gate.
+fn bar_dir(name: &str) -> std::path::PathBuf {
+    let d = tmp(name);
+    let (a, t) = ([200u8, 120, 40, 255], [0u8; 4]);
+    let mut px = vec![t; 256];
+    for i in 0..12 {
+        for k in 0..2 {
+            px[(11 - i + k) * 16 + 2 + i] = a;
+        }
+    }
+    std::fs::write(d.join("204-bar.png"), rgba_png(16, 16, &px)).unwrap();
+    std::fs::write(
+        d.join("204-bar.recipe.json"),
+        r#"{"voximesh_recipe":1,"parts":[{"name":"bar","rest":true,"recipe":"box","depth":1.25}]}"#,
+    )
+    .unwrap();
+    d
+}
+
+#[test]
+fn ladder_climbs() {
+    let d = bar_dir("ladder_climbs");
+    let out = d.join("out");
+    let (code, e) = run(&[&s(&d.join("204-bar.png")), "-o", &s(&out)]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 0, "{e} {r}");
+    assert_eq!(json_field(r, "status"), "ok", "{r}");
+    assert!(json_field(r, "tries").parse::<usize>().unwrap() >= 2, "{r}");
+    assert!(json_field(r, "triangles").parse::<usize>().unwrap() <= 4096, "{r}");
+    assert!(json_field(r, "silhouette").parse::<f64>().unwrap() >= 0.95, "{r}");
+    let txt = std::fs::read_to_string(out.join("report.txt")).unwrap();
+    assert!(txt.contains(" tries "), "{txt}");
+}
+
+#[test]
+fn ladder_stops() {
+    let d = tmp("ladder_stops");
+    let a = [200u8, 120, 40, 255];
+    let t = [0u8; 4];
+    // two bodies that meet only at a corner can never pass, whatever the budget
+    std::fs::write(d.join("206-ell.png"), rgba_png(2, 2, &[a, t, t, a])).unwrap();
+    std::fs::write(
+        d.join("206-ell.recipe.json"),
+        r#"{"voximesh_recipe":1,"pieces":"separate","parts":[{"name":"b","rest":true,"recipe":"slab","thickness":2}]}"#,
+    )
+    .unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("206-ell.png")), "-o", &s(&out)]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 2, "{r}");
+    assert_eq!(json_field(r, "status"), "gate-fail", "{r}");
+    // the surface is small, so L is the floor of 12; the ladder doubles up to 4096
+    let (mut n, mut b) = (1, 12usize);
+    while b < 4096 {
+        b = (b * 2).min(4096);
+        n += 1;
+    }
+    assert_eq!(json_field(r, "tries"), n.to_string(), "{r}");
+    assert!(out.join("206.obj").exists());
+}
+
+#[test]
+fn numeric_budget_single_try() {
+    let d = bar_dir("ladder_numeric");
+    let out = d.join("out");
+    run(&[&s(&d.join("204-bar.png")), "-o", &s(&out), "--budget", "200"]);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "tries"), "1", "{r}");
+    let txt = std::fs::read_to_string(out.join("report.txt")).unwrap();
+    assert!(!txt.contains(" tries "), "{txt}");
+}
+
+#[test]
+fn ladder_deterministic() {
+    let d = bar_dir("ladder_det");
+    let (a, b) = (d.join("a"), d.join("b"));
+    run(&[&s(&d.join("204-bar.png")), "-o", &s(&a)]);
+    run(&[&s(&d.join("204-bar.png")), "-o", &s(&b)]);
+    for n in ["204.obj", "204.mtl", "report.json", "report.txt"] {
+        assert_eq!(std::fs::read(a.join(n)).unwrap(), std::fs::read(b.join(n)).unwrap(), "{n}");
+    }
+}

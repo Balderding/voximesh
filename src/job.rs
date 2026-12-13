@@ -108,6 +108,8 @@ pub struct JobResult {
     pub colour: Option<f64>,
     /// File name of the recipe used; empty without one.
     pub recipe: String,
+    /// Budgets tried: 1 for a single try, more when the low-budget ladder climbed.
+    pub tries: usize,
     pub outputs: Vec<String>,
 }
 
@@ -126,6 +128,7 @@ impl JobResult {
             silhouette: None,
             colour: None,
             recipe: String::new(),
+            tries: 1,
             outputs: vec![],
         }
     }
@@ -387,33 +390,51 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         return r;
     }
     let surf = solid_surface_cells(&so) / (so.scale * so.scale);
-    let limit = match target {
+    let first = match target {
         Target::Uwr => budget_limit(budget, target, surf).min(4096),
         Target::Blender => budget_limit(budget, target, surf),
     };
-    let c = convert(&so, &recipe, limit);
-    if c.mesh.faces.is_empty() {
-        r.status = "empty".into();
-        r.reason = "mesh has no faces".into();
-        return r;
+    // Low uwr budgets double until the gates pass (4096 is the last try); everything else tries once.
+    let mut ladder = vec![first];
+    if target == Target::Uwr && *budget == Budget::Low {
+        while *ladder.last().unwrap() < 4096 {
+            ladder.push((ladder.last().unwrap() * 2).min(4096));
+        }
     }
-    let um = uwr_mesh(&c, &so);
-    let rep = meshcheck(&um);
-    let mut fails: Vec<String> = Vec::new();
-    let sc = sprite_match(&um, &sprite);
+    let mut chosen = None;
+    for (i, &limit) in ladder.iter().enumerate() {
+        let c = convert(&so, &recipe, limit);
+        if c.mesh.faces.is_empty() {
+            r.status = "empty".into();
+            r.reason = "mesh has no faces".into();
+            r.tries = i + 1;
+            return r;
+        }
+        let um = uwr_mesh(&c, &so);
+        let rep = meshcheck(&um);
+        let sc = sprite_match(&um, &sprite);
+        let mut fails: Vec<String> = Vec::new();
+        if target == Target::Uwr {
+            if let Err(e) = rep.uwr_ok_pieces(c.bodies) {
+                fails.push(e);
+            }
+            if let Err(e) = &c.rest_ok {
+                fails.push(e.clone());
+            }
+            if let Err(e) = gate(&sc) {
+                fails.push(e);
+            }
+        }
+        let done = fails.is_empty() || i + 1 == ladder.len();
+        if done {
+            chosen = Some((limit, c, um, rep, sc, fails, i + 1));
+            break;
+        }
+    }
+    let (limit, c, um, rep, sc, fails, tries) = chosen.expect("ladder has at least one budget");
+    r.tries = tries;
     r.silhouette = Some(sc.silhouette);
     r.colour = Some(sc.colour);
-    if target == Target::Uwr {
-        if let Err(e) = rep.uwr_ok_pieces(c.bodies) {
-            fails.push(e);
-        }
-        if let Err(e) = &c.rest_ok {
-            fails.push(e.clone());
-        }
-        if let Err(e) = gate(&sc) {
-            fails.push(e);
-        }
-    }
     r.stage = STAGE_CONVERTED.into();
     let out_mesh = if target == Target::Blender { tris_to_quads(&c.mesh) } else { c.mesh.clone() };
     r.faces = out_mesh.faces.len();
@@ -550,7 +571,7 @@ pub fn report_json(rs: &[JobResult]) -> String {
     for (i, r) in rs.iter().enumerate() {
         let outs: Vec<String> = r.outputs.iter().map(|s| json_str(s)).collect();
         o.push_str(&format!(
-            "  {{\"input\": {}, \"status\": {}, \"stage\": {}, \"reason\": {}, \"warnings\": [{}], \"faces\": {}, \"triangles\": {}, \"pieces\": {}, \"bodies\": {}, \"silhouette\": {}, \"colour\": {}, \"recipe\": {}, \"outputs\": [{}]}}{}\n",
+            "  {{\"input\": {}, \"status\": {}, \"stage\": {}, \"reason\": {}, \"warnings\": [{}], \"faces\": {}, \"triangles\": {}, \"pieces\": {}, \"bodies\": {}, \"silhouette\": {}, \"colour\": {}, \"recipe\": {}, \"tries\": {}, \"outputs\": [{}]}}{}\n",
             json_str(&r.input),
             json_str(&r.status),
             json_str(&r.stage),
@@ -563,6 +584,7 @@ pub fn report_json(rs: &[JobResult]) -> String {
             num3(r.silhouette),
             num3(r.colour),
             json_str(&r.recipe),
+            r.tries,
             outs.join(", "),
             if i + 1 < rs.len() { "," } else { "" }
         ));
@@ -582,6 +604,9 @@ pub fn report_txt(rs: &[JobResult], jobs: usize) -> String {
         }
         if let (Some(s), Some(c)) = (r.silhouette, r.colour) {
             o.push_str(&format!("  sil {s:.3} col {c:.0}"));
+        }
+        if r.tries > 1 {
+            o.push_str(&format!(" tries {}", r.tries));
         }
         o.push('\n');
         for w in &r.warnings {

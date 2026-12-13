@@ -143,6 +143,7 @@ Every run writes `report.json` and `report.txt` into the output folder (one row 
 | `bodies` | converted rows: bodies built from the recipe (0 for slabs) |
 | `silhouette`, `colour` | converted rows: how well the mesh seen from the sprite camera matches the sprite. `silhouette` is the share of picture pixels with the right inside/outside (1 = identical), `colour` the average colour distance on body pixels (0 = identical); `null` for slabs. report.txt shows them as `sil 0.973 col 41` |
 | `recipe` | file name of the recipe used, empty without one |
+| `tries` | budgets tried: 1 normally; a converted uwr row on `--budget low` climbs a ladder (see below) and reports how many steps it took; report.txt adds `tries N` when more than 1 |
 | `outputs` | files written (NNN.obj, NNN.mtl, `.glb` for the Blender target, `.stage0.vox` with `--voxels`) |
 
 The gates below (closed and manifold, triangle cap, pieces, resting and contact, sprite match) apply to the uwr
@@ -156,6 +157,11 @@ joined by `; ` in `reason`. For a converted uwr row the OBJ header has a sixth l
 under the budget (`N triangles > L`; faces for the Blender target). Problems reading the sprite or recipe, or
 building stage 0, are `error` rows with the reason as printed.
 
+Budget ladder: a converted uwr row on `--budget low` (the default) tries the low budget L, then 2L, 4L, ... (each
+step capped at 4096, which is the last try). The first budget whose mesh passes the closed/manifold, pieces,
+resting and sprite gates is written. If none passes, the 4096 result is written and the row is `gate-fail` with that
+result's reason. Numeric budgets and `high` try once, and Blender rows are unchanged. Only the chosen try's files are
+written.
 ### Output spaces
 
 - **uwr** (`--target uwr`): files `NNN.obj` + `NNN.mtl` (NNN = the item id: the leading digits of the file
