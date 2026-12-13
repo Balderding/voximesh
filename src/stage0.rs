@@ -303,11 +303,11 @@ fn pixel_dist(w: usize, h: usize, i: usize, u: f64, v: f64) -> f64 {
 
 /// Smooth mode column owners. Each body (4-connected front piece, bridge pixels included) is
 /// smoothed as one union mask; a column inside it goes to the part of the pixel under it, or,
-/// over a non-part pixel, to the nearest part pixel of that body (ties: lower part, then lower
-/// pixel index). Returns the source pixel per column (`u32::MAX` = empty). The unions also keep
-/// the sprite gate's picture cells (32 rows over the sprite, black pixels not scored) on the
-/// right side of half.
-fn smooth_owners(s: &Sprite, px_part: &[u16], lab: &[u32], nb: usize, scale: usize) -> Vec<u32> {
+/// over a non-part pixel, to the nearest part pixel of that body (recipe parts before bridge
+/// pixels, then nearest; ties: lower part, then lower pixel index). Returns the source pixel per
+/// column (`u32::MAX` = empty). The unions also keep the sprite gate's picture cells (32 rows over
+/// the sprite, black pixels not scored) on the right side of half.
+fn smooth_owners(s: &Sprite, px_part: &[u16], lab: &[u32], nb: usize, scale: usize, n_recipe: usize) -> Vec<u32> {
     let (w, h) = (s.w, s.h);
     let (cw, ch, sc) = (w * scale, h * scale, scale as f64);
     let care: Vec<bool> = s.px.iter().map(|p| !(p[3] > 0 && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0)).collect();
@@ -320,7 +320,7 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], lab: &[u32], nb: usize, scale: usi
         .collect();
     let nearest = |b: u32, i: usize, u: f64, v: f64| -> Option<usize> {
         let (px, py) = ((i % w) as i64, (i / w) as i64);
-        let mut best: Option<(f64, u16, usize)> = None;
+        let mut best: Option<(bool, f64, u16, usize)> = None;
         for dy in -2..=2i64 {
             for dx in -2..=2i64 {
                 let (x, y) = (px + dx, py + dy);
@@ -331,13 +331,16 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], lab: &[u32], nb: usize, scale: usi
                 if lab[j] != b {
                     continue;
                 }
-                let key = (pixel_dist(w, h, j, u, v), px_part[j], j);
-                if best.map_or(true, |bk| key.0 < bk.0 || (key.0 == bk.0 && (key.1, key.2) < (bk.1, bk.2))) {
+                // a bridge pixel (black) only when no recipe part pixel is near
+                let key = (px_part[j] as usize > n_recipe, pixel_dist(w, h, j, u, v), px_part[j], j);
+                if best.map_or(true, |bk| {
+                    key.0 < bk.0 || (key.0 == bk.0 && (key.1 < bk.1 || (key.1 == bk.1 && (key.2, key.3) < (bk.2, bk.3))))
+                }) {
                     best = Some(key);
                 }
             }
         }
-        best.map(|b| b.2)
+        best.map(|b| b.3)
     };
     let mut col_px = vec![u32::MAX; cw * ch];
     for z in 0..ch {
@@ -384,7 +387,20 @@ fn part_geometry_smooth(px_part: &[u16], w: usize, h: usize, scale: usize, pi1: 
         .collect();
 
     let need_e = matches!(spec.shape, Shape::Dome { .. } | Shape::Rim { .. });
-    let e: Vec<f64> = if need_e { cols.iter().map(|&(x, z, _)| { let p = col_at(x, z, sc); edge_dist(&loops, p.0, p.1) }).collect() } else { Vec::new() };
+    // A column the body union gives this part but that lies outside the part's own smoothed loops
+    // (a cut stair corner at a part border) counts as on the part's edge.
+    let ins: Vec<bool> = cols.iter().map(|&(x, z, _)| { let p = col_at(x, z, sc); inside(&loops, p.0, p.1) }).collect();
+    let e: Vec<f64> = if need_e {
+        cols.iter()
+            .zip(&ins)
+            .map(|(&(x, z, _), &i)| {
+                let p = col_at(x, z, sc);
+                if i { edge_dist(&loops, p.0, p.1) } else { 0.0 }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let emax = e.iter().cloned().fold(0.0, f64::max);
 
     // per blob: pixel centres, slice normal, ball centre and radius
@@ -465,9 +481,11 @@ fn part_geometry_smooth(px_part: &[u16], w: usize, h: usize, scale: usize, pi1: 
         }
         (-(t0 + t1) / 2.0, (t1 - t0) / 2.0)
     };
+    // outside the part's own loops a roll/blade column sits on the slice's end: the edge thickness
+    let slice_at = |p: (f64, f64), b: usize, i: bool| -> (f64, f64) { if i { slice(p, b) } else { (1.0, 1.0) } };
     for (k, &(x, z, b)) in cols.iter().enumerate() {
         let p = col_at(x, z, sc);
-        hh[x + cw * z] = profile(&spec.shape, || slice(p, b), || e[k], emax, || (p, balls[b])).max(0.5 / sc);
+        hh[x + cw * z] = profile(&spec.shape, || slice_at(p, b, ins[k]), || e[k], emax, || (p, balls[b])).max(0.5 / sc);
     }
 }
 
@@ -607,7 +625,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     let (cw, ch) = (w * scale, h * scale);
     let (lab, nb) = front_components(w, h, &px_part);
     let col_px: Vec<u32> = if r.smooth {
-        smooth_owners(s, &px_part, &lab, nb, scale)
+        smooth_owners(s, &px_part, &lab, nb, scale, r.parts.len())
     } else {
         (0..cw * ch)
             .map(|k| {
@@ -1196,7 +1214,8 @@ mod tests {
 
     #[test]
     fn smooth_false_is_plan2() {
-        // FNV-1a of (size, part, body), captured at 03cdef3 (Plan 2, before smooth outlines).
+        // FNV-1a of (size, part, body), captured on f0cd819 before smooth outlines (stage 0 there
+        // is Plan 2's, unchanged since 03cdef3).
         let want = [
             ("plank", 0x5b7e1f2c33160e0fu64),
             ("roll", 0x232b100b7a9206f7),
@@ -1374,6 +1393,57 @@ mod tests {
         let c = crate::convert::convert(&so, &r, 4096);
         let sc = crate::spritegate::sprite_match(&crate::convert::uwr_mesh(&c, &so), &s);
         assert!(sc.silhouette >= crate::spritegate::SIL_MIN, "silhouette {}", sc.silhouette);
+    }
+
+    /// The reviewer's stair border between two parts (r over g, 1-px steps).
+    fn stair_border() -> Sprite {
+        sp(&[".rrrr.", ".rrrr.", ".rrrr.", ".rrrg.", ".rrgg.", ".rggg.", ".gggg.", ".gggg."])
+    }
+
+    /// Depth (voxels) of column (x, z) and its part (0 = empty).
+    fn col(so: &Solid, x: usize, z: usize) -> (usize, u16) {
+        let ks: Vec<u16> = (0..so.d).map(|y| so.part[x + so.w * (y + so.d * z)]).filter(|&k| k != 0).collect();
+        (ks.len(), ks.first().copied().unwrap_or(0))
+    }
+
+    #[test]
+    fn border_no_pit() {
+        let s = stair_border();
+        for shape in [r#""roll""#, r#""dome","centre":3,"rim":0.5"#] {
+            let parts = format!(r#"{{"name":"r","colours":["ff0000"],"recipe":{shape}}},
+                                   {{"name":"g","colours":["00ff00"],"recipe":"box","depth":3}}"#);
+            let r = rc(4, "", &parts);
+            let so = build(&s, &r).unwrap();
+            checks(&so, &s, &r);
+            // Along every row and column, each run of r columns may not dip: a column below
+            // something on both sides is a pit. The dome may not dip at all (an inverted edge);
+            // the roll by at most 1 voxel per side.
+            let allow = if shape.contains("dome") { 0 } else { 2 };
+            let mut lines: Vec<Vec<(usize, u16)>> = Vec::new();
+            for z in 0..so.h {
+                lines.push((0..so.w).map(|x| col(&so, x, z)).collect());
+            }
+            for x in 0..so.w {
+                lines.push((0..so.h).map(|z| col(&so, x, z)).collect());
+            }
+            for (li, line) in lines.iter().enumerate() {
+                let mut i = 0;
+                while i < line.len() {
+                    if line[i].1 != 1 {
+                        i += 1;
+                        continue;
+                    }
+                    let j = (i..line.len()).find(|&j| line[j].1 != 1).unwrap_or(line.len());
+                    let run: Vec<usize> = line[i..j].iter().map(|c| c.0).collect();
+                    for k in 0..run.len() {
+                        let left = run[..k].iter().max().copied().unwrap_or(0);
+                        let right = run[k + 1..].iter().max().copied().unwrap_or(0);
+                        assert!(left.min(right) <= run[k] + allow, "{shape}: pit in line {li} at {}: {run:?}", i + k);
+                    }
+                    i = j;
+                }
+            }
+        }
     }
 
     #[test]

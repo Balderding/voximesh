@@ -495,12 +495,14 @@ pub fn smooth_loops_cells(mask: &[bool], w: usize, h: usize, cells: Option<&Cell
                     let dv = (v0 - v).max(v - (v0 + sz)).max(0.0);
                     (du * du + dv * dv).sqrt()
                 };
-                let dmin = (0..levels.len()).filter(|&k| levels[k] < LEVELS).map(|k| d(&pl.verts[k])).fold(f64::INFINITY, f64::min);
+                // kept corners never move, so stepping them up would only waste a round
+                let movable = |k: usize| levels[k] < LEVELS && !pl.corner[k];
+                let dmin = (0..levels.len()).filter(|&k| movable(k)).map(|k| d(&pl.verts[k])).fold(f64::INFINITY, f64::min);
                 if dmin > 1.0 {
                     continue;
                 }
                 for k in 0..levels.len() {
-                    if levels[k] < LEVELS && d(&pl.verts[k]) <= dmin + 1e-9 {
+                    if movable(k) && d(&pl.verts[k]) <= dmin + 1e-9 {
                         bump[k] = true;
                     }
                 }
