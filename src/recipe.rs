@@ -63,11 +63,13 @@ pub struct Recipe {
     pub outline_dark: u8,
     /// Neighbouring regions within this colour distance join one region (0 = off).
     pub merge: u32,
+    /// Also write the sprite's pixels as a texture (`<stem>.png`, OBJ with UVs); like `--texture`.
+    pub texture: bool,
 }
 
-const TOP_KEYS: [&str; 13] = [
+const TOP_KEYS: [&str; 14] = [
     "voximesh_recipe", "item", "scale", "outline", "pieces", "colour", "band", "floor_deg", "smooth", "parts", "drop",
-    "outline_dark", "merge",
+    "outline_dark", "merge", "texture",
 ];
 const PART_KEYS: [&str; 6] = ["name", "regions", "colours", "rest", "recipe", "shift"];
 
@@ -311,7 +313,8 @@ pub fn parse_recipe(text_in: &str) -> Result<Recipe, String> {
             n as u32
         }
     };
-    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, smooth, parts, drop, outline_dark, merge })
+    let texture = get("texture").map(|v| boolean("texture", v)).unwrap_or(Ok(false))?;
+    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, smooth, parts, drop, outline_dark, merge, texture })
 }
 
 /// The region map the recipe sees (its outline rule, dark threshold and merge distance).
@@ -461,6 +464,10 @@ mod tests {
         assert!(bad(one(r#","merge":766"#)).contains("merge 766"));
         let r = parse_recipe(&one(r#","outline_dark":41,"merge":50"#)).unwrap();
         assert_eq!((r.outline_dark, r.merge), (41, 50));
+        assert!(!r.texture);
+        assert!(parse_recipe(&one(r#","texture":true"#)).unwrap().texture);
+        assert!(!parse_recipe(&one(r#","texture":false"#)).unwrap().texture);
+        assert!(bad(one(r#","texture":1"#)).contains("texture must be true or false"));
     }
 
     #[test]

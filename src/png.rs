@@ -1,4 +1,5 @@
-//! std-only PNG decoder: 8-bit, non-interlaced, colour types 0/2/3/4/6, to straight RGBA.
+//! std-only PNG decoder (8-bit, non-interlaced, colour types 0/2/3/4/6, to straight RGBA) and a small
+//! encoder (8-bit RGB, stored zlib blocks).
 
 use crate::inflate::zlib_decompress;
 use std::path::Path;
@@ -152,10 +153,73 @@ pub fn png_read(path: &Path) -> Result<Image, String> {
     png_decode(&b).map_err(|e| format!("{e} ({})", path.display()))
 }
 
+/// zlib stream of `data` in stored (uncompressed) blocks, with its adler32.
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(65535).collect() };
+    for (i, b) in blocks.iter().enumerate() {
+        out.push((i + 1 == blocks.len()) as u8);
+        out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(b.len() as u16)).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    let (mut a, mut s) = (1u32, 0u32);
+    for &x in data {
+        a = (a + x as u32) % 65521;
+        s = (s + a) % 65521;
+    }
+    out.extend_from_slice(&((s << 16) | a).to_be_bytes());
+    out
+}
+
+fn put_chunk(out: &mut Vec<u8>, id: &[u8; 4], c: &[u8]) {
+    out.extend_from_slice(&(c.len() as u32).to_be_bytes());
+    out.extend_from_slice(id);
+    out.extend_from_slice(c);
+    out.extend_from_slice(&crc32(&[id, c]).to_be_bytes());
+}
+
+/// An 8-bit RGB PNG of `px` (row-major from the top, `w * h` pixels), filter 0, stored zlib blocks:
+/// the same pixels always give the same bytes.
+pub fn png_encode_rgb(w: usize, h: usize, px: &[[u8; 3]]) -> Vec<u8> {
+    assert_eq!(px.len(), w * h, "png_encode_rgb: {} pixels for {w}x{h}", px.len());
+    let mut raw = Vec::with_capacity(h * (1 + 3 * w));
+    for row in px.chunks(w.max(1)) {
+        raw.push(0);
+        for p in row {
+            raw.extend_from_slice(p);
+        }
+    }
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    put_chunk(&mut out, b"IHDR", &ihdr);
+    put_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    put_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::{data_sprites, png_bytes, rgba_png, tmp};
+
+    #[test]
+    fn png_encode_round_trips() {
+        // 200 x 120 RGB = 72 120 raw bytes: more than one stored block
+        let (w, h) = (200usize, 120usize);
+        let px: Vec<[u8; 3]> = (0..w * h).map(|i| [(i % 251) as u8, (i / 7 % 256) as u8, (i * 13 % 256) as u8]).collect();
+        let b = png_encode_rgb(w, h, &px);
+        let im = png_decode(&b).unwrap();
+        assert_eq!((im.w, im.h), (w, h));
+        let want: Vec<[u8; 4]> = px.iter().map(|p| [p[0], p[1], p[2], 255]).collect();
+        assert_eq!(im.px, want);
+        assert_eq!(b, png_encode_rgb(w, h, &px));
+        let one = png_decode(&png_encode_rgb(1, 1, &[[9, 8, 7]])).unwrap();
+        assert_eq!(one.px, [[9, 8, 7, 255]]);
+    }
 
     #[test]
     fn png_filters() {

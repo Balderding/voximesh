@@ -17,6 +17,7 @@ mod recipe;
 mod sprite;
 mod spritegate;
 mod stage0;
+mod texture;
 mod vox;
 
 #[cfg(test)]
@@ -27,7 +28,7 @@ use job::Budget;
 use out_obj::Target;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] [--merge N]";
+const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels] [--texture]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels] [--texture]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] [--merge N]";
 
 fn bad(msg: &str) -> ! {
     eprintln!("voximesh: {msg}\n{USAGE}");
@@ -81,6 +82,7 @@ fn main() {
                 cfg.gate_pics = Some(PathBuf::from(v));
             }
             "--voxels" => cfg.voxels = true,
+            "--texture" => cfg.texture = true,
             "--regions" => regions = Some(val("--regions")),
             "--outline" => {
                 outline = Some(match val("--outline").as_str() {

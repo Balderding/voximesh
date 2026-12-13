@@ -567,6 +567,92 @@ fn voxels_flag() {
     assert!(!out.join("002.stage0.vox").exists());
 }
 
+/// (min u, max u, min v, max v) of the `vt` lines, and (v count, vt count).
+fn uv_bounds(obj: &str) -> ([f64; 4], (usize, usize)) {
+    let mut b = [f64::MAX, f64::MIN, f64::MAX, f64::MIN];
+    for l in obj.lines().filter(|l| l.starts_with("vt ")) {
+        let t: Vec<f64> = l[3..].split(' ').map(|s| s.parse().unwrap()).collect();
+        b = [b[0].min(t[0]), b[1].max(t[0]), b[2].min(t[1]), b[3].max(t[1])];
+    }
+    let n = |p: &str| obj.lines().filter(|l| l.starts_with(p)).count();
+    (b, (n("v "), n("vt ")))
+}
+
+#[test]
+fn texture_flag() {
+    let d = plank_dir("texture");
+    let out = d.join("out");
+    let (code, e) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--texture"]);
+    assert_eq!(code, 0, "{e}");
+    let row = &rows(&out)[0];
+    assert!(row.contains(r#""outputs": ["002.obj", "002.mtl", "002.png"]"#), "{row}");
+    // the texture is the sprite (no outline, nothing transparent)
+    assert_eq!(std::fs::read(out.join("002.png")).unwrap()[..8], [137, 80, 78, 71, 13, 10, 26, 10]);
+    let obj = std::fs::read_to_string(out.join("002.obj")).unwrap();
+    let mtl = std::fs::read_to_string(out.join("002.mtl")).unwrap();
+    assert!(mtl.starts_with("# voximesh: texture nearest\nnewmtl textured\n"), "{mtl}");
+    assert!(mtl.contains("map_Kd 002.png\n"), "{mtl}");
+    assert!(obj.contains("# texture: 002.png = sprite pixels, planar from the front, nearest\n"));
+    let (b, (nv, nvt)) = uv_bounds(&obj);
+    assert_eq!(nv, nvt);
+    // the plank fills the picture: its UVs span it exactly
+    for (k, want) in b.iter().zip([0.0, 1.0, 0.0, 1.0]) {
+        assert!((k - want).abs() < 1e-3, "{b:?}");
+    }
+    assert!(obj.lines().filter(|l| l.starts_with("f ")).all(|l| l[2..].split(' ').all(|p| p.contains('/'))));
+    // the faces are the same as without the flag
+    let flat = d.join("flat");
+    run(&[&s(&d.join("002-plank.png")), "-o", &s(&flat)]);
+    let fobj = std::fs::read_to_string(flat.join("002.obj")).unwrap();
+    assert!(!fobj.contains("vt ") && !flat.join("002.png").exists());
+    let strip = |o: &str| -> Vec<String> {
+        o.lines()
+            .filter(|l| l.starts_with("f ") || l.starts_with("v "))
+            .map(|l| l.split(' ').map(|p| p.split('/').next().unwrap()).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    assert_eq!(strip(&obj), strip(&fobj));
+    // two runs give the same bytes
+    let again = d.join("again");
+    run(&[&s(&d.join("002-plank.png")), "-o", &s(&again), "--texture"]);
+    for f in ["002.obj", "002.mtl", "002.png"] {
+        assert_eq!(std::fs::read(out.join(f)).unwrap(), std::fs::read(again.join(f)).unwrap(), "{f}");
+    }
+    // a later --texture run that fails removes the stale texture
+    std::fs::write(d.join("002-plank.recipe.json"), "{").unwrap();
+    run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--texture"]);
+    assert!(!out.join("002.png").exists());
+}
+
+#[test]
+fn texture_recipe_key_and_blender() {
+    let d = tmp("texture_key");
+    std::fs::write(d.join("002-plank.png"), plank_png()).unwrap();
+    std::fs::write(d.join("002-plank.recipe.json"), RECIPE.replace(r#""voximesh_recipe":1"#, r#""voximesh_recipe":1,"texture":true"#)).unwrap();
+    let out = d.join("out");
+    let (code, e) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    assert_eq!(code, 0, "{e}");
+    assert!(out.join("002.png").exists());
+    // Blender: UVs line up with the picture too (the glb stays untextured)
+    let bl = d.join("bl");
+    let (code, e) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&bl), "--target", "blender"]);
+    assert_eq!(code, 0, "{e}");
+    let row = &rows(&bl)[0];
+    assert!(row.contains(r#""outputs": ["002-plank.obj", "002-plank.mtl", "002-plank.glb", "002-plank.png"]"#), "{row}");
+    let (b, (nv, nvt)) = uv_bounds(&std::fs::read_to_string(bl.join("002-plank.obj")).unwrap());
+    assert_eq!(nv, nvt);
+    for (k, want) in b.iter().zip([0.0, 1.0, 0.0, 1.0]) {
+        assert!((k - want).abs() < 1e-3, "{b:?}");
+    }
+    // the texture would replace the input: an error row, the input stays
+    let before = std::fs::read(d.join("002-plank.png")).unwrap();
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&d), "--target", "blender"]);
+    assert_eq!(code, 2);
+    let row = &rows(&d)[0];
+    assert!(row.contains("texture 002-plank.png would overwrite the input"), "{row}");
+    assert_eq!(std::fs::read(d.join("002-plank.png")).unwrap(), before);
+}
+
 #[test]
 fn converted_gate_fail_row() {
     let d = tmp("conv_gatefail");

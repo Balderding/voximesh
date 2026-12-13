@@ -109,6 +109,69 @@ pub fn write_obj(dir: &Path, stem: &str, m: &Mesh, triangulate: bool, header: &[
     Ok(())
 }
 
+/// The material name of a textured OBJ.
+pub const TEXTURED: &str = "textured";
+
+/// Like `write_obj`, but textured: one `vt` per vertex (`uv` of the written vertex position, 6 decimals),
+/// faces `f v/vt ...` in the same order as `write_obj`, all under one material whose .mtl has
+/// `Kd` = `kd`, `map_Kd <texture>` and the first line `# voximesh: texture nearest` (sample the
+/// texture without filtering).
+pub fn write_obj_textured(
+    dir: &Path,
+    stem: &str,
+    m: &Mesh,
+    triangulate: bool,
+    header: &[String],
+    uv: impl Fn([f64; 3]) -> [f64; 2],
+    kd: [u8; 3],
+    texture: &str,
+) -> Result<(), String> {
+    let t;
+    let m = if triangulate {
+        t = m.triangulated();
+        &t
+    } else {
+        m
+    };
+    let mut groups: BTreeMap<[u8; 3], Vec<usize>> = BTreeMap::new();
+    for (i, f) in m.faces.iter().enumerate() {
+        if f.v.len() >= 3 {
+            groups.entry(f.colour).or_default().push(i);
+        }
+    }
+    let mtl = format!(
+        "# voximesh: texture nearest\nnewmtl {TEXTURED}\nKd {:.6} {:.6} {:.6}\nmap_Kd {texture}\n\n",
+        kd[0] as f64 / 255.0,
+        kd[1] as f64 / 255.0,
+        kd[2] as f64 / 255.0
+    );
+    let mut obj = String::new();
+    for h in header {
+        obj.push_str(&format!("# {h}\n"));
+    }
+    obj.push_str(&format!("mtllib {stem}.mtl\no item_{stem}\n"));
+    for p in &m.verts {
+        obj.push_str(&format!("v {:.4} {:.4} {:.4}\n", p[0], p[1], p[2]));
+    }
+    for p in &m.verts {
+        let t = uv(*p);
+        obj.push_str(&format!("vt {:.6} {:.6}\n", t[0], t[1]));
+    }
+    obj.push_str(&format!("usemtl {TEXTURED}\n"));
+    for fs in groups.values() {
+        for &i in fs {
+            obj.push('f');
+            for &v in &m.faces[i].v {
+                obj.push_str(&format!(" {0}/{0}", v + 1));
+            }
+            obj.push('\n');
+        }
+    }
+    std::fs::write(dir.join(format!("{stem}.obj")), obj).map_err(|e| format!("{stem}.obj: {e}"))?;
+    std::fs::write(dir.join(format!("{stem}.mtl")), mtl).map_err(|e| format!("{stem}.mtl: {e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -178,6 +241,45 @@ pub mod tests {
         write_obj(&dir, "p", &m, false, &[]).unwrap();
         let obj = std::fs::read_to_string(dir.join("p.obj")).unwrap();
         assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), m.faces.len());
+    }
+
+    #[test]
+    fn textured_obj() {
+        let m = plate_mesh();
+        let dir = tmp("textured");
+        write_obj_textured(&dir, "007", &m, true, &["hi".to_string()], |p| [p[0] / 4.0, p[2]], [10, 20, 30], "007.png").unwrap();
+        let obj = std::fs::read_to_string(dir.join("007.obj")).unwrap();
+        let mtl = std::fs::read_to_string(dir.join("007.mtl")).unwrap();
+        assert_eq!(mtl, "# voximesh: texture nearest\nnewmtl textured\nKd 0.039216 0.078431 0.117647\nmap_Kd 007.png\n\n");
+        assert!(obj.starts_with("# hi\nmtllib 007.mtl\no item_007\n"));
+        let v: Vec<&str> = obj.lines().filter(|l| l.starts_with("v ")).collect();
+        let vt: Vec<&str> = obj.lines().filter(|l| l.starts_with("vt ")).collect();
+        assert_eq!(v.len(), vt.len());
+        assert_eq!(obj.lines().filter(|l| l.starts_with("usemtl ")).collect::<Vec<_>>(), ["usemtl textured"]);
+        // vt k is the uv of v k
+        for (a, b) in v.iter().zip(&vt) {
+            let p: Vec<f64> = a[2..].split(' ').map(|s| s.parse().unwrap()).collect();
+            assert_eq!(*b, format!("vt {:.6} {:.6}", p[0] / 4.0, p[2]));
+        }
+        // same faces, in the same order, as the flat OBJ
+        let flat = tmp("textured_flat");
+        write_obj(&flat, "007", &m, true, &["hi".to_string()]).unwrap();
+        let fobj = std::fs::read_to_string(flat.join("007.obj")).unwrap();
+        let ff: Vec<String> = fobj.lines().filter(|l| l.starts_with("f ")).map(|s| s.to_string()).collect();
+        let tf: Vec<String> = obj
+            .lines()
+            .filter(|l| l.starts_with("f "))
+            .map(|l| {
+                let parts: Vec<&str> = l[2..].split(' ').collect();
+                for p in &parts {
+                    let (a, b) = p.split_once('/').unwrap();
+                    assert_eq!(a, b);
+                }
+                format!("f {}", parts.iter().map(|p| p.split('/').next().unwrap()).collect::<Vec<_>>().join(" "))
+            })
+            .collect();
+        assert_eq!(ff, tf);
+        assert_eq!(fobj.lines().filter(|l| l.starts_with("v ")).collect::<Vec<_>>(), v);
     }
 
     #[test]

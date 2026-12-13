@@ -5,12 +5,14 @@ use crate::convert::{convert, uwr_mesh};
 use crate::flat::{detect, slab};
 use crate::grid::Grid;
 use crate::out_glb::write_glb;
-use crate::out_obj::{to_blender_space, to_uwr_space, uwr_header, write_obj, Target};
+use crate::out_obj::{bounds, to_blender_space, to_uwr_space, uwr_header, write_obj, write_obj_textured, Target};
+use crate::png::png_encode_rgb;
 use crate::quads::tris_to_quads;
 use crate::recipe::{self, Recipe};
 use crate::sprite::{flat_grid, Sprite};
 use crate::spritegate::{gate, ignore_scaled, ingame_reference, sprite_match, with_ignored};
 use crate::stage0;
+use crate::texture::{planar_uv, texture_of};
 use crate::vox;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -33,6 +35,8 @@ pub struct Cfg {
     pub voxels: bool,
     /// `--gate-pics` / `VOXIMESH_GATE_PICS`: folder of uwr's in-game 32x32 pictures `<id>.png`.
     pub gate_pics: Option<PathBuf>,
+    /// `--texture`: converted rows also write `<stem>.png` (the sprite's pixels) and a textured OBJ.
+    pub texture: bool,
 }
 
 /// The recipe of an input: `--recipe`; else `<recipes dir>/<stem>.recipe.json` when that file exists;
@@ -177,10 +181,23 @@ fn stage0_vox_name(stem: &str) -> String {
     format!("{stem}.stage0.vox")
 }
 
+fn texture_name(stem: &str) -> String {
+    format!("{stem}.png")
+}
+
+/// Both paths exist and are the same file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
 /// Removes the exact files this model would write, so a row that writes nothing never sits beside an old result.
-fn clear_outputs(out_dir: &Path, stem: &str, target: Target) -> Result<(), String> {
+/// The texture `<stem>.png` goes only with `--texture`, and never when it is the input itself.
+fn clear_outputs(out_dir: &Path, stem: &str, target: Target, input: &Path, texture: bool) -> Result<(), String> {
     let mut names = output_names(stem, target);
     names.push(stage0_vox_name(stem));
+    if texture && !same_file(&out_dir.join(texture_name(stem)), input) {
+        names.push(texture_name(stem));
+    }
     for n in names {
         match std::fs::remove_file(out_dir.join(&n)) {
             Ok(()) => {}
@@ -228,7 +245,7 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg
     let mut r = JobResult::new(input, "error", "");
     // stale results of an earlier run go first, whatever this run ends up writing
     if let Ok(stem) = out_stem(input, target) {
-        if let Err(e) = clear_outputs(out_dir, &stem, target) {
+        if let Err(e) = clear_outputs(out_dir, &stem, target, input, cfg.texture) {
             r.reason = e;
             return r;
         }
@@ -507,22 +524,60 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         return r;
     }
     let mut outputs: Vec<String> = Vec::new();
+    // Texture: the sprite's pixels, planar from the front (u = x / so.w, v = z / so.h in the mesh's own
+    // voxel space); the written vertices are mapped back to that space first.
+    let png_name = texture_name(&stem);
+    let texture = if cfg.texture || recipe.texture {
+        if same_file(&out_dir.join(&png_name), input) {
+            fail_stage(&mut r, format!("texture {png_name} would overwrite the input"));
+            return r;
+        }
+        Some(texture_of(&sprite, recipe.outline_dark))
+    } else {
+        None
+    };
+    let (sw, sh) = (so.w as f64, so.h as f64);
     let written: Result<(), String> = match target {
         Target::Uwr => {
             let mut header = uwr_header(&stem, &um, rep.open_edges);
             header.push(format!("converted: recipe {}, parts {}, bodies {}", r.recipe, recipe.parts.len(), c.bodies));
-            write_obj(out_dir, &stem, &um, true, &header)
+            match &texture {
+                None => write_obj(out_dir, &stem, &um, true, &header),
+                Some(t) => {
+                    header.push(format!("texture: {png_name} = sprite pixels, planar from the front, nearest"));
+                    let s = 32.0 / sh;
+                    let uv = |p: [f64; 3]| planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh);
+                    write_obj_textured(out_dir, &stem, &um, true, &header, uv, t.average, &png_name)
+                }
+            }
         }
         Target::Blender => {
             let m = to_blender_space(&out_mesh);
-            write_obj(out_dir, &stem, &m, false, &[]).and_then(|_| write_glb(&out_dir.join(format!("{stem}.glb")), &m))
+            let obj = match &texture {
+                None => write_obj(out_dir, &stem, &m, false, &[]),
+                Some(t) => {
+                    // to_blender_space moved x by -cx and z by -lo_z
+                    let (lo, hi) = bounds(&out_mesh);
+                    let (cx, lz) = ((lo[0] + hi[0]) / 2.0, lo[2]);
+                    let uv = |p: [f64; 3]| planar_uv([p[0] + cx, 0.0, p[2] + lz], sw, sh);
+                    write_obj_textured(out_dir, &stem, &m, false, &[], uv, t.average, &png_name)
+                }
+            };
+            obj.and_then(|_| write_glb(&out_dir.join(format!("{stem}.glb")), &m))
         }
     };
+    let written = written.and_then(|_| match &texture {
+        None => Ok(()),
+        Some(t) => std::fs::write(out_dir.join(&png_name), png_encode_rgb(t.w, t.h, &t.px)).map_err(|e| format!("{png_name}: {e}")),
+    });
     if let Err(e) = written {
         fail_stage(&mut r, format!("write failed: {e}"));
         return r;
     }
     outputs.extend(output_names(&stem, target));
+    if texture.is_some() {
+        outputs.push(png_name);
+    }
     if cfg.voxels {
         let name = stage0_vox_name(&stem);
         let w = stage0::to_vox(&so, &sprite).and_then(|v| vox::write(&out_dir.join(&name), &v));

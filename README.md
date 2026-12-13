@@ -61,8 +61,8 @@ Tests that need real model files read the folder in `VOXIMESH_TEST_DATA` (it hol
 
 ## Command line
 
-- `voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels]`
-- `voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels]`
+- `voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels] [--texture]`
+- `voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels] [--texture]`
   (default jobs min(16, cores), at most 18). A folder collects `*.vox` and `*.png`, sorted by lower-case name; an
   item id present as both is a duplicate error row. `--recipe` goes with one input only (with `--batch` it is a
   usage error, exit 1); use `--recipes <dir>` for a batch.
@@ -74,6 +74,16 @@ Tests that need real model files read the folder in `VOXIMESH_TEST_DATA` (it hol
   A closed output pipe (`| head`) ends the print quietly.
 - `--voxels`: converted rows also write `<name>.stage0.vox`, the stage 0 voxels (every voxel in the exact colour
   of the sprite pixel in front of it), for looking at in a voxel editor.
+- `--texture` (or the recipe key `"texture": true`): converted rows also write `<name>.png`, the sprite's own
+  pixels as a texture, and the OBJ gets one `vt` per vertex and a single material `textured` whose .mtl has
+  `map_Kd <name>.png` (Kd = the mean body colour) and the first line `# voximesh: texture nearest` (sample it
+  without filtering so the pixels stay crisp). UVs are a planar projection from the sprite camera: u = x / w,
+  v = 1 - y / h in sprite pixels, so the front shows the picture 1:1; sides streak the edge pixels along the
+  depth and the back shows the front mirrored. In the texture, outline pixels (pure black, or the dark border
+  with `outline_dark`) and transparent pixels take the nearest body colour, so the outline does not streak black
+  down the sides. The Blender `.glb` stays untextured. Slab rows (no recipe) are not textured. Without the
+  option every output is byte-identical to before. A stale `<name>.png` is removed only by a `--texture` run, and
+  a row whose texture would overwrite its own input is an error.
 - `--gate-pics <dir>` (or the env var `VOXIMESH_GATE_PICS`; the flag wins): folder of uwr's in-game 32x32 item
   pictures `<id>.png`. For an input whose name starts with a 3-digit id `NNN`, when `<dir>/NNN.png` exists and is
   32x32, the sprite gate (and the budget ladder) scores against that picture with the same rules (opaque black
@@ -132,6 +142,7 @@ Top-level keys (all but `voximesh_recipe` and `parts` are optional; an unknown k
 | `floor_deg` | 58 | for `separate`: the tilt in degrees (1 to 89) of the floor the bodies are rested on |
 | `smooth` | true | `true`: parts are built from smoothed outlines (pixel stair steps become straight lines and curves, real corners stay, every pixel keeps its majority; a picture made of k x k blocks is smoothed in blocks, like its 1x picture scaled by k; borders between two parts are smoothed the same way); `false`: parts are built from the pixel squares exactly |
 | `parts` | required | list of parts, not empty |
+| `texture` | false | true: write the sprite's pixels as a texture, as `--texture` (either one turns it on) |
 | `outline_dark` | 0 | 0 to 255. 0: only pure black pixels can be outline (the black network). Above 0: pixels with max(r, g, b) <= N that are 8-connected through such pixels to a transparent pixel or the picture edge are the outline (for pixel art whose outline is dark but not black); they are dropped with `outline: drop`, kept as body with `keep`, and either way the sprite gate ignores them like black pixels and part colours leave them out |
 | `merge` | 0 | 0 to 765. Above 0: neighbouring regions whose colours are within N (the colour gate's distance, \|dr\| + \|dg\| + \|db\|) join one region. Regions anchor largest first and take neighbours within N of the anchor's own colour (no chaining away from it); then specks (regions under w x h / 512 px, 32 px on a 128 px picture) join the neighbour of the nearest colour. A merged region has its anchor's colour (what `colours` matches); numbering stays by first pixel |
 | `drop` | `[]` | region numbers left out of the model (for example a stray 1-px spark); the gates treat their pixels like black ones, and no voxel covers them (smooth outlines included). A region may not be both dropped and named in a part's `regions`; parts that pick by `colours` or `rest` skip dropped regions |
@@ -177,7 +188,7 @@ Every run writes `report.json` and `report.txt` into the output folder (one row 
 | `recipe` | file name of the recipe used, empty without one |
 | `tries` | budgets tried: 1 normally; a converted uwr row on `--budget low` climbs a ladder (see below) and reports how many steps it took; report.txt adds `tries N` when more than 1 |
 | `gate_ref` | what the sprite gate scored against: `original` (the input sprite) or `in-game` (the `--gate-pics` picture); empty for rows without a gate. With `in-game`, `silhouette` and `colour` are the in-game scores and the row also has `silhouette_original` and `colour_original`; report.txt adds ` ref in-game` |
-| `outputs` | files written (NNN.obj, NNN.mtl, `.glb` for the Blender target, `.stage0.vox` with `--voxels`) |
+| `outputs` | files written (NNN.obj, NNN.mtl, `.glb` for the Blender target, `.stage0.vox` with `--voxels`, the texture `.png` with `--texture`) |
 
 The gates below (closed and manifold, triangle cap, pieces, resting and contact, sprite match) apply to the uwr
 target only: Blender rows, converted ones included, skip the pieces, resting/contact and sprite gates; they still
