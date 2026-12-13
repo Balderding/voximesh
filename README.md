@@ -11,7 +11,7 @@ shape the voxels *mean*, not their stair steps.
 ## Download and run
 
 Download `voximesh-<version>-windows-x64.zip` from the Releases page of this repository, unzip it anywhere and
-run it from a command prompt in that folder (`voximesh.exe` with no arguments prints the usage):
+run it from a command prompt in that folder (`voximesh.exe --help` prints the usage, `voximesh.exe --version` the version):
 
 ```
 voximesh.exe --regions sprite.png
@@ -170,6 +170,8 @@ Every run writes `report.json` and `report.txt` into the output folder (one row 
 The gates below (closed and manifold, triangle cap, pieces, resting and contact, sprite match) apply to the uwr
 target only; Blender rows still report `silhouette` and `colour` but are not failed by them.
 
+Without `--gate-pics` the sprite gate is a stand-in scored against the original sprite; uwr's own gate uses its 32 px in-game pictures, so pass `--gate-pics` for the same check.
+
 The uwr gate: closed, manifold, at most 4096 triangles, one piece per body. A converted row must also match its
 sprite (silhouette at least 0.95, colour at most 90; pure black pixels of the sprite are ignored, they are the
 outline) and, for `separate`, every body must rest on the floor without touching another. Several failures are
@@ -183,6 +185,7 @@ step capped at 4096, which is the last try). The first budget whose mesh passes 
 resting and sprite gates is written. If none passes, the 4096 result is written and the row is `gate-fail` with that
 result's reason. Numeric budgets and `high` try once, and Blender rows are unchanged. Only the chosen try's files are
 written.
+
 ### Output spaces
 
 - **uwr** (`--target uwr`): files `NNN.obj` + `NNN.mtl` (NNN = the item id: the leading digits of the file

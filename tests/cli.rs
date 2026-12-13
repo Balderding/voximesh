@@ -896,3 +896,36 @@ fn gate_pics_bad_picture_warns_and_falls_back() {
     assert!(r.contains("\"warnings\": [\"gate-pics: 007.png not 32x32\"]"), "{r}");
     assert_eq!(json_field(&r, "gate_ref"), "original", "{r}");
 }
+
+fn run_stdout(arg: &str) -> (i32, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_voximesh"))
+        .arg(arg)
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    (
+        o.status.code().unwrap(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn help_prints_usage_to_stdout_and_exits_0() {
+    for flag in ["--help", "-h"] {
+        let (code, out, err) = run_stdout(flag);
+        assert_eq!(code, 0, "{flag}: {err}");
+        assert!(out.starts_with("usage: voximesh"), "{flag}: {out}");
+        assert!(err.is_empty(), "{flag}: {err}");
+    }
+}
+
+#[test]
+fn version_prints_name_and_version_and_exits_0() {
+    for flag in ["--version", "-V"] {
+        let (code, out, err) = run_stdout(flag);
+        assert_eq!(code, 0, "{flag}: {err}");
+        assert_eq!(out.trim_end(), concat!("voximesh ", env!("CARGO_PKG_VERSION")), "{flag}");
+        assert!(err.is_empty(), "{flag}: {err}");
+    }
+}

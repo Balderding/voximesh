@@ -17,8 +17,10 @@ Plan 2: sprite to mesh.
   pieces, for resting on the floor; silhouette and colour appear in the report.
 - Blender target writes quad-dominant OBJ for converted meshes.
 - Hand-written recipes for the eight-item uwr test set (`recipes/uwr/`).
+- Budget ladder: a converted uwr row on `--budget low` tries the low budget, then 2x, 4x, ... up to 4096 and writes the first mesh that passes the gates (`tries` in the report).
+- `--gate-pics <dir>` (or `VOXIMESH_GATE_PICS`): score the sprite gate against uwr's in-game 32 px pictures. The report row gets `gate_ref` (`original` or `in-game`) and, for in-game, the original scores as `silhouette_original` and `colour_original`.
+- `--help` / `-h` print the usage to stdout and exit 0; `--version` / `-V` print `voximesh <version>`.
 - Plan 3 (in progress): smooth part outlines.
-- Plan 3 (in progress): the low-budget ladder.
 
 ## 0.1.0
 

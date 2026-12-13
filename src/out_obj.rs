@@ -227,7 +227,7 @@ pub mod tests {
         let m = plate_mesh();
         let h = uwr_header("003", &m, 0);
         assert_eq!(h.len(), 5);
-        assert_eq!(h[0], "UW item 003: world model (voximesh 0.1.0), flat colours c_RRGGBB = sprite palette");
+        assert_eq!(h[0], concat!("UW item 003: world model (voximesh ", env!("CARGO_PKG_VERSION"), "), flat colours c_RRGGBB = sprite palette"));
         assert!(h[3].starts_with("full 3D model; open edges 0, triangles "));
         assert!(h[4].starts_with("bounds: x 0.00..4.00  y 0.00..1.00  z 0.00..1.00"));
     }
