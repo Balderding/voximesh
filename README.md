@@ -66,8 +66,12 @@ Tests that need real model files read the folder in `VOXIMESH_TEST_DATA` (it hol
   (default jobs min(16, cores), at most 18). A folder collects `*.vox` and `*.png`, sorted by lower-case name; an
   item id present as both is a duplicate error row. `--recipe` goes with one input only (with `--batch` it is a
   usage error, exit 1); use `--recipes <dir>` for a batch.
-- `voximesh --regions <sprite.png|in.vox> [--outline drop|keep]` prints the region map of a sprite (see
-  Recipes) to stdout and exits 0; an unreadable input exits 1 with the reason.
+- `voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] [--merge N]` prints the region
+  map of a sprite (see Recipes) to stdout and exits 0; an unreadable input exits 1 with the reason. `--outline-dark`
+  and `--merge` work like the recipe keys of the same name (`outline_dark`, `merge`), so the map shows the region
+  numbers a recipe with them sees. A picture larger than 32 px per side prints a compact map: one cell per b x b
+  pixels (b = ceil(longest side / 32)) showing the most common region of the cell, then the full region list.
+  A closed output pipe (`| head`) ends the print quietly.
 - `--voxels`: converted rows also write `<name>.stage0.vox`, the stage 0 voxels (every voxel in the exact colour
   of the sprite pixel in front of it), for looking at in a voxel editor.
 - `--gate-pics <dir>` (or the env var `VOXIMESH_GATE_PICS`; the flag wins): folder of uwr's in-game 32x32 item
@@ -123,17 +127,19 @@ Top-level keys (all but `voximesh_recipe` and `parts` are optional; an unknown k
 | `scale` | 4 | voxels per sprite pixel, whole number 1 to 8 |
 | `outline` | `drop` | `drop`: black outline pixels are not part of the body; `keep`: they are body pixels |
 | `pieces` | `one` | `one`: the parts must form one connected body; `separate`: items drawn as separate bits (each connected piece of the sprite is its own body, and every body rests on the floor) |
-| `colour` | `part` | `part`: one flat colour per part; `gradient`: a 16-step gradient of the part's own tones |
+| `colour` | `part` | `part`: one flat colour per part, the part's representative tone (of the part's own colours, the one closest in sum to the part's mean colour in each 8 x 8 cell block of the sprite gate, so shading does not pull it to the darkest tone; black and dark-outline pixels left out); `gradient`: a 16-step gradient of the part's own tones |
 | `band` | 0.5 | how far the smooth surface may move from the voxel surface, in sprite pixels (above 0 up to 0.5); smaller stays closer to the voxels |
 | `floor_deg` | 58 | for `separate`: the tilt in degrees (1 to 89) of the floor the bodies are rested on |
 | `smooth` | true | `true`: parts are built from smoothed outlines (pixel stair steps become straight lines and curves, real corners stay, every pixel keeps its majority; a picture made of k x k blocks is smoothed in blocks, like its 1x picture scaled by k; borders between two parts are smoothed the same way); `false`: parts are built from the pixel squares exactly |
 | `parts` | required | list of parts, not empty |
+| `outline_dark` | 0 | 0 to 255. 0: only pure black pixels can be outline (the black network). Above 0: pixels with max(r, g, b) <= N that are 8-connected through such pixels to a transparent pixel or the picture edge are the outline (for pixel art whose outline is dark but not black); they are dropped with `outline: drop`, kept as body with `keep`, and either way the sprite gate ignores them like black pixels and part colours leave them out |
+| `merge` | 0 | 0 to 765. Above 0: neighbouring regions whose colours are within N (the colour gate's distance, \|dr\| + \|dg\| + \|db\|) join one region. Regions anchor largest first and take neighbours within N of the anchor's own colour (no chaining away from it); then specks (regions under w x h / 512 px, 32 px on a 128 px picture) join the neighbour of the nearest colour. A merged region has its anchor's colour (what `colours` matches); numbering stays by first pixel |
 | `drop` | `[]` | region numbers left out of the model (for example a stray 1-px spark); the gates treat their pixels like black ones, and no voxel covers them (smooth outlines included). A region may not be both dropped and named in a part's `regions`; parts that pick by `colours` or `rest` skip dropped regions |
 
 A part has `name`, a `recipe` (shape) with its numbers, and chooses its pixels with `regions` (region numbers),
 `colours` (6-digit hex colours), or neither (`rest`: true, at most one part, takes every region nobody else
-claimed). Optional `shift` (-16 to 16) moves the part's middle plane in depth. All lengths are in sprite pixels,
-above 0 and up to 32.
+claimed). Optional `shift` (-64 to 64) moves the part's middle plane in depth. All lengths are in sprite pixels,
+above 0 and up to 128.
 
 | `recipe` | numbers | what they mean |
 | --- | --- | --- |
@@ -230,6 +236,14 @@ and the plank, and 4 for the pile of bones. Two runs give identical reports and 
 gives 8 ok. Outlines lose their pixel stair steps and no piece floats, but the box still reads as a rounded block,
 the popcorn kernels are small squares, and stair steps remained where two parts meet (the shield's wood; smoothed
 since, see the changelog). Scored against uwr's in-game pictures (`--gate-pics`) 4 of the 8 pass.
+
+128 px pictures (`recipes/uwr128/`, the same part plans with lengths x8 of the 16 px ones, `scale` 1, `merge` 50
+and an `outline_dark` matched to each picture's outline colour): 7 of 8 ok on one batch at the default budget
+(1228 to 4096 triangles, silhouette 0.950 to 1.000 and colour 19 to 60 against the 128 px input). The pile of
+bones fails at silhouette 0.939: the gate samples one pixel per 4 x 4 block, and along its thin bones many blocks
+sample a body pixel while they are mostly dropped outline (with the outline kept, the narrow gaps fail instead).
+Two runs give identical reports and OBJ bytes. Shapes read well (round kernels, bones, scroll, box), but the
+shield, plank and sword outlines keep stair steps where the art itself steps by 2 px or more.
 
 ## Pictures
 

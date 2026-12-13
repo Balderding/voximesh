@@ -1,0 +1,10 @@
+{
+  "voximesh_recipe": 1,
+  "item": "scroll, 128 px picture (rolled along its long axis; ribbon and rolled ends stay regions of the roll)",
+  "scale": 1,
+  "outline_dark": 41,
+  "merge": 50,
+  "parts": [
+    {"name": "roll", "rest": true, "recipe": "roll", "axis": "auto"}
+  ]
+}

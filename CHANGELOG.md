@@ -9,6 +9,19 @@
   columns near the border follow it, so the border loses its pixel stair steps like an outer outline (every column
   still has exactly one part). Also fixed: an outline with exactly one kept corner (a right triangle) was never
   smoothed and fell back to chamfered pixel steps.
+- Dark outlines: recipe key `outline_dark` (and `--outline-dark` for `--regions`). Pixels with max(r, g, b) <= N
+  that are 8-connected through such pixels to the background are the outline: dropped with `outline: drop`,
+  ignored by the sprite gate like black, left out of part colours. Default 0 keeps the old pure-black rule.
+- Region merge: recipe key `merge` (and `--merge` for `--regions`). Neighbouring regions within a colour distance
+  join one region (anchored on the largest regions, no chaining), and specks under w x h / 512 px join their
+  nearest-colour neighbour, so a 128 px picture gives a short map. Default 0 is unchanged.
+- `--regions` prints a compact map for pictures over 32 px per side, and a closed stdout pipe ends it quietly
+  (it used to panic with "failed printing to stdout").
+- Flat part colour (`colour: part`): the part's representative tone, the part colour closest to its mean colour
+  in each sprite-gate block, instead of the most common colour (shading pulled parts to their darkest tone). On
+  the 16 px and 32 px test sets the colour scores stay equal or improve (32 px shield 31 -> 12, bones 76 -> 36).
+- Lengths may be up to 128 sprite pixels and `shift` up to 64 (for 128 px pictures).
+- `recipes/uwr128/`: recipes for 128 px pictures of the eight test items.
 
 ## 0.2.0 (2026-12-13)
 

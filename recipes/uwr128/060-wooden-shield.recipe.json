@@ -1,0 +1,11 @@
+{
+  "voximesh_recipe": 1,
+  "item": "wooden shield, 128 px picture (domed boards, metal rim band)",
+  "scale": 1,
+  "outline_dark": 18,
+  "merge": 50,
+  "parts": [
+    {"name": "band", "colours": ["808099", "4f4f67", "3c3c4d", "7e7e98", "56566e", "9393b0", "7e7e97", "9292ae", "4b4b63"], "recipe": "rim", "width": 8, "rim": 8, "inner": 8},
+    {"name": "boards", "rest": true, "recipe": "dome", "centre": 24, "rim": 6}
+  ]
+}
