@@ -627,17 +627,35 @@ fn part_info(s: &Sprite, px_part: &[u16], dark_line: &[bool], pi1: u16, name: &s
             tones.push((c, px as f64 + 0.5, (h - py) as f64 - 0.5));
         }
     }
+    // The flat part colour is the part's representative tone: of the part's own colours (black and
+    // dark-outline pixels left out), the one with the smallest sum of colour distances to the part's
+    // mean colour in each gate block (8 x 8 cells of the 32-row picture, h / 4 sprite pixels; ties: the
+    // lower colour). Shading averages out within a block and every block counts once, so a part
+    // shaded with many dark pixels is not pulled toward its darkest (often most common) tone.
     let colour = if bridge {
         [0, 0, 0]
     } else {
-        let mut best: Option<([u8; 3], usize)> = None;
-        for (&c, &n) in &count {
-            let better = match best {
-                None => true,
-                Some((b, bn)) => n > bn || (n == bn && (luma(c), c) < (luma(b), b)),
-            };
-            if better {
-                best = Some((c, n));
+        // mean colour of the part in each gate block (8 x 8 cells of the 32-row picture = h / 4 px)
+        let bs = (h / 4).max(1);
+        let (bw, bh) = (w.div_ceil(bs), h.div_ceil(bs));
+        let mut sums = vec![([0.0f64; 3], 0usize); bw * bh];
+        for &(c, u, v) in &tones {
+            if c == [0, 0, 0] {
+                continue;
+            }
+            let (px, py) = (u as usize, h - 1 - v as usize);
+            let s = &mut sums[px / bs + (py / bs) * bw];
+            for k in 0..3 {
+                s.0[k] += c[k] as f64;
+            }
+            s.1 += 1;
+        }
+        let means: Vec<[f64; 3]> = sums.iter().filter(|s| s.1 > 0).map(|s| s.0.map(|x| x / s.1 as f64)).collect();
+        let mut best: Option<([u8; 3], f64)> = None;
+        for c in count.keys() {
+            let d: f64 = means.iter().map(|m| (0..3).map(|k| (c[k] as f64 - m[k]).abs()).sum::<f64>()).sum();
+            if best.is_none_or(|b| d < b.1) {
+                best = Some((*c, d));
             }
         }
         best.map(|b| b.0).unwrap_or([0, 0, 0])
@@ -1041,6 +1059,7 @@ mod tests {
                     'a' => [100, 0, 0, 255],
                     'c' => [200, 0, 0, 255],
                     'd' => [30, 20, 10, 255],
+                    'm' => [150, 0, 0, 255],
                     o => panic!("bad char {o}"),
                 });
             }
@@ -1307,6 +1326,18 @@ mod tests {
         assert_eq!(so.px_part.iter().filter(|&&p| p != 0).count(), 30);
         assert_eq!(so.ignore.iter().filter(|&&i| i).count(), 18);
         assert_eq!(so.parts[0].colour, [255, 0, 0]);
+    }
+
+    #[test]
+    fn part_colour_is_the_middle_tone() {
+        // shading: the darkest tone is the most common, but the part reads as its middle tone
+        let s = sp(&["aaaammmcc"]);
+        let so = build(&s, &rc(1, "", &rest(r#""slab","thickness":1"#))).unwrap();
+        assert_eq!(so.parts[0].colour, [150, 0, 0]);
+        // pure black pixels of a part are not a tone
+        let s = sp(&["kkkkkacc"]);
+        let so = build(&s, &rc(1, r#","outline":"keep""#, &rest(r#""slab","thickness":1"#))).unwrap();
+        assert_eq!(so.parts[0].colour, [200, 0, 0]);
     }
 
     #[test]
