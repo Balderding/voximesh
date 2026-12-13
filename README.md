@@ -126,7 +126,7 @@ Top-level keys (all but `voximesh_recipe` and `parts` are optional; an unknown k
 | `colour` | `part` | `part`: one flat colour per part; `gradient`: a 16-step gradient of the part's own tones |
 | `band` | 0.5 | how far the smooth surface may move from the voxel surface, in sprite pixels (above 0 up to 0.5); smaller stays closer to the voxels |
 | `floor_deg` | 58 | for `separate`: the tilt in degrees (1 to 89) of the floor the bodies are rested on |
-| `smooth` | true | `true`: parts are built from smoothed outlines (pixel stair steps become straight lines and curves, real corners stay, every pixel keeps its majority; a picture made of k x k blocks is smoothed in blocks, like its 1x picture scaled by k); `false`: parts are built from the pixel squares exactly |
+| `smooth` | true | `true`: parts are built from smoothed outlines (pixel stair steps become straight lines and curves, real corners stay, every pixel keeps its majority; a picture made of k x k blocks is smoothed in blocks, like its 1x picture scaled by k; borders between two parts are smoothed the same way); `false`: parts are built from the pixel squares exactly |
 | `parts` | required | list of parts, not empty |
 | `drop` | `[]` | region numbers left out of the model (for example a stray 1-px spark); the gates treat their pixels like black ones, and no voxel covers them (smooth outlines included). A region may not be both dropped and named in a part's `regions`; parts that pick by `colours` or `rest` skip dropped regions |
 
@@ -228,8 +228,8 @@ gate-fail, with no recipe changes: 48 to 272 triangles, silhouette 0.952 to 1.00
 budget ladder needed 1 try for the box and the scroll, 2 for the shortsword, shield and campfire, 3 for the popcorn
 and the plank, and 4 for the pile of bones. Two runs give identical reports and OBJ bytes, and `--target blender`
 gives 8 ok. Outlines lose their pixel stair steps and no piece floats, but the box still reads as a rounded block,
-the popcorn kernels are small squares, and stair steps remain where two parts meet (the shield's wood). Scored
-against uwr's in-game pictures (`--gate-pics`) 4 of the 8 pass.
+the popcorn kernels are small squares, and stair steps remained where two parts meet (the shield's wood; smoothed
+since, see the changelog). Scored against uwr's in-game pictures (`--gate-pics`) 4 of the 8 pass.
 
 ## Pictures
 

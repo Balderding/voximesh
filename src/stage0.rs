@@ -319,6 +319,13 @@ fn pixel_dist(w: usize, h: usize, i: usize, u: f64, v: f64) -> f64 {
 /// column (`u32::MAX` = empty). The unions also keep the sprite gate's picture cells (32 rows over
 /// the sprite, black pixels not scored) on the right side of half. A dropped pixel counts as
 /// background for the unions, and its own columns always stay empty.
+///
+/// Inner borders: where two parts of a body meet, each part's own mask in that body is smoothed
+/// too (same cells), and a column near the border goes to the one part whose smoothed outline
+/// holds it (its nearest pixel of that part gives the colour). Where none does (the
+/// part outlines differ slightly), it keeps the part of the pixel under it; on a shared outline
+/// the part holding the point strictly wins, else the lower part. So the border is
+/// smooth like an outer outline, and every column still has exactly one owner.
 #[allow(clippy::too_many_arguments)]
 fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], lab: &[u32], nb: usize, scale: usize, n_recipe: usize, k: usize) -> Vec<u32> {
     let (w, h) = (s.w, s.h);
@@ -331,17 +338,41 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], lab: &[u32], nb:
             smooth_loops_k(&m, w, h, Some(&cells), k).0
         })
         .collect();
-    let nearest = |b: u32, i: usize, u: f64, v: f64| -> Option<usize> {
+    // smoothed outline of each part within each body that holds more than one part
+    let mut body_parts: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); nb];
+    for (i, &l) in lab.iter().enumerate() {
+        if l != 0 {
+            body_parts[l as usize - 1].insert(px_part[i]);
+        }
+    }
+    let mut part_loops: BTreeMap<(u32, u16), Vec<Loop>> = BTreeMap::new();
+    for (bi, ps) in body_parts.iter().enumerate() {
+        if ps.len() < 2 {
+            continue;
+        }
+        let b = bi as u32 + 1;
+        for &p in ps {
+            let m: Vec<bool> = (0..w * h).map(|i| lab[i] == b && px_part[i] == p).collect();
+            part_loops.insert((b, p), smooth_loops_k(&m, w, h, Some(&cells), k).0);
+        }
+    }
+    // a part outline stays within half a block of its pixels
+    let reach = k as i64;
+    let nearest = |b: u32, i: usize, u: f64, v: f64, part: Option<u16>| -> Option<usize> {
         let (px, py) = ((i % w) as i64, (i / w) as i64);
         let mut best: Option<(bool, f64, u16, usize)> = None;
-        for dy in -2..=2i64 {
-            for dx in -2..=2i64 {
+        let r = 2.max(reach + 1);
+        for dy in -r..=r {
+            for dx in -r..=r {
                 let (x, y) = (px + dx, py + dy);
                 if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
                     continue;
                 }
                 let j = x as usize + y as usize * w;
-                if lab[j] != b {
+                if lab[j] != b || part.is_some_and(|p| px_part[j] != p) {
+                    continue;
+                }
+                if part.is_none() && (dx.abs() > 2 || dy.abs() > 2) {
                     continue;
                 }
                 // a bridge pixel (black) only when no recipe part pixel is near
@@ -355,6 +386,33 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], lab: &[u32], nb:
         }
         best.map(|b| b.3)
     };
+    // the one part of body b whose own smoothed outline holds (u, v), when parts meet near pixel i
+    let claim = |b: u32, i: usize, u: f64, v: f64| -> Option<u16> {
+        if body_parts[b as usize - 1].len() < 2 {
+            return None;
+        }
+        let (px, py) = ((i % w) as i64, (i / w) as i64);
+        let mut near: BTreeSet<u16> = BTreeSet::new();
+        for y in (py - reach).max(0)..=(py + reach).min(h as i64 - 1) {
+            for x in (px - reach).max(0)..=(px + reach).min(w as i64 - 1) {
+                let j = x as usize + y as usize * w;
+                if lab[j] == b {
+                    near.insert(px_part[j]);
+                }
+            }
+        }
+        if near.len() < 2 {
+            return None;
+        }
+        let hit: Vec<u16> = near.into_iter().filter(|&p| inside(&part_loops[&(b, p)], u, v)).collect();
+        if hit.len() < 2 {
+            return hit.first().copied();
+        }
+        // on a shared outline (or where outlines overlap): the part that holds the point
+        // strictly, else the lower part, so a shared line is not split pixel by pixel
+        let strict: Vec<u16> = hit.iter().copied().filter(|&p| edge_dist(&part_loops[&(b, p)], u, v) > 1e-9).collect();
+        Some(if strict.len() == 1 { strict[0] } else { hit[0] })
+    };
     let mut col_px = vec![u32::MAX; cw * ch];
     for z in 0..ch {
         for x in 0..cw {
@@ -364,14 +422,20 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], lab: &[u32], nb:
                 continue;
             }
             let c = lab[i];
-            if c != 0 && inside(&unions[c as usize - 1], u, v) {
-                col_px[x + cw * z] = i as u32;
+            let b = if c != 0 && inside(&unions[c as usize - 1], u, v) {
+                c
+            } else if let Some(b) = (1..=nb as u32).find(|&b| b != c && inside(&unions[b as usize - 1], u, v)) {
+                b
+            } else {
                 continue;
-            }
-            if let Some(b) = (1..=nb as u32).find(|&b| b != c && inside(&unions[b as usize - 1], u, v)) {
-                if let Some(j) = nearest(b, i, u, v) {
-                    col_px[x + cw * z] = j as u32;
-                }
+            };
+            let base = if b == c { Some(i) } else { nearest(b, i, u, v, None) };
+            let own = match (claim(b, i, u, v), base) {
+                (Some(p), Some(j)) if px_part[j] != p => nearest(b, i, u, v, Some(p)).or(base),
+                _ => base,
+            };
+            if let Some(j) = own {
+                col_px[x + cw * z] = j as u32;
             }
         }
     }
@@ -1497,6 +1561,38 @@ mod tests {
             assert_eq!((a.w, a.h), (b.w, b.h));
             assert!(footprint(&a) == footprint(&b), "{name}: the 2x front differs from the 1x front");
             checks(&b, &s2, &r2);
+        }
+    }
+
+    #[test]
+    fn inner_border_is_smooth() {
+        // a 28 x 28 square split along its 45-degree diagonal into parts r (upper right) and g,
+        // on a 32-row sprite (the gate cells are the pixels)
+        let rows: Vec<String> = (0..32)
+            .map(|y| (0..32).map(|x| if !(2..30).contains(&x) || !(2..30).contains(&y) { '.' } else if x > y { 'r' } else { 'g' }).collect())
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
+        let s = sp(&refs);
+        let parts = r#"{"name":"r","colours":["ff0000"],"recipe":"slab","thickness":2},
+                       {"name":"g","colours":["00ff00"],"recipe":"dome","centre":2,"rim":1}"#;
+        let r = rc(4, "", parts);
+        let so = build(&s, &r).unwrap();
+        checks(&so, &s, &r);
+        assert_eq!(components(&so), 1);
+        // every column of the square holds exactly one part (no gap, no overlap)
+        for z in 2 * 4..30 * 4 {
+            for x in 2 * 4..30 * 4 {
+                let ks: BTreeSet<u16> = (0..so.d).map(|y| so.part[x + so.w * (y + so.d * z)]).filter(|&k| k != 0).collect();
+                assert_eq!(ks.len(), 1, "column {x},{z}: parts {ks:?}");
+            }
+        }
+        // the border is a straight line: the first r column steps by exactly 1 per voxel row
+        // (pixel squares would step by 4 every 4 rows); rows away from the square's corners
+        let first_r = |z: usize| (0..so.w).find(|&x| col(&so, x, z).1 == 1).expect("row has r");
+        let xs: Vec<usize> = (24..104).map(first_r).collect();
+        for i in 1..xs.len() {
+            let d = xs[i - 1] as i64 - xs[i] as i64;
+            assert_eq!(d.abs(), 1, "border jumps by {d} at voxel row {}: {xs:?}", i + 24);
         }
     }
 

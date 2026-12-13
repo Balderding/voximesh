@@ -253,10 +253,14 @@ fn build_loop(pl: &Plan, levels: &[u8]) -> Loop {
             let cj = c_of(j);
             let a_j = if cj == 0.0 { v[j] } else { towards(j, (j + n - 1) % n, cj) };
             let mut q = vec![b_i];
+            // edges i..j; with a single pinned vertex j == i and the stretch goes all the way round
             let mut k = i;
-            while k != j {
+            loop {
                 q.push(mid(k));
                 k = (k + 1) % n;
+                if k == j {
+                    break;
+                }
             }
             q.push(a_j);
             for _ in 0..2 {
@@ -590,6 +594,32 @@ mod tests {
 
     fn up2(m: &[bool], w: usize, h: usize) -> Vec<bool> {
         (0..4 * w * h).map(|i| m[(i % (2 * w)) / 2 + ((i / (2 * w)) / 2) * w]).collect()
+    }
+
+    #[test]
+    fn one_corner_loop_smooths() {
+        // a right triangle has one kept corner; its 45-degree stair side must still become the
+        // line u + v = 32.5 (a loop with a single pinned vertex used to lose its smooth stretch)
+        let (w, h) = (32, 32);
+        let px: Vec<(usize, usize)> = (2..30).flat_map(|y| (2..30).map(move |x| (x, y))).filter(|&(x, y)| x > y).collect();
+        let m = mask_of(w, h, &px);
+        let loops = smooth_loops(&m, w, h);
+        let (lo, hi) = majority(&loops, &m, w, h);
+        assert!(lo > 0.5 && hi <= 0.5, "on-mask min {lo}, off-mask max {hi}");
+        // collinear points are dropped: sample along every segment
+        let (lp, mut checked) = (&loops[0], 0);
+        for i in 0..lp.len() {
+            let (a, b) = (lp[i], lp[(i + 1) % lp.len()]);
+            for s in 0..=16 {
+                let f = s as f64 / 16.0;
+                let (u, v) = (a.0 + f * (b.0 - a.0), a.1 + f * (b.1 - a.1));
+                if (6.0..26.0).contains(&u) && (u + v - 32.5).abs() < 1.0 {
+                    assert!((u + v - 32.5).abs() < 0.1, "({u}, {v}) is off the stair line");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 10, "only {checked} points on the stair side: {:?}", loops[0]);
     }
 
     #[test]

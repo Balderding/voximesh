@@ -5,6 +5,10 @@
 - Smooth outlines on block-upscaled pictures: a picture made of aligned k x k blocks (k >= 2, at least 8 px
   left per side at 1x) is smoothed in blocks, so a 2x upscale gives exactly the 1x outline scaled by 2 instead of
   keeping every 2-px stair step as a corner. The front check then accepts a pixel when its block holds the majority.
+- Smooth inner borders: where two parts of a body meet, each part's outline in that body is smoothed too and the
+  columns near the border follow it, so the border loses its pixel stair steps like an outer outline (every column
+  still has exactly one part). Also fixed: an outline with exactly one kept corner (a right triangle) was never
+  smoothed and fell back to chamfered pixel steps.
 
 ## 0.2.0 (2026-12-13)
 
