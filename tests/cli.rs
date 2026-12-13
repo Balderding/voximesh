@@ -1066,3 +1066,12 @@ fn drop_on_a_sprite_that_does_not_scale_warns() {
     assert_eq!(json_field(r, "silhouette_original"), "1.000", "{r}");
     assert!(json_field(r, "silhouette").parse::<f64>().unwrap() < 0.95, "{r}");
 }
+
+#[test]
+fn recipes_missing_folder_is_usage_error() {
+    let d = square_dir("rc_nodir");
+    let nope = d.join("no-such-recipes");
+    let (code, e) = run(&[&s(&d.join("007-sq.png")), "-o", &s(&d.join("out")), "--recipes", &s(&nope)]);
+    assert_eq!(code, 1, "{e}");
+    assert!(e.contains("no-such-recipes"), "{e}");
+}

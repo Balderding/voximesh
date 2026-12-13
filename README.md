@@ -3,10 +3,10 @@
 Turn voxel models (MagicaVoxel `.vox`) and small pixel-art sprites into clean polygon meshes that follow the
 shape the voxels *mean*, not their stair steps.
 
-> **Status:** early. Phases 1 and 2 work from the command line: flat models become closed slab meshes, and a
-> sprite plus a recipe file becomes a smooth, coloured, decimated mesh that is checked against the sprite. Both are
-> written as uwr OBJ or Blender OBJ/glb, single or in batches with a report. Drawn faces and the window/MCP parts
-> are not built yet (the list below is the plan).
+> **Status:** early. Phases 1 to 3 work from the command line: flat models become closed slab meshes, and a
+> sprite plus a recipe file becomes a smooth, coloured, decimated mesh that is checked against the sprite. Smooth
+> part outlines (Plan 3) are done. Meshes are written as uwr OBJ or Blender OBJ/glb, single or in batches with a
+> report. Drawn faces and the window/MCP parts are not built yet (the list below is the plan).
 
 ## Download and run
 
@@ -18,7 +18,8 @@ voximesh.exe --regions sprite.png
 voximesh.exe sprite.png -o out --recipe sprite.recipe.json
 ```
 
-The zip holds `voximesh.exe`, this README, the licence and the `recipes/` folder. Requirements: Windows x64.
+The zip holds `voximesh.exe`, this README, the licence and the `recipes/` folder; the `tools/` scripts are in the
+repository, not the zip. Requirements: Windows x64.
 Blender is needed only for the optional `tools/` scripts, and Python with PIL only for those scripts. The
 sections below describe the command line in full.
 
@@ -185,8 +186,7 @@ The uwr gate: closed, manifold, at most 4096 triangles, one piece per body. A co
 sprite (silhouette at least 0.95, colour at most 90; pure black pixels of the sprite are ignored, they are the
 outline; pixels of `drop` regions are ignored the same way) and, for `separate`: no stray piece
 (`body K is a stray N-px piece: drop its region with "drop": [R]`), no two bodies touching, and every body
-supported: on the tilted rest plane (within half a voxel), or within 1 pixel of another supported body
-(otherwise `body K floats: nothing under it (Z px above the rest plane)`). Several failures are
+supported: on the tilted rest plane (within half a voxel), or within 1 pixel of another supported body. Several failures are
 joined by `; ` in `reason`. For a converted uwr row the OBJ header has a sixth line,
 `converted: recipe <file>, parts N, bodies N`. A converted row is `over-budget` when decimation could not get
 under the budget (`N triangles > L`; faces for the Blender target). Problems reading the sprite or recipe, or
@@ -214,7 +214,7 @@ Blender rows are unchanged. Only the chosen try's files are written.
 
 ## Test set results
 
-`recipes/uwr/` holds hand-written recipes for eight uwr test items (plank 204, scroll 312, box 132, shield 060,
+Plan 2 history (before smooth outlines): `recipes/uwr/` holds hand-written recipes for eight uwr test items (plank 204, scroll 312, box 132, shield 060,
 shortsword 004, and the multi-piece popcorn 183, pile of bones 198 and campfire 298). Run as a batch with
 `--target uwr`, the default budget (`low`, a quarter of the surface cells per sprite pixel squared) gives 3 ok and 5
 gate-fail: 22 to 108 triangles are too few to keep the silhouette at 0.95. With `--budget high` all 8 rows are ok
@@ -250,7 +250,7 @@ missing.
   It uses the uwr render and collage scripts and `tools/sprite_cam.py`.
 - `tools/blender_sheet.py BATCHDIR OUTPREFIX` makes three-column sheets (original | front | 3/4) for Blender
   output. `tools/blender_views.py` is its Blender side.
-- `tools/compare.py OLD_BATCH NEW_BATCH OUT.png [--labels A B] [--jobs 4]` makes a before/after sheet of two batch folders: one row per id found in both (original sprite | A and B from the sprite camera | A and B 3/4 front), with each report.json status, silhouette, colour and triangle count in the row label. It needs `VOXIMESH_SPRITES`, runs at most 4 hidden Blender processes on the CPU, and keeps its renders in `compare-work/` beside OUT.png.
+- `tools/compare.py OLD_BATCH NEW_BATCH OUT.png [--labels A B] [--jobs 4]` makes a before/after sheet of two batch folders: one row per id found in both (original sprite | A and B from the sprite camera | A and B 3/4 front), with each report.json status, silhouette, colour and triangle count in the row label. It needs `VOXIMESH_BLENDER`, `VOXIMESH_UWR` and `VOXIMESH_SPRITES`, runs at most 4 hidden Blender processes on the CPU, and keeps its renders in `compare-work/` beside OUT.png.
 - `tools/import_check.py` imports OBJ and glb files headless in Blender and prints object and face counts.
 
 ## Licence

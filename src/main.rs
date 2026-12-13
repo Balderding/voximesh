@@ -64,7 +64,13 @@ fn main() {
             "-o" => out = Some(val("-o")),
             "--batch" => batch = Some(val("--batch")),
             "--recipe" => cfg.recipe = Some(PathBuf::from(val("--recipe"))),
-            "--recipes" => cfg.recipes_dir = Some(PathBuf::from(val("--recipes"))),
+            "--recipes" => {
+                let v = PathBuf::from(val("--recipes"));
+                if !v.is_dir() {
+                    bad(&format!("recipes folder {} does not exist", v.display()));
+                }
+                cfg.recipes_dir = Some(v);
+            }
             "--gate-pics" => {
                 let v = val("--gate-pics");
                 if v.is_empty() {
@@ -138,12 +144,14 @@ fn main() {
     if outline.is_some() {
         bad("--outline goes with --regions");
     }
+    let mut gate_src = "gate-pics";
     if cfg.gate_pics.is_none() {
         cfg.gate_pics = std::env::var_os("VOXIMESH_GATE_PICS").filter(|v| !v.is_empty()).map(PathBuf::from);
+        gate_src = "VOXIMESH_GATE_PICS";
     }
     if let Some(d) = &cfg.gate_pics {
         if !d.is_dir() {
-            bad(&format!("gate-pics folder {} does not exist", d.display()));
+            bad(&format!("{gate_src} folder {} does not exist", d.display()));
         }
     }
     let out = PathBuf::from(out.unwrap_or_else(|| bad("-o <outdir> is required")));

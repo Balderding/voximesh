@@ -15,6 +15,9 @@ if not defined VER (echo cannot read version from Cargo.toml & popd & exit /b 1)
 set "VER=%VER: =%"
 set "VER=%VER:"=%"
 
+cargo test --release -j 8
+if errorlevel 1 (echo tests failed & popd & exit /b 1)
+
 cargo build --release -j 8
 if errorlevel 1 (echo build failed & popd & exit /b 1)
 
