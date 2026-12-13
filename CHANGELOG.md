@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Smooth outlines on block-upscaled pictures: a picture made of aligned k x k blocks (k >= 2, at least 8 px
+  left per side at 1x) is smoothed in blocks, so a 2x upscale gives exactly the 1x outline scaled by 2 instead of
+  keeping every 2-px stair step as a corner. The front check then accepts a pixel when its block holds the majority.
+
 ## 0.2.0 (2026-12-13)
 
 Plan 2: sprite to mesh.

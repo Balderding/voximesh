@@ -1,6 +1,6 @@
 //! Stage 0: a sprite plus a recipe become 3D voxels (slab, box, roll, blade, dome, ball, rim).
 
-use crate::outline2d::{edge_dist, inside, pixel_loops, smooth_loops, smooth_loops_cells, Cells, Loop};
+use crate::outline2d::{block_factor, edge_dist, inside, smooth_loops_k, Cells, Loop};
 use crate::recipe::{assign, Axis, ColourMode, PartSpec, Pieces, Recipe, Shape};
 use crate::sprite::{region_map, RegionMap, Sprite};
 use crate::vox::VoxModel;
@@ -319,7 +319,8 @@ fn pixel_dist(w: usize, h: usize, i: usize, u: f64, v: f64) -> f64 {
 /// column (`u32::MAX` = empty). The unions also keep the sprite gate's picture cells (32 rows over
 /// the sprite, black pixels not scored) on the right side of half. A dropped pixel counts as
 /// background for the unions, and its own columns always stay empty.
-fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], lab: &[u32], nb: usize, scale: usize, n_recipe: usize) -> Vec<u32> {
+#[allow(clippy::too_many_arguments)]
+fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], lab: &[u32], nb: usize, scale: usize, n_recipe: usize, k: usize) -> Vec<u32> {
     let (w, h) = (s.w, s.h);
     let (cw, ch, sc) = (w * scale, h * scale, scale as f64);
     let care: Vec<bool> = s.px.iter().map(|p| !(p[3] > 0 && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0)).collect();
@@ -327,7 +328,7 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], lab: &[u32], nb:
     let unions: Vec<Vec<Loop>> = (1..=nb as u32)
         .map(|b| {
             let m: Vec<bool> = lab.iter().map(|&l| l == b).collect();
-            smooth_loops_cells(&m, w, h, Some(&cells))
+            smooth_loops_k(&m, w, h, Some(&cells), k).0
         })
         .collect();
     let nearest = |b: u32, i: usize, u: f64, v: f64| -> Option<usize> {
@@ -379,16 +380,17 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], lab: &[u32], nb:
 
 /// Smooth-mode half-thickness of every column owned by part `pi1` (see `part_geometry`): the
 /// profiles use the part's own smoothed loops, worked out per 4-connected blob of the part.
-fn part_geometry_smooth(px_part: &[u16], w: usize, h: usize, scale: usize, pi1: u16, spec: &PartSpec, col_px: &[u32], hh: &mut [f64]) {
+#[allow(clippy::too_many_arguments)]
+fn part_geometry_smooth(px_part: &[u16], w: usize, h: usize, scale: usize, k: usize, pi1: u16, spec: &PartSpec, col_px: &[u32], hh: &mut [f64]) {
     let cw = w * scale;
     let sc = scale as f64;
     let mask: Vec<bool> = px_part.iter().map(|&p| p == pi1).collect();
     let mask16: Vec<u16> = mask.iter().map(|&b| b as u16).collect();
     let (blob, nblob) = front_components(w, h, &mask16);
-    let loops = smooth_loops(&mask, w, h);
+    let (loops, paths) = smooth_loops_k(&mask, w, h, None, k);
     // Blob of each loop: the pixel left of (inside) its first unit edge on the pixel path.
     let mut blob_loops: Vec<Vec<Loop>> = vec![Vec::new(); nblob];
-    for (lp, path) in loops.iter().zip(pixel_loops(&mask, w, h)) {
+    for (lp, path) in loops.iter().zip(paths) {
         let (a, b) = (path[0], path[1]);
         let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
         let (dx, dy) = ((b.0 - a.0) / len, (b.1 - a.1) / len);
@@ -639,9 +641,11 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         bridge(&m, &dropped, &mut px_part, &mut specs, r.parts.len())?;
     }
     let (cw, ch) = (w * scale, h * scale);
+    // smooth outlines work in the picture's pixel-art blocks (a 2x upscale smooths like its 1x)
+    let k = block_factor(w, h, |i, j| s.px[i] == s.px[j]);
     let (lab, nb) = front_components(w, h, &px_part);
     let col_px: Vec<u32> = if r.smooth {
-        smooth_owners(s, &px_part, &dropped, &lab, nb, scale, r.parts.len())
+        smooth_owners(s, &px_part, &dropped, &lab, nb, scale, r.parts.len(), k)
     } else {
         (0..cw * ch)
             .map(|k| {
@@ -653,7 +657,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     let mut hh = vec![0.0f64; cw * ch];
     for (pi, spec) in specs.iter().enumerate() {
         if r.smooth {
-            part_geometry_smooth(&px_part, w, h, scale, pi as u16 + 1, spec, &col_px, &mut hh);
+            part_geometry_smooth(&px_part, w, h, scale, k, pi as u16 + 1, spec, &col_px, &mut hh);
         } else {
             part_geometry(&px_part, w, h, scale, pi as u16 + 1, spec, &mut hh);
         }
@@ -791,8 +795,39 @@ pub fn front_ok(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
     Ok(())
 }
 
+/// Pixel majority. On a picture made of k x k blocks (`block_factor`) the outlines are smoothed
+/// in blocks, so a pixel also passes when its whole block holds the majority.
 fn front_majority(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
     let (w, h, sc) = (s.w, s.h, so.scale);
+    let k = block_factor(w, h, |i, j| s.px[i] == s.px[j]);
+    let column_filled = |x: usize, z: usize| -> Result<bool, String> {
+        let mut first = 0u16;
+        for y in 0..so.d {
+            let p = so.part[x + so.w * (y + so.d * z)];
+            if p != 0 {
+                if first != 0 && p != first {
+                    return Err(format!("front: column ({x},{z}) holds two parts"));
+                }
+                first = p;
+            }
+        }
+        Ok(first != 0)
+    };
+    // filled fraction of each k x k block (index: block of the pixel)
+    let (bw, bh) = (w / k, h / k);
+    let mut block_f = vec![0.0f64; bw * bh];
+    if k > 1 {
+        for (b, f) in block_f.iter_mut().enumerate() {
+            let (bx, by) = (b % bw, b / bw);
+            let mut n = 0usize;
+            for z in (h - (by + 1) * k) * sc..(h - by * k) * sc {
+                for x in bx * k * sc..(bx + 1) * k * sc {
+                    n += column_filled(x, z)? as usize;
+                }
+            }
+            *f = n as f64 / (k * k * sc * sc) as f64;
+        }
+    }
     for py in 0..h {
         for px in 0..w {
             let i = px + py * w;
@@ -806,30 +841,18 @@ fn front_majority(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
             let mut filled = 0usize;
             for dz in 0..sc {
                 for dx in 0..sc {
-                    let (x, z) = (px * sc + dx, (h - 1 - py) * sc + dz);
-                    let mut first = 0u16;
-                    for y in 0..so.d {
-                        let k = so.part[x + so.w * (y + so.d * z)];
-                        if k != 0 {
-                            if first != 0 && k != first {
-                                return Err(format!("front: column ({x},{z}) holds two parts"));
-                            }
-                            first = k;
-                        }
-                    }
-                    if first != 0 {
-                        filled += 1;
-                    }
+                    filled += column_filled(px * sc + dx, (h - 1 - py) * sc + dz)? as usize;
                 }
             }
             let f = filled as f64 / (sc * sc) as f64;
-            if p != 0 && f < 0.5 {
+            let fb = if k > 1 { block_f[px / k + (py / k) * bw] } else { f };
+            if p != 0 && f < 0.5 && fb < 0.5 {
                 return Err(format!("pixel ({px}, {py}) coverage {f:.2} < 0.5"));
             }
             if so.dropped[i] && filled > 0 {
                 return Err(format!("pixel ({px}, {py}) is dropped but has {filled} columns"));
             }
-            if s.px[i][3] == 0 && f > 0.5 {
+            if s.px[i][3] == 0 && f > 0.5 && fb > 0.5 {
                 return Err(format!("pixel ({px}, {py}) coverage {f:.2} > 0.5"));
             }
         }
@@ -1439,6 +1462,42 @@ mod tests {
         let c = crate::convert::convert(&so, &r, 4096);
         let sc = crate::spritegate::sprite_match(&crate::convert::uwr_mesh(&c, &so), &s);
         assert!(sc.silhouette >= crate::spritegate::SIL_MIN, "silhouette {}", sc.silhouette);
+    }
+
+    /// The sprite with every pixel made a k x k block.
+    fn upscale(s: &Sprite, k: usize) -> Sprite {
+        let (w, h) = (s.w * k, s.h * k);
+        Sprite { w, h, px: (0..w * h).map(|i| s.px[(i % w) / k + ((i / w) / k) * s.w]).collect() }
+    }
+
+    /// The sprite padded with transparent pixels on the right and bottom to at least 8 x 8.
+    fn pad8(s: &Sprite) -> Sprite {
+        let (w, h) = (s.w.max(8), s.h.max(8));
+        let px = (0..w * h).map(|i| if i % w < s.w && i / w < s.h { s.px[i % w + (i / w) * s.w] } else { [0, 0, 0, 0] }).collect();
+        Sprite { w, h, px }
+    }
+
+    /// Front footprint: which columns hold a part, and which part.
+    fn footprint(so: &Solid) -> Vec<u16> {
+        (0..so.h).flat_map(|z| (0..so.w).map(move |x| (x, z))).map(|(x, z)| col(so, x, z).1).collect()
+    }
+
+    #[test]
+    fn upscaled_sprite_smooths_like_1x() {
+        // 2x pictures (in-game 32 px from 16 px art) give the 1x front at half the scale
+        let parts = r#"{"name":"a","colours":["ff0000"],"recipe":"slab","thickness":2},
+                       {"name":"b","colours":["00ff00"],"recipe":"slab","thickness":2}"#;
+        for (name, s1, r1, r2) in [
+            ("stair", stair_sprite(), rc(4, "", &rest(r#""slab","thickness":2"#)), rc(2, "", &rest(r#""slab","thickness":4"#))),
+            ("disc", pad8(&disc7()), rc(4, "", &rest(r#""slab","thickness":2"#)), rc(2, "", &rest(r#""slab","thickness":4"#))),
+            ("border", pad8(&stair_border()), rc(4, "", parts), rc(2, "", &parts.replace(":2", ":4"))),
+        ] {
+            let s2 = upscale(&s1, 2);
+            let (a, b) = (build(&s1, &r1).unwrap(), build(&s2, &r2).unwrap());
+            assert_eq!((a.w, a.h), (b.w, b.h));
+            assert!(footprint(&a) == footprint(&b), "{name}: the 2x front differs from the 1x front");
+            checks(&b, &s2, &r2);
+        }
     }
 
     /// The reviewer's stair border between two parts (r over g, 1-px steps).

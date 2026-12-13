@@ -126,7 +126,7 @@ Top-level keys (all but `voximesh_recipe` and `parts` are optional; an unknown k
 | `colour` | `part` | `part`: one flat colour per part; `gradient`: a 16-step gradient of the part's own tones |
 | `band` | 0.5 | how far the smooth surface may move from the voxel surface, in sprite pixels (above 0 up to 0.5); smaller stays closer to the voxels |
 | `floor_deg` | 58 | for `separate`: the tilt in degrees (1 to 89) of the floor the bodies are rested on |
-| `smooth` | true | `true`: parts are built from smoothed outlines (pixel stair steps become straight lines and curves, real corners stay, every pixel keeps its majority); `false`: parts are built from the pixel squares exactly |
+| `smooth` | true | `true`: parts are built from smoothed outlines (pixel stair steps become straight lines and curves, real corners stay, every pixel keeps its majority; a picture made of k x k blocks is smoothed in blocks, like its 1x picture scaled by k); `false`: parts are built from the pixel squares exactly |
 | `parts` | required | list of parts, not empty |
 | `drop` | `[]` | region numbers left out of the model (for example a stray 1-px spark); the gates treat their pixels like black ones, and no voxel covers them (smooth outlines included). A region may not be both dropped and named in a part's `regions`; parts that pick by `colours` or `rest` skip dropped regions |
 

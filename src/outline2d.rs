@@ -453,6 +453,7 @@ fn pixels_near(lp: &UnitLoop, w: usize, h: usize) -> Vec<(usize, usize)> {
 }
 
 /// Smoothed boundary loops (see the module notes). Loops come in the same order as `pixel_loops`.
+#[cfg(test)]
 pub fn smooth_loops(mask: &[bool], w: usize, h: usize) -> Vec<Loop> {
     smooth_loops_cells(mask, w, h, None)
 }
@@ -522,9 +523,105 @@ pub fn smooth_loops_cells(mask: &[bool], w: usize, h: usize, cells: Option<&Cell
     loops
 }
 
+/// Shortest side (px) the 1x picture must keep for a block factor to count: a plain rectangle
+/// is uniform at any k, but a 12 x 4 bar is not 3 x 1 pixel art.
+const MIN_BLOCK_SIDE: usize = 8;
+
+/// Block factor k of a picture: the biggest k >= 1 dividing w and h, with w/k and h/k at least
+/// `MIN_BLOCK_SIDE`, such that every aligned k x k block holds one value (`same(i, j)` compares
+/// two pixel indices).
+pub fn block_factor(w: usize, h: usize, same: impl Fn(usize, usize) -> bool) -> usize {
+    (2..=w.min(h) / MIN_BLOCK_SIDE)
+        .rev()
+        .find(|&k| {
+            w % k == 0 && h % k == 0 && (0..w * h).all(|i| {
+                let (x, y) = (i % w, i / w);
+                same(i, x - x % k + (y - y % k) * w)
+            })
+        })
+        .unwrap_or(1)
+}
+
+/// The block size smoothing works in: the largest divisor d of `k` such that the mask (and the
+/// cells' care flags) are uniform over aligned d x d blocks.
+fn block_units(mask: &[bool], w: usize, h: usize, cells: Option<&Cells>, k: usize) -> usize {
+    (1..=k.max(1))
+        .rev()
+        .find(|&d| {
+            k % d == 0
+                && w % d == 0
+                && h % d == 0
+                && (0..w * h).all(|i| {
+                    let j = i % w - (i % w) % d + (i / w - (i / w) % d) * w;
+                    mask[i] == mask[j] && cells.map_or(true, |c| c.care[i] == c.care[j])
+                })
+        })
+        .unwrap_or(1)
+}
+
+fn down(m: &[bool], w: usize, h: usize, d: usize) -> Vec<bool> {
+    (0..(w / d) * (h / d)).map(|i| m[(i % (w / d)) * d + (i / (w / d)) * d * w]).collect()
+}
+
+fn scaled(loops: Vec<Loop>, d: usize) -> Vec<Loop> {
+    let f = d as f64;
+    loops.into_iter().map(|lp| lp.into_iter().map(|(u, v)| (u * f, v * f)).collect()).collect()
+}
+
+/// `smooth_loops_cells` on a picture made of k x k blocks (k = the sprite's `block_factor`): the
+/// mask is smoothed in block units (runs, the 0.5 band and the majority checks count blocks), so
+/// a k-times upscale gives the 1x loops scaled by k. Masks that are not block-uniform (or k = 1)
+/// fall back to the largest block size that fits, down to plain pixels.
+/// Returns (smoothed loops, pixel-path loops) in the same order.
+pub fn smooth_loops_k(mask: &[bool], w: usize, h: usize, cells: Option<&Cells>, k: usize) -> (Vec<Loop>, Vec<Loop>) {
+    let d = block_units(mask, w, h, cells, k);
+    if d == 1 {
+        return (smooth_loops_cells(mask, w, h, cells), pixel_loops(mask, w, h));
+    }
+    let (m, wd, hd) = (down(mask, w, h, d), w / d, h / d);
+    let care = cells.map(|c| down(c.care, w, h, d));
+    let cd = cells.zip(care.as_ref()).map(|(c, care)| Cells { size: c.size / d as f64, care });
+    (scaled(smooth_loops_cells(&m, wd, hd, cd.as_ref()), d), scaled(pixel_loops(&m, wd, hd), d))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn up2(m: &[bool], w: usize, h: usize) -> Vec<bool> {
+        (0..4 * w * h).map(|i| m[(i % (2 * w)) / 2 + ((i / (2 * w)) / 2) * w]).collect()
+    }
+
+    #[test]
+    fn upscale_smooths_like_1x() {
+        let sq = {
+            let (w, h) = (8, 8);
+            (mask_of(w, h, &(1..5).flat_map(|y| (1..5).map(move |x| (x, y))).collect::<Vec<_>>()), w, h)
+        };
+        for (name, (m, w, h)) in [("stair", stair()), ("disc", disc()), ("square", sq)] {
+            let m2 = up2(&m, w, h);
+            assert_eq!(block_factor(2 * w, 2 * h, |i, j| m2[i] == m2[j]), 2, "{name}");
+            for cells in [false, true] {
+                let care1 = vec![true; w * h];
+                let care2 = vec![true; 4 * w * h];
+                let c1 = Cells { size: 0.5, care: &care1 };
+                let c2 = Cells { size: 1.0, care: &care2 };
+                let one = smooth_loops_cells(&m, w, h, cells.then_some(&c1));
+                let (two, path2) = smooth_loops_k(&m2, 2 * w, 2 * h, cells.then_some(&c2), 2);
+                let want: Vec<Loop> = one.iter().map(|lp| lp.iter().map(|&(u, v)| (2.0 * u, 2.0 * v)).collect()).collect();
+                assert_eq!(two, want, "{name} cells {cells}: 2x loops are not the 1x loops x 2");
+                let p1: Vec<Loop> = pixel_loops(&m, w, h).iter().map(|lp| lp.iter().map(|&(u, v)| (2.0 * u, 2.0 * v)).collect()).collect();
+                assert_eq!(path2, p1, "{name}: paths");
+                // k = 1 is the plain call
+                let (k1, _) = smooth_loops_k(&m, w, h, cells.then_some(&c1), 1);
+                assert_eq!(k1, one);
+            }
+            // a mask that is not block-uniform falls back to pixels
+            let mut m3 = m2.clone();
+            m3[0] = !m3[0];
+            assert_eq!(smooth_loops_k(&m3, 2 * w, 2 * h, None, 2).0, smooth_loops(&m3, 2 * w, 2 * h), "{name}");
+        }
+    }
 
     fn area(lp: &Loop) -> f64 {
         let n = lp.len();
