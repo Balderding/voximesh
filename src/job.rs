@@ -429,7 +429,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             ladder.push((ladder.last().unwrap() * 2).min(4096));
         }
     }
-    // Dropped regions (recipe "drop") count neither way in the sprite gate: on the original directly, and on
+    // Dropped regions (recipe "drop") and a dark outline (recipe "outline_dark") count neither way in the sprite gate: on the original directly, and on
     // the in-game picture as the k x k cells of each dropped original pixel (when the sizes scale exactly).
     let orig = with_ignored(&sprite, &so.ignore);
     let ingame = ingame.map(|p| match ignore_scaled(&so.ignore, sprite.w, sprite.h, p.w, p.h) {

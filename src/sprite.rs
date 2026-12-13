@@ -222,7 +222,8 @@ pub fn colour_dist(a: [u8; 3], b: [u8; 3]) -> u32 {
 /// regions joined: regions are taken as anchors largest first (ties: first pixel in row-major
 /// order); an anchor takes every region reachable through 4-neighbouring regions whose colour is
 /// within `merge` of the anchor's own colour (`colour_dist`; no chaining away from the anchor). A merged
-/// region keeps the anchor's colour; regions are numbered by first pixel as before.
+/// region keeps the anchor's colour. Then specks (merged regions under w*h/512 px) join their
+/// nearest-colour neighbour. Regions are numbered by first pixel as before.
 pub fn region_map_with(s: &Sprite, o: Outline, dark: u8, merge: u32) -> Result<RegionMap, String> {
     let m = base_regions(s, o, dark)?;
     if merge == 0 || m.regions.len() < 2 {
@@ -274,11 +275,77 @@ fn merge_regions(m: RegionMap, w: usize, merge: u32) -> RegionMap {
             }
         }
     }
-    // new numbers: groups by their first pixel (the lowest old id in the group)
     let mut first_old = vec![usize::MAX; anchors.len()];
     for k in 0..n {
         first_old[group[k]] = first_old[group[k]].min(k);
     }
+    // Specks: a group under w*h/512 px (32 px on a 128 px picture, 1 px on a 32 px one) is detail, not a
+    // region: it joins the neighbouring group of the nearest colour (ties: the larger, then the first),
+    // smallest groups first, until none is left that has a neighbour.
+    let min_px = w * h / 512;
+    if min_px > 0 {
+        let ng = anchors.len();
+        let mut size = vec![0usize; ng];
+        for k in 0..n {
+            size[group[k]] += m.regions[k].pixels;
+        }
+        let mut gadj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ng];
+        for k in 0..n {
+            for &b in &adj[k] {
+                if group[b] != group[k] {
+                    gadj[group[k]].insert(group[b]);
+                }
+            }
+        }
+        let col = |g: usize| m.regions[anchors[g]].colour;
+        let mut into: Vec<usize> = (0..ng).collect();
+        let root = |into: &Vec<usize>, mut g: usize| {
+            while into[g] != g {
+                g = into[g];
+            }
+            g
+        };
+        loop {
+            let mut live: Vec<usize> = (0..ng).filter(|&g| into[g] == g && size[g] < min_px).collect();
+            live.sort_by_key(|&g| (size[g], first_old[g]));
+            let mut changed = false;
+            for g in live {
+                if into[g] != g || size[g] >= min_px {
+                    continue;
+                }
+                let nb: BTreeSet<usize> = gadj[g].iter().map(|&o| root(&into, o)).filter(|&o| o != g).collect();
+                let Some(&t) = nb.iter().min_by_key(|&&o| (colour_dist(col(g), col(o)), std::cmp::Reverse(size[o]), first_old[o]))
+                else {
+                    continue;
+                };
+                into[g] = t;
+                size[t] += size[g];
+                let moved = std::mem::take(&mut gadj[g]);
+                gadj[t].extend(moved);
+                first_old[t] = first_old[t].min(first_old[g]);
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        let roots: Vec<usize> = (0..ng).map(|g| root(&into, g)).collect();
+        for g in group.iter_mut() {
+            *g = roots[*g];
+        }
+        // only root groups remain: renumber them densely, keeping their anchors
+        let keep: Vec<usize> = (0..ng).filter(|&g| roots[g] == g).collect();
+        let mut dense = vec![usize::MAX; ng];
+        for (i, &g) in keep.iter().enumerate() {
+            dense[g] = i;
+        }
+        for g in group.iter_mut() {
+            *g = dense[*g];
+        }
+        anchors = keep.iter().map(|&g| anchors[g]).collect();
+        first_old = keep.iter().map(|&g| first_old[g]).collect();
+    }
+    // new numbers: groups by their first pixel (the lowest old id in the group)
     let mut gorder: Vec<usize> = (0..anchors.len()).collect();
     gorder.sort_by_key(|&g| first_old[g]);
     let mut new_id = vec![0u16; anchors.len()];
@@ -591,6 +658,34 @@ mod tests {
         // regions that are not neighbours never merge
         let s = sp(3, 1, &[R, C, R2]);
         assert_eq!(region_map_with(&s, Outline::Keep, 0, 40).unwrap().regions.len(), 2);
+    }
+
+    #[test]
+    fn merge_absorbs_specks() {
+        // 32 x 32: specks are regions under 2 px; a 1-px G speck in R joins R, a 2-px B patch stays
+        let mut px = vec![R; 32 * 32];
+        px[5 + 5 * 32] = G;
+        px[20 + 20 * 32] = B;
+        px[21 + 20 * 32] = B;
+        let s = sp(32, 32, &px);
+        assert_eq!(region_map_with(&s, Outline::Keep, 0, 0).unwrap().regions.len(), 3);
+        let m = region_map_with(&s, Outline::Keep, 0, 1).unwrap();
+        assert_eq!(m.regions.len(), 2);
+        assert_eq!(m.regions[0].colour, [255, 0, 0]);
+        assert_eq!(m.regions[0].pixels, 32 * 32 - 2);
+        assert_eq!(m.id[5 + 5 * 32], 1);
+        assert_eq!(m.id[20 + 20 * 32], 2);
+        // a speck takes the neighbour of the nearest colour: G (0,255,0) next to R and to a near-green
+        let mut px = vec![R; 32 * 32];
+        for y in 0..32 {
+            for x in 16..32 {
+                px[x + y * 32] = [0, 200, 0, 255];
+            }
+        }
+        px[16 + 3 * 32] = G;
+        let m = region_map_with(&sp(32, 32, &px), Outline::Keep, 0, 1).unwrap();
+        assert_eq!(m.regions.len(), 2);
+        assert_eq!(m.id[16 + 3 * 32], m.id[17 + 3 * 32]);
     }
 
     #[test]
