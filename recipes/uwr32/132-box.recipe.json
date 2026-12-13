@@ -1,0 +1,8 @@
+{
+  "voximesh_recipe": 1,
+  "item": "box, 32 px picture (depth = 0.8 x front width of 26 px)",
+  "scale": 2,
+  "parts": [
+    {"name": "box", "rest": true, "recipe": "box", "depth": 20.8}
+  ]
+}

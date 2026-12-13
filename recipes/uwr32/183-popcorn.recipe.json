@@ -1,0 +1,14 @@
+{
+  "voximesh_recipe": 1,
+  "item": "popcorn, 32 px picture (six separate kernels, one ball each)",
+  "scale": 8,
+  "pieces": "separate",
+  "parts": [
+    {"name": "k1", "regions": [1], "recipe": "ball", "radius": 2},
+    {"name": "k2", "regions": [2], "recipe": "ball", "radius": 2},
+    {"name": "k3", "regions": [3], "recipe": "ball", "radius": 2},
+    {"name": "k4", "regions": [4], "recipe": "ball", "radius": 2},
+    {"name": "k5", "regions": [5], "recipe": "ball", "radius": 2},
+    {"name": "k6", "regions": [6], "recipe": "ball", "radius": 2}
+  ]
+}
