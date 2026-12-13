@@ -106,6 +106,7 @@ Top-level keys (all but `voximesh_recipe` and `parts` are optional; an unknown k
 | `band` | 0.5 | how far the smooth surface may move from the voxel surface, in sprite pixels (above 0 up to 0.5); smaller stays closer to the voxels |
 | `floor_deg` | 58 | for `separate`: the tilt in degrees (1 to 89) of the floor the bodies are rested on |
 | `parts` | required | list of parts, not empty |
+| `drop` | `[]` | region numbers left out of the model (for example a stray 1-px spark); the gates treat their pixels like black ones. A region may not be both dropped and named in a part's `regions`; parts that pick by `colours` or `rest` skip dropped regions |
 
 A part has `name`, a `recipe` (shape) with its numbers, and chooses its pixels with `regions` (region numbers),
 `colours` (6-digit hex colours), or neither (`rest`: true, at most one part, takes every region nobody else
@@ -125,8 +126,9 @@ above 0 and up to 32.
 **Multi-piece items.** An item drawn as several separate bits (a pair of boots, a handful of coins) must say so
 with `"pieces": "separate"` in its recipe; the tool does not guess and does not hardcode any item. In uwr these
 are, for example, items 025 026 031 149 183 193 198 218 220 221 222 223 271 277 288 298. For `separate`, each bit
-becomes a body that rests on the floor (a bit drawn higher up, with nothing under it, is a gate failure; for
-example a 1-px spark drawn apart from the fire); bodies that would touch only at a corner are reported (use
+becomes a body that is rested on the tilted floor (higher in the picture = further back, as uwr's food3d does).
+A bit whose front is under 4 sprite pixels is a stray piece and a gate failure; the reason names its regions, so
+the recipe can leave them out with `"drop"`. Bodies that would touch only at a corner are reported (use
 `"outline": "keep"` or `"pieces": "one"`). With `one`, a sprite whose parts are not connected is an error row.
 
 ### Report
@@ -152,9 +154,10 @@ report `silhouette` and `colour` but are not failed by them.
 
 The uwr gate: closed, manifold, at most 4096 triangles, one piece per body. A converted row must also match its
 sprite (silhouette at least 0.95, colour at most 90; pure black pixels of the sprite are ignored, they are the
-outline) and, for `separate`, every body must rest without touching another: after resting, a body's lowest
-point must be within half a voxel of the floor, or of the surface of another body that itself rests (otherwise
-`body K floats: nothing under it (Z px above the floor)`). Several failures are
+outline; pixels of `drop` regions are ignored the same way) and, for `separate`: no stray piece
+(`body K is a stray N-px piece: drop its region with "drop": [R]`), no two bodies touching, and every body
+supported: on the tilted rest plane (within half a voxel), or within 1 pixel of another supported body
+(otherwise `body K floats: nothing under it (Z px above the rest plane)`). Several failures are
 joined by `; ` in `reason`. For a converted uwr row the OBJ header has a sixth line,
 `converted: recipe <file>, parts N, bodies N`. A converted row is `over-budget` when decimation could not get
 under the budget (`N triangles > L`; faces for the Blender target). Problems reading the sprite or recipe, or

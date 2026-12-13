@@ -53,10 +53,13 @@ pub struct Recipe {
     pub band: f64,
     pub floor_deg: f64,
     pub parts: Vec<PartSpec>,
+    /// Region ids taken out of the sprite before stage 0 (not modelled; the gates treat their pixels
+    /// like black ones, counting neither way).
+    pub drop: Vec<u16>,
 }
 
-const TOP_KEYS: [&str; 9] =
-    ["voximesh_recipe", "item", "scale", "outline", "pieces", "colour", "band", "floor_deg", "parts"];
+const TOP_KEYS: [&str; 10] =
+    ["voximesh_recipe", "item", "scale", "outline", "pieces", "colour", "band", "floor_deg", "parts", "drop"];
 const PART_KEYS: [&str; 6] = ["name", "regions", "colours", "rest", "recipe", "shift"];
 
 fn num(key: &str, v: &Json) -> Result<f64, String> {
@@ -261,7 +264,21 @@ pub fn parse_recipe(text_in: &str) -> Result<Recipe, String> {
     if parts.iter().filter(|p| p.rest).count() > 1 {
         return Err("recipe: only one part may have rest".into());
     }
-    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, parts })
+    let mut drop: Vec<u16> = Vec::new();
+    if let Some(v) = get("drop") {
+        let Json::Arr(a) = v else { return Err("recipe: drop must be a list".into()) };
+        for e in a {
+            let n = whole("drop", e)?;
+            if !(1..=65535).contains(&n) {
+                return Err(format!("recipe: drop {n} is outside [1, 65535]"));
+            }
+            if drop.contains(&(n as u16)) {
+                return Err(format!("recipe: drop names region {n} twice"));
+            }
+            drop.push(n as u16);
+        }
+    }
+    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, parts, drop })
 }
 
 pub fn load(path: &Path) -> Result<Recipe, String> {
@@ -269,16 +286,28 @@ pub fn load(path: &Path) -> Result<Recipe, String> {
     parse_recipe(&t)
 }
 
-/// Index `k - 1` = part index + 1 for region `k`. Order: explicit regions, then colours, then rest.
+/// Index `k - 1` = part index + 1 for region `k`, 0 for a dropped region. Order: explicit regions,
+/// then colours, then rest; colours and rest pass over dropped regions.
 pub fn assign(r: &Recipe, m: &RegionMap) -> Result<Vec<u16>, String> {
     let n = m.regions.len();
     let mut out = vec![0u16; n];
     let mut by_colour = vec![false; n];
+    let mut dropped = vec![false; n];
+    for &k in &r.drop {
+        let k = k as usize;
+        if k > n {
+            return Err(format!("recipe: drop names region {k} but the sprite has {n} regions"));
+        }
+        dropped[k - 1] = true;
+    }
     for (pi, p) in r.parts.iter().enumerate() {
         for &k in &p.regions {
             let k = k as usize;
             if k > n {
                 return Err(format!("recipe: part {} names region {k} but the sprite has {n} regions", p.name));
+            }
+            if dropped[k - 1] {
+                return Err(format!("recipe: region {k} is in drop and in part {}", p.name));
             }
             if out[k - 1] != 0 {
                 return Err(format!("recipe: region {k} is in two parts"));
@@ -290,7 +319,7 @@ pub fn assign(r: &Recipe, m: &RegionMap) -> Result<Vec<u16>, String> {
         let me = pi as u16 + 1;
         for c in &p.colours {
             for k in 0..n {
-                if m.regions[k].colour != *c {
+                if m.regions[k].colour != *c || dropped[k] {
                     continue;
                 }
                 if out[k] == 0 {
@@ -303,11 +332,11 @@ pub fn assign(r: &Recipe, m: &RegionMap) -> Result<Vec<u16>, String> {
         }
     }
     if let Some(ri) = r.parts.iter().position(|p| p.rest) {
-        for o in out.iter_mut().filter(|o| **o == 0) {
+        for (o, _) in out.iter_mut().zip(&dropped).filter(|(o, d)| **o == 0 && !**d) {
             *o = ri as u16 + 1;
         }
     }
-    if let Some(k) = out.iter().position(|&o| o == 0) {
+    if let Some(k) = (0..n).find(|&k| out[k] == 0 && !dropped[k]) {
         let g = &m.regions[k];
         return Err(format!(
             "recipe: region {} ({:02x}{:02x}{:02x}, {} px) is in no part",
@@ -444,5 +473,39 @@ mod tests {
         assert!(assign(&big, &m).unwrap_err().contains("region 9"));
         let empty = mk(&format!("{},{}", p("a", r#""regions":[1,2,3]"#), p("c", r#""rest":true"#)));
         assert!(assign(&empty, &m).unwrap_err().contains("part c has no pixels"));
+    }
+
+    #[test]
+    fn drop_rules() {
+        let (r_, g_, b_, c_) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]);
+        let s = Sprite { w: 4, h: 2, px: vec![r_, r_, g_, c_, b_, r_, g_, c_] };
+        let m = region_map(&s, Outline::Keep).unwrap();
+        let mk = |extra: &str, parts: &str| {
+            parse_recipe(&format!(r#"{{"voximesh_recipe":1{extra},"parts":[{parts}]}}"#))
+        };
+        let rest = r#"{"name":"c","recipe":"slab","thickness":1,"rest":true}"#;
+        assert_eq!(mk("", rest).unwrap().drop, Vec::<u16>::new());
+        // dropped regions get 0; colours and rest pass over them
+        let green = r#"{"name":"a","recipe":"slab","thickness":1,"colours":["00ff00"]}"#;
+        let r = mk(r#","drop":[3]"#, &format!("{green},{rest}")).unwrap();
+        assert_eq!(assign(&r, &m).unwrap(), vec![2, 1, 0]);
+        // a dropped region whose colour a part lists is passed over too
+        let blue = r#"{"name":"b","recipe":"slab","thickness":1,"colours":["0000ff","00ff00"]}"#;
+        let r = mk(r#","drop":[3]"#, &format!("{blue},{rest}")).unwrap();
+        assert_eq!(assign(&r, &m).unwrap(), vec![2, 1, 0]);
+        // a dropped region that no part names otherwise is not "in no part"
+        let r = mk(r#","drop":[3]"#, r#"{"name":"a","recipe":"slab","thickness":1,"regions":[1,2]}"#).unwrap();
+        assert_eq!(assign(&r, &m).unwrap(), vec![1, 1, 0]);
+        // unknown id
+        let r = mk(r#","drop":[9]"#, rest).unwrap();
+        assert_eq!(assign(&r, &m).unwrap_err(), "recipe: drop names region 9 but the sprite has 3 regions");
+        // an id that is also in a part
+        let named = r#"{"name":"a","recipe":"slab","thickness":1,"regions":[2]}"#;
+        let r = mk(r#","drop":[2]"#, &format!("{named},{rest}")).unwrap();
+        assert_eq!(assign(&r, &m).unwrap_err(), "recipe: region 2 is in drop and in part a");
+        // parse errors: twice, range, not a list
+        assert_eq!(mk(r#","drop":[2,2]"#, rest).unwrap_err(), "recipe: drop names region 2 twice");
+        assert!(mk(r#","drop":[0]"#, rest).unwrap_err().contains("drop 0 is outside"));
+        assert_eq!(mk(r#","drop":2"#, rest).unwrap_err(), "recipe: drop must be a list");
     }
 }

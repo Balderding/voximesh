@@ -153,6 +153,13 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
     SpriteScore { silhouette, colour }
 }
 
+/// `s` with the `ignore`d pixels (row-major, as `s.px`) made pure black, so the gate counts them
+/// neither way (recipe `drop` regions).
+pub fn with_ignored(s: &Sprite, ignore: &[bool]) -> Sprite {
+    let px = s.px.iter().zip(ignore).map(|(&p, &i)| if i { [0, 0, 0, 255] } else { p }).collect();
+    Sprite { w: s.w, h: s.h, px }
+}
+
 /// Err texts `silhouette 0.912 < 0.95` and `colour 97 > 90`, joined by `; `.
 pub fn gate(sc: &SpriteScore) -> Result<(), String> {
     let mut bad: Vec<String> = Vec::new();
@@ -317,6 +324,18 @@ mod tests {
     fn zero_size_sprite() {
         let s = Sprite { w: 0, h: 0, px: vec![] };
         assert!(gate(&sprite_match(&Mesh::default(), &s)).is_err());
+    }
+
+    #[test]
+    fn ignored_pixels_count_neither_way() {
+        let s = square();
+        let mut spark = Sprite { w: s.w, h: s.h, px: s.px.clone() };
+        spark.px[1 + 16] = R; // a stray pixel the model leaves out
+        let m = uwr_slab(&s);
+        assert!(sprite_match(&m, &spark).silhouette < 1.0);
+        let mut ignore = vec![false; 256];
+        ignore[1 + 16] = true;
+        assert_eq!(sprite_match(&m, &with_ignored(&spark, &ignore)), SpriteScore { silhouette: 1.0, colour: 0.0 });
     }
 
     #[test]

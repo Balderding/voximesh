@@ -35,6 +35,11 @@ pub struct Solid {
     pub bodies: usize,
     /// Per sprite pixel (row-major, row 0 top): part + 1 or 0.
     pub px_part: Vec<u16>,
+    /// Per sprite pixel: in a region the recipe drops (not modelled, background for the gates).
+    pub dropped: Vec<bool>,
+    /// Per body (index = body - 1), `pieces: separate` only: front footprint in sprite pixels and
+    /// the region ids in it (ascending). Empty for `pieces: one`.
+    pub body_px: Vec<(usize, Vec<u16>)>,
 }
 
 const NB: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
@@ -73,8 +78,14 @@ fn front_components(w: usize, h: usize, px_part: &[u16]) -> (Vec<u32>, usize) {
     (lab, n as usize)
 }
 
-/// Joins separate front pieces through outline pixels; adds the part "bridge" when needed.
-fn bridge(m: &RegionMap, px_part: &mut [u16], specs: &mut Vec<PartSpec>, n_recipe: usize) -> Result<(), String> {
+/// Joins separate front pieces through outline pixels (not dropped ones); adds the part "bridge" when needed.
+fn bridge(
+    m: &RegionMap,
+    dropped: &[bool],
+    px_part: &mut [u16],
+    specs: &mut Vec<PartSpec>,
+    n_recipe: usize,
+) -> Result<(), String> {
     let (w, h) = (m.w, m.h);
     loop {
         let (lab, n) = front_components(w, h, px_part);
@@ -106,7 +117,7 @@ fn bridge(m: &RegionMap, px_part: &mut [u16], specs: &mut Vec<PartSpec>, n_recip
                     }
                     continue;
                 }
-                if !m.outline[j] || visited[j] {
+                if !m.outline[j] || dropped[j] || visited[j] {
                     continue;
                 }
                 visited[j] = true;
@@ -396,9 +407,10 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     let m = region_map(s, r.outline)?;
     let reg_part = assign(r, &m)?;
     let mut px_part: Vec<u16> = m.id.iter().map(|&k| if k == 0 { 0 } else { reg_part[k as usize - 1] }).collect();
+    let dropped: Vec<bool> = m.id.iter().map(|&k| k != 0 && reg_part[k as usize - 1] == 0).collect();
     let mut specs = r.parts.clone();
     if r.pieces == Pieces::One {
-        bridge(&m, &mut px_part, &mut specs, r.parts.len())?;
+        bridge(&m, &dropped, &mut px_part, &mut specs, r.parts.len())?;
     }
     let (cw, ch) = (w * scale, h * scale);
     let mut hh = vec![0.0f64; cw * ch];
@@ -427,6 +439,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     }
     // bodies
     let mut body = vec![0u16; part.len()];
+    let mut body_px: Vec<(usize, Vec<u16>)> = Vec::new();
     let bodies;
     if r.pieces == Pieces::One {
         for (b, p) in body.iter_mut().zip(&part) {
@@ -438,6 +451,17 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     } else {
         let (lab, n) = front_components(w, h, &px_part);
         bodies = n;
+        let mut px_regions: Vec<(usize, BTreeSet<u16>)> = vec![(0, BTreeSet::new()); n];
+        for (i, &l) in lab.iter().enumerate() {
+            if l != 0 {
+                let e = &mut px_regions[l as usize - 1];
+                e.0 += 1;
+                if m.id[i] != 0 {
+                    e.1.insert(m.id[i]);
+                }
+            }
+        }
+        body_px = px_regions.into_iter().map(|(c, ids)| (c, ids.into_iter().collect())).collect();
         for z in 0..ch {
             for x in 0..cw {
                 let l = lab[x / scale + (h - 1 - z / scale) * w] as u16;
@@ -458,7 +482,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         .enumerate()
         .map(|(pi, sp)| part_info(s, &px_part, pi as u16 + 1, &sp.name, r.colour, pi >= r.parts.len()))
         .collect();
-    let so = Solid { w: cw, d, h: ch, scale, y_mid, part, body, parts, bodies, px_part };
+    let so = Solid { w: cw, d, h: ch, scale, y_mid, part, body, parts, bodies, px_part, dropped, body_px };
     if r.pieces == Pieces::One && components(&so) != 1 {
         return Err("parts do not touch in depth (check shift)".to_string());
     }
@@ -469,14 +493,14 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
 /// (or a bridge pixel), and the voxels belong to that pixel's part.
 pub fn front_ok(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
     let (w, h, sc) = (s.w, s.h, so.scale);
-    if (so.w, so.h) != (w * sc, h * sc) || so.px_part.len() != w * h || m.id.len() != w * h {
+    if (so.w, so.h) != (w * sc, h * sc) || so.px_part.len() != w * h || so.dropped.len() != w * h || m.id.len() != w * h {
         return Err("front: solid and sprite sizes differ".to_string());
     }
     for py in 0..h {
         for px in 0..w {
             let i = px + py * w;
             let p = so.px_part[i];
-            if m.id[i] != 0 && p == 0 {
+            if m.id[i] != 0 && p == 0 && !so.dropped[i] {
                 return Err(format!("front: body pixel ({px},{py}) has no part"));
             }
             if m.id[i] == 0 && p != 0 && !(m.outline[i] && s.px[i][3] > 0) {

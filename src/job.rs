@@ -9,7 +9,7 @@ use crate::out_obj::{to_blender_space, to_uwr_space, uwr_header, write_obj, Targ
 use crate::quads::tris_to_quads;
 use crate::recipe::{self, Recipe};
 use crate::sprite::{flat_grid, region_map, Sprite};
-use crate::spritegate::{gate, sprite_match};
+use crate::spritegate::{gate, sprite_match, with_ignored};
 use crate::stage0;
 use crate::vox;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -406,7 +406,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     let um = uwr_mesh(&c, &so);
     let rep = meshcheck(&um);
     let mut fails: Vec<String> = Vec::new();
-    let sc = sprite_match(&um, &sprite);
+    let sc = sprite_match(&um, &with_ignored(&sprite, &so.dropped));
     r.silhouette = Some(sc.silhouette);
     r.colour = Some(sc.colour);
     if target == Target::Uwr {

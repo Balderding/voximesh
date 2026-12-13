@@ -570,10 +570,10 @@ const SEPARATE_SLAB: &str =
     r#"{"voximesh_recipe":1,"pieces":"separate","parts":[{"name":"p","rest":true,"recipe":"slab","thickness":2}]}"#;
 
 #[test]
-fn floating_piece_gate_fails() {
-    let d = tmp("floating");
+fn stray_piece_gate_fails_then_drop() {
+    let d = tmp("stray");
     let (a, t) = ([200u8, 120, 40, 255], [0u8; 4]);
-    // a 1-px spark one empty row above a 5x3 block: two bodies, the spark has nothing under it
+    // a 1-px spark one empty row above a 5x3 block: two bodies, the spark is region 1
     let mut px = vec![t; 25];
     px[2] = a;
     for p in px.iter_mut().skip(10) {
@@ -587,15 +587,16 @@ fn floating_piece_gate_fails() {
     let r = &rows(&out)[0];
     assert_eq!(json_field(r, "status"), "gate-fail", "{r}");
     assert_eq!(json_field(r, "bodies"), "2", "{r}");
-    // the spark's bottom is 4 px up; smoothing may move it by part of the 0.5 px band
-    let why = json_field(r, "reason");
-    let z: f64 = why
-        .strip_prefix("body 1 floats: nothing under it (")
-        .and_then(|t| t.strip_suffix(" px above the floor)"))
-        .unwrap_or_else(|| panic!("{r}"))
-        .parse()
-        .unwrap();
-    assert!((3.5..=4.5).contains(&z), "{r}");
+    assert!(r.contains(r#""reason": "body 1 is a stray 1-px piece: drop its region with \"drop\": [1]""#), "{r}");
+    // the same sprite with the spark dropped: one body, ok
+    std::fs::write(d.join("006-spark.recipe.json"), SEPARATE_SLAB.replace(r#""pieces""#, r#""drop":[1],"pieces""#)).unwrap();
+    let out = d.join("out2");
+    let (code, _) = run(&[&s(&d.join("006-spark.png")), "-o", &s(&out), "--budget", "4096"]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(json_field(r, "status"), "ok", "{r}");
+    assert_eq!(json_field(r, "bodies"), "1", "{r}");
+    assert_eq!(json_field(r, "silhouette"), "1.000", "{r}");
 }
 
 #[test]
