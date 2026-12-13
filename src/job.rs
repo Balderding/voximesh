@@ -4,7 +4,7 @@ use crate::check::{front_matches, meshcheck, CheckReport, MAX_TRIANGLES};
 use crate::convert::{convert, uwr_mesh};
 use crate::flat::{detect, slab};
 use crate::grid::Grid;
-use crate::out_glb::write_glb;
+use crate::out_glb::{write_glb, write_glb_textured};
 use crate::out_obj::{bounds, to_blender_space, to_uwr_space, uwr_header, write_obj, write_obj_textured, Target};
 use crate::png::png_encode_rgb;
 use crate::quads::tris_to_quads;
@@ -12,7 +12,7 @@ use crate::recipe::{self, Recipe};
 use crate::sprite::{flat_grid, Sprite};
 use crate::spritegate::{gate, ignore_scaled, ingame_reference, sprite_match, with_ignored};
 use crate::stage0;
-use crate::texture::{planar_uv, texture_of};
+use crate::texture::{atlas_of, atlas_uv, is_side, planar_uv};
 use crate::vox;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -525,14 +525,15 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     }
     let mut outputs: Vec<String> = Vec::new();
     // Texture: the sprite's pixels, planar from the front (u = x / so.w, v = z / so.h in the mesh's own
-    // voxel space); the written vertices are mapped back to that space first.
+    // voxel space; the written vertices are mapped back to that space first), into the atlas half for
+    // front/back faces or for side faces (normals are kept by both space transforms).
     let png_name = texture_name(&stem);
     let texture = if cfg.texture || recipe.texture {
         if same_file(&out_dir.join(&png_name), input) {
             fail_stage(&mut r, format!("texture {png_name} would overwrite the input"));
             return r;
         }
-        Some(texture_of(&sprite, recipe.outline_dark))
+        Some(atlas_of(&sprite, recipe.outline_dark))
     } else {
         None
     };
@@ -543,27 +544,30 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             header.push(format!("converted: recipe {}, parts {}, bodies {}", r.recipe, recipe.parts.len(), c.bodies));
             match &texture {
                 None => write_obj(out_dir, &stem, &um, true, &header),
-                Some(t) => {
+                Some(_) => {
                     header.push(format!("texture: {png_name} = sprite pixels, planar from the front, nearest"));
                     let s = 32.0 / sh;
-                    let uv = |p: [f64; 3]| planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh);
-                    write_obj_textured(out_dir, &stem, &um, true, &header, uv, t.average, &png_name)
+                    let uv = |p: [f64; 3], n: [f64; 3]| {
+                        atlas_uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n), sprite.w)
+                    };
+                    write_obj_textured(out_dir, &stem, &um, true, &header, uv, &png_name)
                 }
             }
         }
         Target::Blender => {
             let m = to_blender_space(&out_mesh);
-            let obj = match &texture {
-                None => write_obj(out_dir, &stem, &m, false, &[]),
+            match &texture {
+                None => write_obj(out_dir, &stem, &m, false, &[]).and_then(|_| write_glb(&out_dir.join(format!("{stem}.glb")), &m)),
                 Some(t) => {
                     // to_blender_space moved x by -cx and z by -lo_z
                     let (lo, hi) = bounds(&out_mesh);
                     let (cx, lz) = ((lo[0] + hi[0]) / 2.0, lo[2]);
-                    let uv = |p: [f64; 3]| planar_uv([p[0] + cx, 0.0, p[2] + lz], sw, sh);
-                    write_obj_textured(out_dir, &stem, &m, false, &[], uv, t.average, &png_name)
+                    let uv = |p: [f64; 3], n: [f64; 3]| atlas_uv(planar_uv([p[0] + cx, 0.0, p[2] + lz], sw, sh), is_side(n), sprite.w);
+                    let png = png_encode_rgb(t.w, t.h, &t.px);
+                    write_obj_textured(out_dir, &stem, &m, false, &[], uv, &png_name)
+                        .and_then(|_| write_glb_textured(&out_dir.join(format!("{stem}.glb")), &m, uv, &png))
                 }
-            };
-            obj.and_then(|_| write_glb(&out_dir.join(format!("{stem}.glb")), &m))
+            }
         }
     };
     let written = written.and_then(|_| match &texture {

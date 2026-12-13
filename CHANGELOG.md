@@ -4,9 +4,14 @@
 
 - Textures: `--texture` (CLI and batch) or recipe key `"texture": true` writes the sprite's own pixels as
   `<stem>.png` beside a converted row's OBJ, with planar UVs from the sprite camera (the front shows the picture
-  1:1) and one material whose .mtl has `map_Kd` and `# voximesh: texture nearest`. Outline and background pixels
-  in the texture take the nearest body colour, so the sides do not streak black. std-only PNG encoder (stored
-  zlib blocks). The Blender `.glb` stays untextured. Default off: every output byte-identical to before.
+  1:1). The OBJ keeps the flat `usemtl c_RRGGBB` groups (uwr's loader still sees the flat colours) and each
+  material gets `map_Kd`; the .mtl starts with `# voximesh: texture nearest`. The PNG is a 2-wide atlas: front
+  and back faces use the sprite with outline and background filled from the nearest body colour, side faces a
+  copy with every near-black pixel refilled, so sides do not streak black lines. The Blender `.glb` embeds the
+  PNG (NEAREST, clamp to edge). std-only PNG encoder (stored zlib blocks). Default off: every output
+  byte-identical to before.
+- `recipes/uwr128/204-piece-of-wood`: `outline_dark` 10 -> 11 (its outline greys 11 now drop; 12 failed the
+  silhouette gate at 0.912; 11 scores sil 0.974, col 24).
 - Smooth outlines on block-upscaled pictures: a picture made of aligned k x k blocks (k >= 2, at least 8 px
   left per side at 1x) is smoothed in blocks, so a 2x upscale gives exactly the 1x outline scaled by 2 instead of
   keeping every 2-px stair step as a corner. The front check then accepts a pixel when its block holds the majority.

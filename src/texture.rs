@@ -13,6 +13,50 @@ pub struct Texture {
     pub average: [u8; 3],
 }
 
+/// Side faces never take pixels with max(r, g, b) at or below max(outline_dark, this).
+pub const SIDE_DARK: u8 = 40;
+
+/// The texture png: a 2-wide atlas, `2 * sprite w` x `sprite h`. Left half = `texture_of` (front and back
+/// faces). Right half = the side copy: like the left, but every near-black pixel (max(r, g, b) <=
+/// max(outline_dark, SIDE_DARK), lines drawn inside the picture too) is refilled from the nearest other
+/// body colour with the same ring fill, so side faces do not streak black lines. When nothing but
+/// near-black is left, the side half is the front half.
+pub fn atlas_of(s: &Sprite, outline_dark: u8) -> Texture {
+    let front = texture_of(s, outline_dark);
+    let (w, h) = (s.w, s.h);
+    let line = outline_mask_dark(s, outline_dark);
+    let lim = outline_dark.max(SIDE_DARK);
+    let mut filled: Vec<bool> =
+        (0..w * h).map(|i| s.px[i][3] > 0 && !line[i] && s.px[i][0].max(s.px[i][1]).max(s.px[i][2]) > lim).collect();
+    let side = if filled.iter().any(|&f| f) {
+        let mut px: Vec<[u8; 3]> = s.px.iter().map(|p| [p[0], p[1], p[2]]).collect();
+        ring_fill(w, h, &mut px, &mut filled);
+        px
+    } else {
+        front.px.clone()
+    };
+    let mut px = Vec::with_capacity(2 * w * h);
+    for y in 0..h {
+        px.extend_from_slice(&front.px[y * w..(y + 1) * w]);
+        px.extend_from_slice(&side[y * w..(y + 1) * w]);
+    }
+    Texture { w: 2 * w, h, px, average: front.average }
+}
+
+/// A side face: its normal is more than 45 degrees away from the camera axis (y).
+pub fn is_side(n: [f64; 3]) -> bool {
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    l > 0.0 && n[1].abs() < std::f64::consts::FRAC_1_SQRT_2 * l
+}
+
+/// A picture UV (`planar_uv`) into the atlas half: left for front/back, right for side faces. u stays
+/// inside its half (a hair short of the half's right edge), so nearest sampling never reads the other half.
+pub fn atlas_uv(uv: [f64; 2], side: bool, sprite_w: usize) -> [f64; 2] {
+    let w = sprite_w as f64;
+    let x = (uv[0] * w).clamp(0.0, w - 1e-3) + if side { w } else { 0.0 };
+    [x / (2.0 * w), uv[1]]
+}
+
 /// Fill order for a pixel's neighbours: the four sides first (nearer), then the corners.
 const NB8: [(i32, i32); 8] = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)];
 
@@ -32,6 +76,12 @@ pub fn texture_of(s: &Sprite, outline_dark: u8) -> Texture {
     if !filled.iter().any(|&f| f) {
         return Texture { w, h, px: vec![average; w * h], average };
     }
+    ring_fill(w, h, &mut px, &mut filled);
+    Texture { w, h, px, average }
+}
+
+/// Grows the `filled` pixels' colours into the others, one ring at a time (see `texture_of`).
+fn ring_fill(w: usize, h: usize, px: &mut [[u8; 3]], filled: &mut [bool]) {
     loop {
         let mut ring: Vec<(usize, [u8; 3])> = Vec::new();
         for y in 0..h as i32 {
@@ -61,7 +111,6 @@ pub fn texture_of(s: &Sprite, outline_dark: u8) -> Texture {
             filled[i] = true;
         }
     }
-    Texture { w, h, px, average }
 }
 
 fn mean(it: impl Iterator<Item = [u8; 3]>) -> Option<[u8; 3]> {
@@ -163,6 +212,45 @@ mod tests {
         // only outline: mean of the opaque pixels
         let k = texture_of(&sp(&["kk", "kk"]), 0);
         assert!(k.px.iter().all(|&p| p == [0, 0, 0]));
+    }
+
+    #[test]
+    fn atlas_side_half_has_no_dark_lines() {
+        // red | inner black line | blue, outlined
+        let s = sp(&[".kkkkk.", ".krkbk.", ".kkkkk."]);
+        let a = atlas_of(&s, 0);
+        assert_eq!((a.w, a.h), (14, 3));
+        // left half = the front texture
+        let f = texture_of(&s, 0);
+        for y in 0..3 {
+            assert_eq!(a.px[y * 14..y * 14 + 7], f.px[y * 7..y * 7 + 7]);
+        }
+        assert_eq!(a.px[3 + 14], [0, 0, 0]);
+        // right half: the line is refilled (from the left, red, first in fill order)
+        assert_eq!(a.px[7 + 3 + 14], R);
+        assert!(a.px.iter().skip(7).step_by(1).enumerate().all(|(k, p)| (k + 7) % 14 < 7 || *p == R || *p == B));
+        // dark grey (20) counts as near-black for the side; with nothing else left, side = front
+        let d = sp(&["kkkk", "kddk", "kkkk"]);
+        let ad = atlas_of(&d, 0);
+        assert_eq!(ad.px[4 + 1 + 8], ad.px[1 + 8]);
+        assert_eq!(atlas_of(&s, 0).px, a.px);
+    }
+
+    #[test]
+    fn side_faces_and_atlas_uv() {
+        assert!(!is_side([0.0, -1.0, 0.0]));
+        assert!(!is_side([0.3, 1.0, 0.2]));
+        assert!(is_side([1.0, 0.0, 0.0]));
+        assert!(is_side([0.0, 0.5, 1.0]));
+        assert!(!is_side([0.0, 0.0, 0.0]));
+        assert_eq!(atlas_uv([0.0, 0.3], false, 8), [0.0, 0.3]);
+        assert_eq!(atlas_uv([0.0, 0.3], true, 8), [0.5, 0.3]);
+        assert_eq!(atlas_uv([0.25, 1.0], true, 8), [0.625, 1.0]);
+        // the right edge stays inside its half for nearest sampling
+        let e = atlas_uv([1.0, 0.0], false, 8)[0];
+        assert!(e < 0.5 && (e * 16.0).floor() == 7.0);
+        let e = atlas_uv([1.0, 0.0], true, 8)[0];
+        assert!(e < 1.0 && (e * 16.0).floor() == 15.0);
     }
 
     #[test]

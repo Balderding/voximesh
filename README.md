@@ -75,15 +75,19 @@ Tests that need real model files read the folder in `VOXIMESH_TEST_DATA` (it hol
 - `--voxels`: converted rows also write `<name>.stage0.vox`, the stage 0 voxels (every voxel in the exact colour
   of the sprite pixel in front of it), for looking at in a voxel editor.
 - `--texture` (or the recipe key `"texture": true`): converted rows also write `<name>.png`, the sprite's own
-  pixels as a texture, and the OBJ gets one `vt` per vertex and a single material `textured` whose .mtl has
-  `map_Kd <name>.png` (Kd = the mean body colour) and the first line `# voximesh: texture nearest` (sample it
-  without filtering so the pixels stay crisp). UVs are a planar projection from the sprite camera: u = x / w,
-  v = 1 - y / h in sprite pixels, so the front shows the picture 1:1; sides streak the edge pixels along the
-  depth and the back shows the front mirrored. In the texture, outline pixels (pure black, or the dark border
-  with `outline_dark`) and transparent pixels take the nearest body colour, so the outline does not streak black
-  down the sides. The Blender `.glb` stays untextured. Slab rows (no recipe) are not textured. Without the
-  option every output is byte-identical to before. A stale `<name>.png` is removed only by a `--texture` run, and
-  a row whose texture would overwrite its own input is an error.
+  pixels as a texture. The OBJ keeps exactly the flat OBJ's `usemtl c_RRGGBB` groups, names and face order (uwr
+  takes the colour from the material name and skips UVs, so it shows the flat colours unchanged) and adds `vt`
+  lines and `f v/vt` faces; every material in the .mtl keeps its `Kd` and gets `map_Kd <name>.png`, and the .mtl
+  starts with `# voximesh: texture nearest` (sample without filtering so the pixels stay crisp). The Blender
+  `.glb` embeds the same PNG (sampler NEAREST, clamp to edge, `TEXCOORD_0`, `baseColorTexture`).
+  The PNG is a 2-wide atlas (2w x h). UVs are a planar projection from the sprite camera: u = x / w,
+  v = 1 - y / h in sprite pixels, so the front shows the picture 1:1 and the back shows it mirrored; both use the
+  left half. Side faces (normal more than 45 degrees from the camera axis) use the right half. In the left half,
+  outline pixels (pure black, or the dark border with `outline_dark`) and transparent pixels take the nearest
+  body colour. The right half also refills every near-black pixel (max(r, g, b) <= max(`outline_dark`, 40),
+  lines drawn inside the picture too), so sides streak body colours, never black lines. Slab rows (no recipe)
+  are not textured. Without the option every output is byte-identical to before. A stale `<name>.png` is removed
+  only by a `--texture` run, and a row whose texture would overwrite its own input is an error.
 - `--gate-pics <dir>` (or the env var `VOXIMESH_GATE_PICS`; the flag wins): folder of uwr's in-game 32x32 item
   pictures `<id>.png`. For an input whose name starts with a 3-digit id `NNN`, when `<dir>/NNN.png` exists and is
   32x32, the sprite gate (and the budget ladder) scores against that picture with the same rules (opaque black

@@ -590,12 +590,14 @@ fn texture_flag() {
     assert_eq!(std::fs::read(out.join("002.png")).unwrap()[..8], [137, 80, 78, 71, 13, 10, 26, 10]);
     let obj = std::fs::read_to_string(out.join("002.obj")).unwrap();
     let mtl = std::fs::read_to_string(out.join("002.mtl")).unwrap();
-    assert!(mtl.starts_with("# voximesh: texture nearest\nnewmtl textured\n"), "{mtl}");
-    assert!(mtl.contains("map_Kd 002.png\n"), "{mtl}");
+    assert!(mtl.starts_with("# voximesh: texture nearest\nnewmtl c_"), "{mtl}");
+    // every material keeps its Kd and gets the texture
+    assert_eq!(mtl.matches("newmtl ").count(), mtl.matches("map_Kd 002.png\n").count());
+    assert_eq!(mtl.matches("newmtl ").count(), mtl.matches("\nKd ").count());
     assert!(obj.contains("# texture: 002.png = sprite pixels, planar from the front, nearest\n"));
     let (b, (nv, nvt)) = uv_bounds(&obj);
-    assert_eq!(nv, nvt);
-    // the plank fills the picture: its UVs span it exactly
+    assert!(nvt >= nv);
+    // the plank fills the picture: front UVs span the left half, side UVs the right half of the atlas
     for (k, want) in b.iter().zip([0.0, 1.0, 0.0, 1.0]) {
         assert!((k - want).abs() < 1e-3, "{b:?}");
     }
@@ -605,13 +607,16 @@ fn texture_flag() {
     run(&[&s(&d.join("002-plank.png")), "-o", &s(&flat)]);
     let fobj = std::fs::read_to_string(flat.join("002.obj")).unwrap();
     assert!(!fobj.contains("vt ") && !flat.join("002.png").exists());
+    // without vt lines, /vt parts and comments it is the flat OBJ (uwr reads usemtl c_RRGGBB only)
     let strip = |o: &str| -> Vec<String> {
         o.lines()
-            .filter(|l| l.starts_with("f ") || l.starts_with("v "))
+            .filter(|l| !l.starts_with("vt ") && !l.starts_with('#'))
             .map(|l| l.split(' ').map(|p| p.split('/').next().unwrap()).collect::<Vec<_>>().join(" "))
             .collect()
     };
     assert_eq!(strip(&obj), strip(&fobj));
+    let png = std::fs::read(out.join("002.png")).unwrap();
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 16); // 2-wide atlas of the 8 px plank
     // two runs give the same bytes
     let again = d.join("again");
     run(&[&s(&d.join("002-plank.png")), "-o", &s(&again), "--texture"]);
@@ -640,7 +645,11 @@ fn texture_recipe_key_and_blender() {
     let row = &rows(&bl)[0];
     assert!(row.contains(r#""outputs": ["002-plank.obj", "002-plank.mtl", "002-plank.glb", "002-plank.png"]"#), "{row}");
     let (b, (nv, nvt)) = uv_bounds(&std::fs::read_to_string(bl.join("002-plank.obj")).unwrap());
-    assert_eq!(nv, nvt);
+    assert!(nvt >= nv);
+    // the glb embeds the texture
+    let glb = std::fs::read(bl.join("002-plank.glb")).unwrap();
+    let gj = String::from_utf8_lossy(&glb);
+    assert!(gj.contains("\"baseColorTexture\"") && gj.contains("\"TEXCOORD_0\"") && gj.contains("image/png"));
     for (k, want) in b.iter().zip([0.0, 1.0, 0.0, 1.0]) {
         assert!((k - want).abs() < 1e-3, "{b:?}");
     }
