@@ -20,9 +20,28 @@ fn pad(v: &mut Vec<u8>, with: u8) {
     }
 }
 
+/// What glTF cannot hold, as an error before anything is written: no triangle at all (an accessor needs a
+/// count of 1 or more and `materials` / `primitives` may not be empty), a face that names a missing vertex,
+/// and a coordinate that is not a finite 32-bit float (JSON has no NaN or infinity for min/max).
+fn check(m: &Mesh) -> Result<(), String> {
+    for (i, f) in m.faces.iter().enumerate() {
+        if let Some(&v) = f.v.iter().find(|&&v| v as usize >= m.verts.len()) {
+            return Err(format!("glb: face {i} uses vertex {v} of {}", m.verts.len()));
+        }
+    }
+    if let Some(i) = m.verts.iter().position(|p| p.iter().any(|&c| !(c as f32).is_finite())) {
+        return Err(format!("glb: vertex {i} is not finite"));
+    }
+    if !m.faces.iter().any(|f| f.v.len() >= 3) {
+        return Err("glb: the mesh has no triangles".to_string());
+    }
+    Ok(())
+}
+
 /// glTF 2.0 binary: triangulated, y-up via (x, y, z) -> (x, z, -y) (a rotation, winding kept),
 /// one primitive and one material per colour, shared POSITION accessor, u32 indices.
 pub fn write_glb(path: &Path, m: &Mesh) -> Result<(), String> {
+    check(m)?;
     let t = m.triangulated();
     let mut groups: BTreeMap<[u8; 3], Vec<u32>> = BTreeMap::new();
     for f in &t.faces {
@@ -91,20 +110,7 @@ pub fn write_glb(path: &Path, m: &Mesh) -> Result<(), String> {
         views.join(","),
         bin.len()
     );
-    let mut jb = json.into_bytes();
-    pad(&mut jb, b' ');
-    let total = 12 + 8 + jb.len() + 8 + bin.len();
-    let mut out: Vec<u8> = Vec::with_capacity(total);
-    out.extend_from_slice(b"glTF");
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&(total as u32).to_le_bytes());
-    out.extend_from_slice(&(jb.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-    out.extend_from_slice(&jb);
-    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x004E4942u32.to_le_bytes());
-    out.extend_from_slice(&bin);
-    std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(path, glb_bytes(json, bin)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The glTF texture parts: one texture from the image in buffer view `image_view`, sampled NEAREST/NEAREST,
@@ -137,6 +143,7 @@ fn glb_bytes(json: String, bin: Vec<u8>) -> Vec<u8> {
 /// with equal vertex and UV share one glTF vertex, and each colour's material is named c_RRGGBB with
 /// `baseColorTexture` and baseColorFactor 1.
 pub fn write_glb_textured(path: &Path, m: &Mesh, uv: impl Fn([f64; 3], [f64; 3]) -> [f64; 2], png: &[u8]) -> Result<(), String> {
+    check(m)?;
     let t = m.triangulated();
     let mut index_of: BTreeMap<(u32, u64, u64), u32> = BTreeMap::new();
     let mut pos: Vec<[f32; 3]> = Vec::new();
@@ -152,6 +159,9 @@ pub fn write_glb_textured(path: &Path, m: &Mesh, uv: impl Fn([f64; 3], [f64; 3])
             let p = t.verts[v as usize];
             let q = uv(p, n);
             let (u, w) = (q[0] as f32, (1.0 - q[1]) as f32);
+            if !u.is_finite() || !w.is_finite() {
+                return Err("glb: a texture coordinate is not finite".to_string());
+            }
             let k = *index_of.entry((v, u.to_bits() as u64, w.to_bits() as u64)).or_insert_with(|| {
                 pos.push([p[0] as f32, p[2] as f32, -p[1] as f32]);
                 tex.push([u, w]);
@@ -234,9 +244,242 @@ pub fn write_glb_textured(path: &Path, m: &Mesh, uv: impl Fn([f64; 3], [f64; 3])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::Json;
+    use crate::mesh::tests::{cube, tjunction_box};
 
     fn u32_at(b: &[u8], o: usize) -> u32 {
         u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    }
+
+    fn get<'a>(j: &'a Json, k: &str) -> Option<&'a Json> {
+        match j {
+            Json::Obj(o) => o.iter().find(|(n, _)| n == k).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn arr<'a>(j: &'a Json, k: &str) -> &'a [Json] {
+        match get(j, k) {
+            Some(Json::Arr(a)) => a,
+            _ => &[],
+        }
+    }
+    fn num(j: &Json, k: &str) -> Option<f64> {
+        match get(j, k) {
+            Some(Json::Num(n)) => Some(*n),
+            _ => None,
+        }
+    }
+    fn idx(j: &Json, k: &str) -> usize {
+        let n = num(j, k).unwrap_or_else(|| panic!("no {k}"));
+        assert!(n >= 0.0 && n.fract() == 0.0, "{k} = {n}");
+        n as usize
+    }
+
+    /// The glTF 2.0 rules a strict validator checks on a file of this writer's kind. Returns the
+    /// vertices (glTF space), the triangles and each triangle's material.
+    fn validate(b: &[u8]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<usize>) {
+        // container: header, a JSON chunk padded with spaces, a BIN chunk padded with zeros
+        assert_eq!(&b[0..4], b"glTF");
+        assert_eq!(u32_at(b, 4), 2);
+        assert_eq!(u32_at(b, 8) as usize, b.len());
+        assert_eq!(b.len() % 4, 0);
+        let jl = u32_at(b, 12) as usize;
+        assert_eq!(u32_at(b, 16), 0x4E4F534A);
+        assert_eq!(jl % 4, 0);
+        let text = std::str::from_utf8(&b[20..20 + jl]).unwrap();
+        assert!(text.is_ascii());
+        let bo = 20 + jl;
+        let bl = u32_at(b, bo) as usize;
+        assert_eq!(u32_at(b, bo + 4), 0x004E4942);
+        assert_eq!((bl % 4, bo + 8 + bl), (0, b.len()), "one BIN chunk, the last");
+        let bin = &b[bo + 8..];
+        let j = crate::json::parse(text).unwrap();
+        assert_eq!(get(get(&j, "asset").unwrap(), "version"), Some(&Json::Str("2.0".into())));
+        // buffer
+        let buffers = arr(&j, "buffers");
+        assert_eq!(buffers.len(), 1);
+        assert!(get(&buffers[0], "uri").is_none());
+        let blen = idx(&buffers[0], "byteLength");
+        assert!(blen >= 1 && blen <= bl && bl - blen <= 3, "buffer {blen} in a chunk of {bl}");
+        assert!(bin[blen..].iter().all(|&x| x == 0));
+        // buffer views
+        let views = arr(&j, "bufferViews");
+        let mut view_use = vec![""; views.len()];
+        for v in views {
+            assert_eq!(idx(v, "buffer"), 0);
+            let (off, len) = (num(v, "byteOffset").unwrap_or(0.0) as usize, idx(v, "byteLength"));
+            assert!(len >= 1 && off + len <= blen, "view {off}+{len} in {blen}");
+            assert!(matches!(num(v, "target"), None | Some(34962.0) | Some(34963.0)));
+            assert!(get(v, "byteStride").is_none());
+        }
+        // accessors
+        let accs = arr(&j, "accessors");
+        let acc = |a: usize, kind: &'static str, ctype: f64, ty: &str, view_use: &mut Vec<&'static str>| -> (usize, usize) {
+            let a = &accs[a];
+            assert_eq!(num(a, "componentType"), Some(ctype));
+            assert_eq!(get(a, "type"), Some(&Json::Str(ty.into())));
+            let count = idx(a, "count");
+            assert!(count >= 1);
+            let v = idx(a, "bufferView");
+            assert!(view_use[v].is_empty() || view_use[v] == kind, "view {v} used as {} and {kind}", view_use[v]);
+            view_use[v] = kind;
+            assert_eq!(num(&views[v], "target"), Some(if kind == "index" { 34963.0 } else { 34962.0 }));
+            let off = num(&views[v], "byteOffset").unwrap_or(0.0) as usize + num(a, "byteOffset").unwrap_or(0.0) as usize;
+            assert_eq!(off % 4, 0, "accessor data must start on a multiple of its component size");
+            let comps = match ty {
+                "SCALAR" => 1,
+                "VEC2" => 2,
+                _ => 3,
+            };
+            assert!(num(a, "byteOffset").unwrap_or(0.0) as usize + count * comps * 4 <= idx(&views[v], "byteLength"));
+            (off, count)
+        };
+        let f32_at = |o: usize| f32::from_le_bytes(bin[o..o + 4].try_into().unwrap());
+        let materials = arr(&j, "materials");
+        let meshes = arr(&j, "meshes");
+        assert_eq!(meshes.len(), 1);
+        let prims = arr(&meshes[0], "primitives");
+        assert!(!prims.is_empty());
+        let (mut pos, mut tris, mut tri_mat) = (Vec::new(), Vec::new(), Vec::new());
+        for (pi, p) in prims.iter().enumerate() {
+            assert_eq!(num(p, "mode").unwrap_or(4.0), 4.0);
+            let at = get(p, "attributes").unwrap();
+            let pa = idx(at, "POSITION");
+            let (po, pn) = acc(pa, "vertex", 5126.0, "VEC3", &mut view_use);
+            // POSITION: finite, min and max present and exact
+            let ps: Vec<[f32; 3]> = (0..pn).map(|i| [f32_at(po + i * 12), f32_at(po + i * 12 + 4), f32_at(po + i * 12 + 8)]).collect();
+            assert!(ps.iter().flatten().all(|c| c.is_finite()));
+            for (key, pick) in [("min", f32::min as fn(f32, f32) -> f32), ("max", f32::max)] {
+                let want = arr(&accs[pa], key);
+                assert_eq!(want.len(), 3, "POSITION needs {key}");
+                for k in 0..3 {
+                    let real = ps.iter().map(|q| q[k]).reduce(pick).unwrap();
+                    let Json::Num(w) = want[k] else { panic!("{key}") };
+                    assert_eq!(w as f32, real, "{key}[{k}]");
+                }
+            }
+            if pi == 0 {
+                pos = ps;
+            }
+            let mat = idx(p, "material");
+            let m = &materials[mat];
+            let pbr = get(m, "pbrMetallicRoughness").unwrap();
+            let f = arr(pbr, "baseColorFactor");
+            assert_eq!(f.len(), 4);
+            assert!(f.iter().all(|c| matches!(c, Json::Num(n) if (0.0..=1.0).contains(n))));
+            for k in ["metallicFactor", "roughnessFactor"] {
+                assert!((0.0..=1.0).contains(&num(pbr, k).unwrap()));
+            }
+            match get(at, "TEXCOORD_0") {
+                Some(_) => {
+                    let (to, tn) = acc(idx(at, "TEXCOORD_0"), "vertex", 5126.0, "VEC2", &mut view_use);
+                    assert_eq!(tn, pn, "every attribute of a primitive has the same count");
+                    assert!((0..tn * 2).all(|i| f32_at(to + i * 4).is_finite()));
+                    let bt = get(pbr, "baseColorTexture").unwrap();
+                    assert_eq!(num(bt, "texCoord").unwrap_or(0.0), 0.0);
+                    let tex = &arr(&j, "textures")[idx(bt, "index")];
+                    let smp = &arr(&j, "samplers")[idx(tex, "sampler")];
+                    assert!(matches!(num(smp, "magFilter"), None | Some(9728.0) | Some(9729.0)));
+                    assert!(matches!(num(smp, "minFilter"), None | Some(9728.0) | Some(9729.0) | Some(9984.0) | Some(9985.0) | Some(9986.0) | Some(9987.0)));
+                    for k in ["wrapS", "wrapT"] {
+                        assert!(matches!(num(smp, k), None | Some(33071.0) | Some(33648.0) | Some(10497.0)));
+                    }
+                    let img = &arr(&j, "images")[idx(tex, "source")];
+                    assert_eq!(get(img, "mimeType"), Some(&Json::Str("image/png".into())));
+                    assert!(get(img, "uri").is_none());
+                    let iv = idx(img, "bufferView");
+                    assert!(view_use[iv].is_empty() || view_use[iv] == "image");
+                    view_use[iv] = "image";
+                    assert!(get(&views[iv], "target").is_none(), "an image view has no target");
+                    let io = num(&views[iv], "byteOffset").unwrap_or(0.0) as usize;
+                    let png = &bin[io..io + idx(&views[iv], "byteLength")];
+                    assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+                    crate::png::png_decode(png).unwrap();
+                }
+                None => assert!(get(pbr, "baseColorTexture").is_none(), "a texture needs TEXCOORD_0"),
+            }
+            let (io, n) = acc(idx(p, "indices"), "index", 5125.0, "SCALAR", &mut view_use);
+            assert_eq!(n % 3, 0);
+            for t in 0..n / 3 {
+                let v = [u32_at(bin, io + t * 12), u32_at(bin, io + t * 12 + 4), u32_at(bin, io + t * 12 + 8)];
+                assert!(v.iter().all(|&i| (i as usize) < pn), "index {v:?} of {pn}");
+                tris.push(v);
+                tri_mat.push(mat);
+            }
+        }
+        assert!(view_use.iter().all(|u| !u.is_empty()), "unused buffer view: {view_use:?}");
+        // scene -> node -> mesh
+        let scenes = arr(&j, "scenes");
+        let nodes = arr(&j, "nodes");
+        assert!(idx(&j, "scene") < scenes.len());
+        for s in scenes {
+            for n in arr(s, "nodes") {
+                let Json::Num(n) = n else { panic!("node") };
+                assert_eq!(idx(&nodes[*n as usize], "mesh"), 0);
+            }
+        }
+        (pos, tris, tri_mat)
+    }
+
+    /// Triangle normals (counter-clockwise = front, as glTF has it) point away from the mesh's middle.
+    fn winding_outward(pos: &[[f32; 3]], tris: &[[u32; 3]]) -> bool {
+        let n = pos.len() as f32;
+        let mid = [0, 1, 2].map(|k| pos.iter().map(|p| p[k]).sum::<f32>() / n);
+        tris.iter().all(|t| {
+            let [a, b, c] = t.map(|i| pos[i as usize]);
+            let (u, v) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
+            let nrm = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            (0..3).map(|k| nrm[k] * (a[k] - mid[k])).sum::<f32>() > 0.0
+        })
+    }
+
+    #[test]
+    fn glb_passes_the_strict_rules() {
+        let dir = crate::testutil::tmp("glb_strict");
+        let png = crate::png::png_encode_rgb(2, 1, &[[1, 2, 3], [4, 5, 6]]);
+        let uv = |p: [f64; 3], n: [f64; 3]| [(p[0] / 8.0 + if n[1].abs() < 0.5 { 0.5 } else { 0.0 }).clamp(0.0, 1.0), p[2].clamp(0.0, 1.0)];
+        for (name, m) in [("plate", crate::out_obj::tests::plate_mesh()), ("cube", cube(0.0)), ("tj", tjunction_box())] {
+            let p = dir.join(format!("{name}.glb"));
+            write_glb(&p, &m).unwrap();
+            let (pos, tris, _) = validate(&std::fs::read(&p).unwrap());
+            assert_eq!(tris.len(), m.tri_count());
+            assert!(winding_outward(&pos, &tris), "{name}");
+            // y-up: glTF y is the mesh's z
+            let hi = |k: usize| pos.iter().map(|q| q[k]).fold(f32::MIN, f32::max);
+            let mz = m.verts.iter().map(|q| q[2]).fold(f64::MIN, f64::max) as f32;
+            assert_eq!(hi(1), mz);
+            let p = dir.join(format!("{name}-t.glb"));
+            write_glb_textured(&p, &m, uv, &png).unwrap();
+            let (pos, tris, _) = validate(&std::fs::read(&p).unwrap());
+            assert_eq!(tris.len(), m.tri_count());
+            assert!(winding_outward(&pos, &tris), "{name} textured");
+        }
+    }
+
+    #[test]
+    fn glb_refuses_what_it_cannot_write_validly() {
+        let dir = crate::testutil::tmp("glb_refuse");
+        let p = dir.join("x.glb");
+        let png = crate::png::png_encode_rgb(1, 1, &[[1, 2, 3]]);
+        let uv = |_: [f64; 3], _: [f64; 3]| [0.0, 0.0];
+        let both = |m: &Mesh| (write_glb(&p, m).unwrap_err(), write_glb_textured(&p, m, uv, &png).unwrap_err());
+        // no triangle: an accessor of count 0 and empty arrays are not valid glTF
+        assert_eq!(both(&Mesh::default()), ("glb: the mesh has no triangles".to_string(), "glb: the mesh has no triangles".to_string()));
+        // a vertex that is not a number
+        let mut m = cube(0.0);
+        m.verts[3][1] = f64::NAN;
+        assert_eq!(both(&m).0, "glb: vertex 3 is not finite");
+        let mut m = cube(0.0);
+        m.verts[2][0] = 1e300; // finite as f64, infinite as f32
+        assert_eq!(both(&m).1, "glb: vertex 2 is not finite");
+        // a face that names a vertex that is not there
+        let mut m = cube(0.0);
+        m.faces[1].v[0] = 99;
+        assert_eq!(both(&m).0, "glb: face 1 uses vertex 99 of 8");
+        // a texture coordinate that is not a number
+        let bad_uv = |_: [f64; 3], _: [f64; 3]| [f64::NAN, 0.0];
+        assert_eq!(write_glb_textured(&p, &cube(0.0), bad_uv, &png).unwrap_err(), "glb: a texture coordinate is not finite");
+        assert!(!p.exists());
     }
 
     #[test]
