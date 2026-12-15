@@ -84,7 +84,7 @@ fn readme_lists_every_recipe_key() {
     assert_eq!(sorted(&doc_part), sorted(&part), "README part key table vs PART_KEYS");
     // shapes and their numbers: every match arm `"slab" => &["thickness"]` of recipe.rs is in the shape table
     let arms = &RECIPE[RECIPE.find("let shape_keys").unwrap()..];
-    let arms = &arms[..arms.find("o => return").unwrap()];
+    let arms = &arms[..arms.find("        o =>").expect("the catch-all arm `o =>` of shape_keys")];
     let shape_rows: Vec<&str> = README.lines().filter(|l| l.starts_with("| `") && shapes.iter().any(|s| l.starts_with(&format!("| `{s}`")))).collect();
     let mut seen = 0;
     for arm in arms.lines().filter(|l| l.contains("=>") && l.contains('"')) {

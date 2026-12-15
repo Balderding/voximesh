@@ -159,7 +159,11 @@ fn inputs(name: &str) -> PathBuf {
 }
 
 fn batch(inp: &Path, out: &Path, extra: &[&str]) -> i32 {
-    let mut args = vec!["--batch".to_string(), s(inp), "-o".into(), s(out), "--jobs".into(), "2".into()];
+    // --jobs 2 unless the caller sets its own (an option may be given only once)
+    let mut args = vec!["--batch".to_string(), s(inp), "-o".into(), s(out)];
+    if !extra.contains(&"--jobs") {
+        args.extend(["--jobs".to_string(), "2".to_string()]);
+    }
     args.extend(extra.iter().map(|a| a.to_string()));
     let o = Command::new(env!("CARGO_BIN_EXE_voximesh"))
         .args(&args)
