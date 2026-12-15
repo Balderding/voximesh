@@ -111,6 +111,7 @@ All but `voximesh_recipe` and `parts` are optional. An unknown key is an error r
 | `band` | 0.5 | how far the smooth surface may move from the voxel surface, in sprite pixels (above 0 up to 0.5); smaller stays closer to the voxels |
 | `colour` | `part` | `part`: one flat colour per part, the part's representative tone (of the part's own colours, the one closest in sum to the part's mean colour in each 8 x 8 cell block of the sprite gate, so shading does not pull it to the darkest tone; black and dark-outline pixels left out); `gradient`: a 16-step gradient of the part's own tones |
 | `texture` | false | true: write the sprite's pixels as a texture, as `--texture` (either one turns it on) |
+| `soften` | 0 | 0 to 16. Above 0: outline stair steps up to N pixels long are straightened (for big pictures whose outlines step by several pixels; real corners stay) |
 
 ### Part keys
 
@@ -135,6 +136,8 @@ pixels, above 0 and up to 128 (`falloff` and `axis` aside):
 | `blade` (`taper`) | `spine`, `edge`, `axis` (default `auto`) | depth along the middle line (spine) and at the cutting edges, tapering across the part |
 | `ball` (`sphere`) | `radius` (optional) | a sphere-like bulge; radius defaults to fit the part |
 | `rim` (`extrude-rim`) | `width`, `rim`, `inner` | depth `rim` within `width` pixels of the part's edge, `inner` further in |
+| `crate` | `cells` (1 to 16, optional) | a box drawn in 3/4 view (front, top and side face visible) becomes a true cuboid: the three drawn faces give width, height and depth; each face takes its colours from its own part of the picture in `cells` x `cells` colour cells, hidden faces copy the opposite face. Gated posed as drawn, then written standing level (a pure rotation) |
+| `puff` | `depth` (optional) | a round bulge whose depth follows the distance to the outline (round kernels, grips); `depth` is the total depth in sprite pixels |
 
 ### Multi-piece items
 

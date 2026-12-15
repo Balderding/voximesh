@@ -20,6 +20,12 @@ pub enum Shape {
     Blade { spine: f64, edge: f64, axis: Axis },
     Ball { radius: Option<f64> },
     Rim { width: f64, rim: f64, inner: f64 },
+    /// A box drawn in 3/4 view (three faces visible), rebuilt as a true cuboid posed as drawn;
+    /// `cells` > 1 splits the longest edge into that many colour cells (the others in proportion).
+    Crate { cells: usize },
+    /// A round puff: the depth follows the distance to the part's outline (a circle arc from the
+    /// edge to the middle); `depth` is the full depth at the middle (default: the part's width there).
+    Puff { depth: Option<f64> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,16 +71,19 @@ pub struct Recipe {
     pub merge: u32,
     /// Also write the sprite's pixels as a texture (`<stem>.png`, OBJ with UVs); like `--texture`.
     pub texture: bool,
+    /// Above 0: outlines are straightened over stair steps up to this many pixels long (for big
+    /// pictures whose outlines step by several pixels); see `outline2d::soften_loops`.
+    pub soften: f64,
 }
 
-const TOP_KEYS: [&str; 14] = [
+const TOP_KEYS: [&str; 15] = [
     "voximesh_recipe", "item", "scale", "outline", "pieces", "colour", "band", "floor_deg", "smooth", "parts", "drop",
-    "outline_dark", "merge", "texture",
+    "outline_dark", "merge", "texture", "soften",
 ];
 const PART_KEYS: [&str; 6] = ["name", "regions", "colours", "rest", "recipe", "shift"];
 /// Every key some shape takes, and every shape name with its aliases (for guesses at a misspelt word).
-const SHAPE_KEYS: [&str; 10] = ["thickness", "depth", "axis", "radius", "centre", "rim", "falloff", "spine", "edge", "width"];
-const KINDS: [&str; 11] = ["slab", "box", "roll", "cylinder", "dome", "blade", "taper", "ball", "sphere", "rim", "extrude-rim"];
+const SHAPE_KEYS: [&str; 12] = ["thickness", "depth", "axis", "radius", "centre", "rim", "falloff", "spine", "edge", "width", "inner", "cells"];
+const KINDS: [&str; 13] = ["slab", "box", "roll", "cylinder", "dome", "blade", "taper", "ball", "sphere", "rim", "extrude-rim", "crate", "puff"];
 
 /// A value as an error message shows it: scalars as written (long strings cut), lists and objects by kind.
 fn show(v: &Json) -> String {
@@ -229,9 +238,11 @@ fn part_body(o: &[(String, Json)], name: String) -> Result<PartSpec, String> {
         "blade" | "taper" => &["spine", "edge", "axis"],
         "ball" | "sphere" => &["radius"],
         "rim" | "extrude-rim" => &["width", "rim", "inner"],
+        "crate" => &["cells"],
+        "puff" => &["depth"],
         o => {
             return Err(format!(
-                "recipe: part {name} has unknown recipe {o}{}; the recipes are slab, box, roll (cylinder), dome, blade (taper), ball (sphere), rim (extrude-rim)",
+                "recipe: part {name} has unknown recipe {o}{}; the recipes are slab, box, roll (cylinder), dome, blade (taper), ball (sphere), rim (extrude-rim), crate, puff",
                 guess(o, &KINDS)
             ))
         }
@@ -261,6 +272,19 @@ fn part_body(o: &[(String, Json)], name: String) -> Result<PartSpec, String> {
         },
         "blade" | "taper" => Shape::Blade { spine: need("spine")?, edge: need("edge")?, axis: ax(Axis::Auto)? },
         "ball" | "sphere" => Shape::Ball { radius: opt_len("radius")? },
+        "crate" => Shape::Crate {
+            cells: match get("cells") {
+                None => 1,
+                Some(v) => {
+                    let n = whole("cells", v)?;
+                    if !(1..=16).contains(&n) {
+                        return Err(format!("recipe: cells {n} is outside [1, 16]"));
+                    }
+                    n as usize
+                }
+            },
+        },
+        "puff" => Shape::Puff { depth: opt_len("depth")? },
         _ => Shape::Rim { width: need("width")?, rim: need("rim")?, inner: need("inner")? },
     };
     let mut regions = Vec::new();
@@ -395,7 +419,8 @@ pub fn parse_recipe(text_in: &str) -> Result<Recipe, String> {
         }
     };
     let texture = get("texture").map(|v| boolean("texture", v)).unwrap_or(Ok(false))?;
-    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, smooth, parts, drop, outline_dark, merge, texture })
+    let soften = get("soften").map(|v| range("soften", v, 0.0, 16.0, false)).unwrap_or(Ok(0.0))?;
+    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, smooth, parts, drop, outline_dark, merge, texture, soften })
 }
 
 /// The region map the recipe sees (its outline rule, dark threshold and merge distance).
@@ -523,6 +548,10 @@ mod tests {
         assert!(matches!(shape_of("sphere", ""), Shape::Ball { radius: None }));
         assert!(matches!(shape_of("extrude-rim", r#","width":1,"rim":1,"inner":1"#), Shape::Rim { .. }));
         assert!(matches!(shape_of("dome", r#","centre":2,"rim":1"#), Shape::Dome { falloff, .. } if falloff == 2.0));
+        assert_eq!(shape_of("crate", ""), Shape::Crate { cells: 1 });
+        assert_eq!(shape_of("crate", r#","cells":8"#), Shape::Crate { cells: 8 });
+        assert_eq!(shape_of("puff", ""), Shape::Puff { depth: None });
+        assert_eq!(shape_of("puff", r#","depth":6"#), Shape::Puff { depth: Some(6.0) });
     }
 
     #[test]
@@ -557,6 +586,11 @@ mod tests {
         assert!(parse_recipe(&one(r#","texture":true"#)).unwrap().texture);
         assert!(!parse_recipe(&one(r#","texture":false"#)).unwrap().texture);
         assert!(bad(one(r#","texture":1"#)).contains("texture must be true or false, got 1"));
+        assert_eq!(r.soften, 0.0);
+        assert_eq!(parse_recipe(&one(r#","soften":8"#)).unwrap().soften, 8.0);
+        assert!(bad(one(r#","soften":17"#)).contains("soften 17"));
+        let e = bad(one("").replace(r#""recipe":"slab","thickness":1"#, r#""recipe":"crate","cells":17"#));
+        assert!(e.contains("cells 17"), "{e}");
     }
 
     #[test]
@@ -602,7 +636,7 @@ mod tests {
         let e = bad(one("").replace(r#""recipe":"slab""#, r#""recipe":"slap""#));
         assert_eq!(
             e,
-            "recipe: part p has unknown recipe slap (did you mean slab?); the recipes are slab, box, roll (cylinder), dome, blade (taper), ball (sphere), rim (extrude-rim)"
+            "recipe: part p has unknown recipe slap (did you mean slab?); the recipes are slab, box, roll (cylinder), dome, blade (taper), ball (sphere), rim (extrude-rim), crate, puff"
         );
         assert_eq!(bad(one(r#","outline":"kep""#)), "recipe: outline kep is not drop or keep");
     }

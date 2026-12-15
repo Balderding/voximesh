@@ -588,9 +588,121 @@ pub fn smooth_loops_k(mask: &[bool], w: usize, h: usize, cells: Option<&Cells>, 
     (scaled(smooth_loops_cells(&m, wd, hd, cd.as_ref()), d), scaled(pixel_loops(&m, wd, hd), d))
 }
 
+/// One pixel-path loop (corners only, every edge a run along an axis) straightened over its stair
+/// steps. A run is a step when it is at most `n` px long and the outline turns one way at its start
+/// and the other way at its end (a stair, not the end of a bar or a bump): a step gives only its
+/// midpoint, so a stair becomes the line through its step midpoints. Every other run keeps its two
+/// ends, pulled in by half the step next to it. Points that are not a corner between two kept runs
+/// are then rounded by two rounds of corner cutting. A loop without steps is returned as it is.
+fn soften_one(p: &Loop, n: f64) -> Loop {
+    let m = p.len();
+    if m < 4 {
+        return p.clone();
+    }
+    let at = |i: usize| p[i % m];
+    let len: Vec<f64> = (0..m).map(|i| (at(i + 1).0 - at(i).0).abs() + (at(i + 1).1 - at(i).1).abs()).collect();
+    // turn at vertex i: left (> 0) or right (< 0)
+    let turn: Vec<bool> = (0..m)
+        .map(|i| {
+            let (a, b, c) = (at(i + m - 1), at(i), at(i + 1));
+            (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0) > 0.0
+        })
+        .collect();
+    let step: Vec<bool> = (0..m).map(|i| len[i] <= n + 1e-9 && turn[i] != turn[(i + 1) % m]).collect();
+    if !step.iter().any(|&b| b) {
+        return p.clone();
+    }
+    let mut pts: Vec<((f64, f64), bool)> = Vec::new();
+    let mut push = |q: (f64, f64), pin: bool| match pts.last_mut() {
+        Some(l) if l.0 == q => l.1 |= pin,
+        _ => pts.push((q, pin)),
+    };
+    for i in 0..m {
+        let (a, b) = (at(i), at(i + 1));
+        if step[i] {
+            push((0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1)), false);
+            continue;
+        }
+        let dir = ((b.0 - a.0) / len[i], (b.1 - a.1) / len[i]);
+        let (prev, next) = ((i + m - 1) % m, (i + 1) % m);
+        let ca = if step[prev] { (len[prev] / 2.0).min(len[i] / 3.0) } else { 0.0 };
+        let cb = if step[next] { (len[next] / 2.0).min(len[i] / 3.0) } else { 0.0 };
+        push((a.0 + dir.0 * ca, a.1 + dir.1 * ca), ca == 0.0);
+        push((b.0 - dir.0 * cb, b.1 - dir.1 * cb), cb == 0.0);
+    }
+    if pts.len() > 1 && pts[0].0 == pts[pts.len() - 1].0 {
+        let last = pts.pop().expect("point");
+        pts[0].1 |= last.1;
+    }
+    for _ in 0..2 {
+        let k = pts.len();
+        let mut out = Vec::with_capacity(2 * k);
+        for i in 0..k {
+            let (q, pin) = pts[i];
+            if pin {
+                out.push((q, true));
+                continue;
+            }
+            let (a, b) = (pts[(i + k - 1) % k].0, pts[(i + 1) % k].0);
+            out.push(((0.75 * q.0 + 0.25 * a.0, 0.75 * q.1 + 0.25 * a.1), false));
+            out.push(((0.75 * q.0 + 0.25 * b.0, 0.75 * q.1 + 0.25 * b.1), false));
+        }
+        pts = out;
+    }
+    let out = simplify(&pts.iter().map(|q| q.0).collect::<Vec<_>>());
+    if out.len() < 3 { p.clone() } else { out }
+}
+
+/// Boundary loops straightened over stair steps up to `n` px long (recipe `soften`), for pictures
+/// whose outlines step by several pixels where `smooth_loops` (half a pixel at most) keeps every
+/// step. Nothing holds a pixel's majority here: the sprite gate is the check.
+/// Returns (softened loops, pixel-path loops) in the same order.
+pub fn soften_loops(mask: &[bool], w: usize, h: usize, n: f64) -> (Vec<Loop>, Vec<Loop>) {
+    let paths = pixel_loops(mask, w, h);
+    (paths.iter().map(|p| soften_one(p, n)).collect(), paths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soften_straightens_big_steps() {
+        // a right triangle drawn in 4 x 4 blocks: `smooth_loops` keeps its 4-px steps, soften 4 turns
+        // the stair side into one line (u + v the same all along it)
+        let (w, h) = (40, 40);
+        let px: Vec<(usize, usize)> =
+            (4..36).flat_map(|y| (4..36).map(move |x| (x, y))).filter(|&(x, y)| x / 4 >= y / 4).collect();
+        let m = mask_of(w, h, &px);
+        let off = |loops: &[Loop]| {
+            let (mut lo, mut hi, mut seen) = (f64::INFINITY, f64::NEG_INFINITY, 0);
+            for lp in loops {
+                for i in 0..lp.len() {
+                    let (a, b) = (lp[i], lp[(i + 1) % lp.len()]);
+                    for s in 0..=8 {
+                        let f = s as f64 / 8.0;
+                        let (u, v) = (a.0 + f * (b.0 - a.0), a.1 + f * (b.1 - a.1));
+                        if (10.0..30.0).contains(&u) && (10.0..30.0).contains(&v) {
+                            (lo, hi) = (lo.min(u + v), hi.max(u + v));
+                            seen += 1;
+                        }
+                    }
+                }
+            }
+            assert!(seen >= 4, "{seen} points on the stair side");
+            hi - lo
+        };
+        assert!(off(&smooth_loops(&m, w, h)) > 2.0);
+        let (soft, paths) = soften_loops(&m, w, h, 4.0);
+        assert_eq!((soft.len(), paths), (1, pixel_loops(&m, w, h)));
+        assert!(off(&soft) < 0.05, "stair side is off the line by {}", off(&soft));
+        // the two long sides and their corner stay
+        assert!(soft[0].contains(&(36.0, 4.0)), "{:?}", soft[0]);
+        // a square has no stair: unchanged, as is every loop when the steps are longer than n
+        let sq = mask_of(8, 8, &(1..5).flat_map(|y| (1..5).map(move |x| (x, y))).collect::<Vec<_>>());
+        assert_eq!(soften_loops(&sq, 8, 8, 8.0).0, pixel_loops(&sq, 8, 8));
+        assert_eq!(soften_loops(&m, w, h, 3.0).0, pixel_loops(&m, w, h));
+    }
 
     fn up2(m: &[bool], w: usize, h: usize) -> Vec<bool> {
         (0..4 * w * h).map(|i| m[(i % (2 * w)) / 2 + ((i / (2 * w)) / 2) * w]).collect()

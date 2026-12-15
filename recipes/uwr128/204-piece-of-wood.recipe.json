@@ -1,10 +1,10 @@
 {
   "voximesh_recipe": 1,
-  "item": "piece of wood, 128 px picture (plank, 2x4 thickness)",
+  "item": "piece of wood, 128 px picture (plank, as deep as it is drawn thick: 13 px)",
   "scale": 1,
   "outline_dark": 11,
   "merge": 50,
   "parts": [
-    {"name": "plank", "rest": true, "recipe": "box", "depth": 10}
+    {"name": "plank", "rest": true, "recipe": "box", "depth": 13}
   ]
 }

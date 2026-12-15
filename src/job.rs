@@ -544,6 +544,8 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         }
     }
     let (limit, c, um, rep, sc, sc_orig, fails, tries) = chosen.expect("ladder has at least one budget");
+    // a crate was gated as drawn; it is written standing level (a rigid turn of the gated mesh)
+    let (c, um) = if so.crates.is_empty() { (c, um) } else { let c = crate::convert::stand_up(c, &so); let um = uwr_mesh(&c, &so); (c, um) };
     r.tries = tries;
     r.silhouette = Some(sc.silhouette);
     r.colour = Some(sc.colour);

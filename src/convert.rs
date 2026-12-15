@@ -7,7 +7,7 @@ use crate::decimate::decimate;
 use crate::mesh::{LabeledMesh, Mesh};
 use crate::out_obj::to_uwr_space;
 use crate::recipe::{ColourMode, Pieces, Recipe};
-use crate::stage0::{PartInfo, Solid};
+use crate::stage0::{Crate, PartInfo, Solid};
 use std::collections::BTreeMap;
 
 pub struct Converted {
@@ -51,6 +51,13 @@ fn smooth(so: &Solid, r: &Recipe, tri_budget: usize) -> Smoothed {
         }
         pair_set.insert((b, pt), 0);
     }
+    // a crate body is written as its exact cuboid (below), not contoured from its voxels
+    for c in &so.crates {
+        bounds.remove(&c.body);
+        for &pt in &c.parts {
+            pair_set.insert((c.body, pt), 0);
+        }
+    }
     assert!(pair_set.len() <= u16::MAX as usize + 1, "{} (body, part) pairs exceed the label range", pair_set.len());
     let pairs: Vec<(u16, u16)> = pair_set.keys().copied().collect();
     for (k, v) in pair_set.values_mut().enumerate() {
@@ -87,18 +94,73 @@ fn smooth(so: &Solid, r: &Recipe, tri_budget: usize) -> Smoothed {
     // but two bodies can touch at a pixel corner (bodies are 4-connected front pieces); there and
     // across narrow gaps the fields also see the other body. Contact is reported by `touching`.
     let all = Occ { w: so.w, d: so.d, h: so.h, label: so.part.clone() };
-    let reached = {
+    let crate_tris: usize = so.crates.iter().map(crate_triangles).sum();
+    let mut reached = if lm.tris.is_empty() {
+        0
+    } else {
         let band = BandField::new(&all, p.band);
         let out = OutwardField::new(&all, r.scale);
         drop(all);
-        decimate(&mut lm, tri_budget, &|v| band.get(v), &|v| out.get(v))
+        decimate(&mut lm, tri_budget.saturating_sub(crate_tris), &|v| band.get(v), &|v| out.get(v))
     };
+    for c in &so.crates {
+        add_crate(&mut lm, c, so.scale as f64, so.y_mid, [0, 1, 2].map(|a| pair_set[&(c.body, c.parts[a])]));
+    }
+    reached += crate_tris;
     Smoothed {
         lm,
         pairs,
         #[cfg(test)]
         triangles_before,
         reached,
+    }
+}
+
+/// Triangles of a crate's cuboid: two per colour cell, on six faces.
+fn crate_triangles(c: &Crate) -> usize {
+    let n = c.cells;
+    4 * (n[0] * n[1] + n[0] * n[2] + n[1] * n[2])
+}
+
+/// Appends the exact cuboid of a crate (voxel units), split into its colour cells so neighbouring
+/// faces share their edge vertices. `label[a]` is the triangle label of face pair a.
+fn add_crate(lm: &mut LabeledMesh, c: &Crate, scale: f64, y_mid: f64, label: [u16; 3]) {
+    let n = c.cells;
+    let mut index: BTreeMap<[usize; 3], u32> = BTreeMap::new();
+    // (u, v, t) in pixels -> voxel space (x, y, z)
+    let to_vox = |p: [f64; 3]| [p[0] * scale, p[2] * scale + y_mid, p[1] * scale];
+    let mut vert = |lm: &mut LabeledMesh, ijk: [usize; 3]| -> u32 {
+        *index.entry(ijk).or_insert_with(|| {
+            lm.verts.push(to_vox(c.point([0, 1, 2].map(|i| ijk[i] as f64 / n[i] as f64))));
+            lm.verts.len() as u32 - 1
+        })
+    };
+    for a in 0..3 {
+        let (j, k) = Crate::others(a);
+        for (side, sign) in [(0, -1.0), (n[a], 1.0)] {
+            // outward: along edge a on the far face, against it on the near one
+            let out = [c.edge[a][0] * sign, c.edge[a][2] * sign, c.edge[a][1] * sign];
+            for ck in 0..n[k] {
+                for cj in 0..n[j] {
+                    let corner = |dj: usize, dk: usize| {
+                        let mut ijk = [0; 3];
+                        ijk[a] = side;
+                        ijk[j] = cj + dj;
+                        ijk[k] = ck + dk;
+                        ijk
+                    };
+                    let q = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)].map(|ijk| vert(lm, ijk));
+                    let p = q.map(|i| lm.verts[i as usize]);
+                    let (e1, e2) = (sub3(p[1], p[0]), sub3(p[2], p[0]));
+                    let nrm = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+                    let tris = if dot3(nrm, out) > 0.0 { [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] } else { [[q[0], q[2], q[1]], [q[0], q[3], q[2]]] };
+                    for t in tris {
+                        lm.tris.push(t);
+                        lm.label.push(label[a]);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -315,7 +377,15 @@ fn touching(m: &Mesh, vb: &[u16], bodies: usize) -> Option<(usize, usize)> {
 
 pub fn convert(so: &Solid, r: &Recipe, tri_budget: usize) -> Converted {
     let s = smooth(so, r, tri_budget);
-    let mut mesh = s.lm.to_mesh(|l, c| face_colour(&so.parts[s.pairs[l as usize].1 as usize - 1], r.colour, c, so.scale));
+    let mut mesh = s.lm.to_mesh(|l, c| {
+        let part = s.pairs[l as usize].1;
+        // a crate with colour cells: the colour of the cell the triangle lies in
+        if let Some((cr, a)) = Crate::of_part(&so.crates, part).filter(|(cr, a)| !cr.cell_colour[*a].is_empty()) {
+            let sc = so.scale as f64;
+            return cr.cell_colour[a][cr.cell(a, cr.coords([c[0] / sc, c[2] / sc, (c[1] - so.y_mid) / sc]))];
+        }
+        face_colour(&so.parts[part as usize - 1], r.colour, c, so.scale)
+    });
     let rest_ok = if r.pieces == Pieces::Separate {
         let vb = vertex_bodies(&s.lm, &s.pairs);
         rest(&mut mesh, &vb, so.bodies, so.y_mid, r.floor_deg);
@@ -357,6 +427,54 @@ pub fn face_colour(info: &PartInfo, mode: ColourMode, centroid: [f64; 3], scale:
 /// The converted mesh in uwr space (scale 32 / so.h, as Plan 1).
 pub fn uwr_mesh(c: &Converted, so: &Solid) -> Mesh {
     to_uwr_space(&c.mesh, so.w, so.h, so.y_mid)
+}
+
+/// A crate is gated as drawn: posed so the sprite camera sees the picture (lid tilted toward the
+/// camera). Once gated, `stand_up` turns it rigidly (a rotation, no other change) so its lid is level
+/// and its front face (the drawn side face turned most toward the camera) faces -y, the camera
+/// side; its x centre, depth centre and lowest point stay where the posed crate had them. Only a
+/// solid that is one crate and nothing else is turned; any other solid is returned as it is.
+pub fn stand_up(mut c: Converted, so: &Solid) -> Converted {
+    let [cr] = so.crates.as_slice() else { return c };
+    if so.parts.len() != 3 || c.mesh.verts.is_empty() {
+        return c;
+    }
+    // edges in voxel axes (x, y = depth, z = up), unit length
+    let unit = |e: [f64; 3]| {
+        let v = [e[0], e[2], e[1]];
+        let l = dot3(v, v).sqrt();
+        v.map(|x| x / l)
+    };
+    let (j, k) = Crate::others(cr.lid);
+    // the side face more turned to the camera: its near face's outward normal is -edge, t toward +
+    let tilt = |a: usize| cr.edge[a][2] / dot3(cr.edge[a], cr.edge[a]).sqrt();
+    let (front, third) = if tilt(j) >= tilt(k) { (j, k) } else { (k, j) };
+    let b = [unit(cr.edge[front]), unit(cr.edge[cr.lid]), unit(cr.edge[third])];
+    // targets: front edge leads away from the camera (+y), the lid's edge down (-z), the third
+    // edge along +-x, whichever keeps the turn a rotation (no mirror)
+    let det = |m: [[f64; 3]; 3]| dot3(m[0], [m[1][1] * m[2][2] - m[1][2] * m[2][1], m[1][2] * m[2][0] - m[1][0] * m[2][2], m[1][0] * m[2][1] - m[1][1] * m[2][0]]);
+    let sx = if det(b) > 0.0 { 1.0 } else { -1.0 };
+    let t = [[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [sx * det([[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]]), 0.0, 0.0]];
+    // R = sum_i t_i b_i^T
+    let rot = |p: [f64; 3]| -> [f64; 3] {
+        let s = [dot3(b[0], p), dot3(b[1], p), dot3(b[2], p)];
+        [0, 1, 2].map(|r| (0..3).map(|i| t[i][r] * s[i]).sum::<f64>())
+    };
+    let (lo, hi) = crate::out_obj::bounds(&c.mesh);
+    let turned: Vec<[f64; 3]> = c.mesh.verts.iter().map(|&p| rot(p)).collect();
+    let (mut tlo, mut thi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for p in &turned {
+        for a in 0..3 {
+            tlo[a] = tlo[a].min(p[a]);
+            thi[a] = thi[a].max(p[a]);
+        }
+    }
+    let shift = [(lo[0] + hi[0] - tlo[0] - thi[0]) / 2.0, (lo[1] + hi[1] - tlo[1] - thi[1]) / 2.0, lo[2] - tlo[2]];
+    c.mesh = c.mesh.map_verts(|p| {
+        let q = rot(p);
+        [q[0] + shift[0], q[1] + shift[1], q[2] + shift[2]]
+    });
+    c
 }
 
 #[cfg(test)]
@@ -456,6 +574,76 @@ mod tests {
         let u = uwr_mesh(&c, &so);
         assert_eq!(u.verts.len(), c.mesh.verts.len());
         assert!(u.verts.iter().all(|p| p[2] >= -1e-9 && p[2] <= 32.0 + 1e-9));
+    }
+
+    #[test]
+    fn crate_is_twelve_triangles_posed_as_drawn() {
+        let (s, _, _) = crate::stage0::test_crate_sprite();
+        let part = |extra: &str| format!(r#"{{"name":"p","rest":true,"recipe":"crate"{extra}}}"#);
+        let r = rc(1, "", &part(""));
+        let so = build(&s, &r).unwrap();
+        let c = convert(&so, &r, 4096);
+        assert_clean(&c.mesh);
+        let rep = meshcheck(&c.mesh);
+        assert_eq!((c.mesh.faces.len(), c.reached, rep.pieces), (12, 12, 1));
+        assert_eq!(colours(&c.mesh), BTreeSet::from([[255, 0, 0], [0, 255, 0], [0, 0, 255]]));
+        // every face is outward: the volume is the box's, 28 x 24 x 20 (the fit is within a pixel)
+        let vol: f64 = c.mesh.faces.iter().map(|f| {
+            let p = |i: usize| c.mesh.verts[f.v[i] as usize];
+            let (a, b, d) = (p(0), p(1), p(2));
+            (a[0] * (b[1] * d[2] - b[2] * d[1]) - a[1] * (b[0] * d[2] - b[2] * d[0]) + a[2] * (b[0] * d[1] - b[1] * d[0])) / 6.0
+        }).sum();
+        assert!((vol - 13440.0).abs() < 1400.0, "volume {vol}");
+        // seen from the sprite camera it is the drawing: the sprite gate passes as for any other shape
+        let score = crate::spritegate::sprite_match(&uwr_mesh(&c, &so), &s);
+        assert!(score.silhouette >= 0.97 && score.colour <= 20.0, "{score:?}");
+        // colour cells: closed, neighbouring faces share their edge vertices
+        let r = rc(1, "", &part(r#","cells":5"#));
+        let so = build(&s, &r).unwrap();
+        assert_eq!(so.crates[0].cells.iter().copied().max(), Some(5));
+        let c = convert(&so, &r, 4096);
+        assert_clean(&c.mesh);
+        assert_eq!(c.mesh.faces.len(), crate_triangles(&so.crates[0]));
+        assert_eq!(colours(&c.mesh), BTreeSet::from([[255, 0, 0], [0, 255, 0], [0, 0, 255]]));
+        // a budget below the cuboid's own triangles leaves it whole
+        assert_eq!(convert(&so, &r, 8).mesh.faces.len(), crate_triangles(&so.crates[0]));
+    }
+
+    #[test]
+    fn crate_stands_up_level_after_the_gate() {
+        let (s, _, _) = crate::stage0::test_crate_sprite();
+        let r = rc(1, "", r#"{"name":"p","rest":true,"recipe":"crate","cells":4}"#);
+        let so = build(&s, &r).unwrap();
+        let posed = convert(&so, &r, 4096);
+        let (plo, phi) = crate::out_obj::bounds(&posed.mesh);
+        let faces = posed.mesh.faces.len();
+        let c = stand_up(posed, &so);
+        assert_eq!(c.mesh.faces.len(), faces);
+        assert_clean(&c.mesh);
+        // an upright cuboid on the axes: 28 wide, 24 deep (the side turned more to the camera is the
+        // front), 20 high, and every vertex on one of its six planes
+        let (lo, hi) = crate::out_obj::bounds(&c.mesh);
+        let size: Vec<f64> = (0..3).map(|a| hi[a] - lo[a]).collect();
+        for (got, want) in size.iter().zip([28.0, 24.0, 20.0]) {
+            assert!((got - want).abs() < 1.5, "size {size:?}");
+        }
+        assert!(c.mesh.verts.iter().all(|p| (0..3).any(|a| (p[a] - lo[a]).abs() < 1e-6 || (p[a] - hi[a]).abs() < 1e-6)));
+        // the lid is red and on top: faces at the highest z are red, the front (lowest y) is not
+        let at = |a: usize, v: f64| -> BTreeSet<[u8; 3]> {
+            c.mesh.faces.iter().filter(|f| f.v.iter().all(|&i| (c.mesh.verts[i as usize][a] - v).abs() < 1e-6)).map(|f| f.colour).collect()
+        };
+        assert_eq!(at(2, hi[2]), BTreeSet::from([[255, 0, 0]]));
+        assert_eq!(at(1, lo[1]).len(), 1);
+        assert!(!at(1, lo[1]).contains(&[255, 0, 0]));
+        // same place: lowest point and centres kept
+        assert!((lo[2] - plo[2]).abs() < 1e-9 && ((lo[0] + hi[0]) - (plo[0] + phi[0])).abs() < 1e-9);
+        // a solid that is not a crate is not turned
+        let s2 = sp(&["rr", "rr"]);
+        let r2 = rc(4, "", r#"{"name":"p","rest":true,"recipe":"slab","thickness":1}"#);
+        let so2 = build(&s2, &r2).unwrap();
+        let a = convert(&so2, &r2, 4096);
+        let before = a.mesh.verts.clone();
+        assert_eq!(stand_up(a, &so2).mesh.verts, before);
     }
 
     #[test]
