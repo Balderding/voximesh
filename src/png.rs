@@ -87,18 +87,6 @@ fn unfilter(raw: &mut [u8], stride: usize, rows: usize, bpp: usize) -> Result<()
     Ok(())
 }
 
-/// Sample `k` of a scanline of `depth`-bit samples (1, 2, 4, 8 or 16; packed from the high bit).
-fn sample(row: &[u8], k: usize, depth: u8) -> u16 {
-    match depth {
-        8 => row[k] as u16,
-        16 => u16::from_be_bytes([row[2 * k], row[2 * k + 1]]),
-        d => {
-            let bit = k * d as usize;
-            (row[bit / 8] >> (8 - d as usize - bit % 8)) as u16 & ((1 << d) - 1)
-        }
-    }
-}
-
 /// A `depth`-bit sample as 8 bits: full range to full range (16-bit rounded to nearest).
 fn to8(v: u16, depth: u8) -> u8 {
     match depth {
@@ -107,6 +95,97 @@ fn to8(v: u16, depth: u8) -> u8 {
         4 => (v * 17) as u8,
         8 => v as u8,
         _ => ((v as u32 * 255 + 32895) >> 16) as u8,
+    }
+}
+
+/// What a scanline's samples mean.
+struct Format<'a> {
+    ct: u8,
+    depth: u8,
+    plte: &'a [u8],
+    /// Palette pictures: alpha per palette entry.
+    trns: &'a [u8],
+    /// Grey and RGB pictures: the sample values (tRNS) that are fully transparent.
+    key: Option<[u16; 3]>,
+}
+
+impl Format<'_> {
+    /// The `n` pixels of one unfiltered scanline, in order, to `put(column, rgba)`. `samples` is scratch.
+    fn row(&self, row: &[u8], n: usize, samples: &mut Vec<u16>, mut put: impl FnMut(usize, [u8; 4])) -> Result<(), String> {
+        let depth = self.depth;
+        if depth == 8 && self.key.is_none() {
+            // the common cases without the per-sample work
+            match self.ct {
+                6 => row.chunks_exact(4).enumerate().for_each(|(c, p)| put(c, [p[0], p[1], p[2], p[3]])),
+                2 => row.chunks_exact(3).enumerate().for_each(|(c, p)| put(c, [p[0], p[1], p[2], 255])),
+                4 => row.chunks_exact(2).enumerate().for_each(|(c, p)| put(c, [p[0], p[0], p[0], p[1]])),
+                0 => row.iter().enumerate().for_each(|(c, &g)| put(c, [g, g, g, 255])),
+                _ => {
+                    for (c, &i) in row.iter().enumerate() {
+                        put(c, self.palette(i as usize)?);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        samples.clear();
+        match depth {
+            8 => samples.extend(row.iter().map(|&v| v as u16)),
+            16 => samples.extend(row.chunks_exact(2).map(|v| u16::from_be_bytes([v[0], v[1]]))),
+            d => {
+                // packed from the high bit (grey and palette only: one sample per pixel); the padding
+                // bits after the last pixel are not pixels, whatever they hold
+                let mask = (1u16 << d) - 1;
+                for &byte in row {
+                    let mut shift = 8;
+                    while shift > 0 {
+                        shift -= d;
+                        samples.push((byte >> shift) as u16 & mask);
+                    }
+                }
+                samples.truncate(n);
+            }
+        }
+        let s8 = |v: u16| to8(v, depth);
+        match self.ct {
+            0 => {
+                let key = self.key.map(|k| k[0]);
+                for (c, &v) in samples.iter().enumerate() {
+                    let g = s8(v);
+                    put(c, [g, g, g, if key == Some(v) { 0 } else { 255 }]);
+                }
+            }
+            2 => {
+                for (c, p) in samples.chunks_exact(3).enumerate() {
+                    let a = if self.key == Some([p[0], p[1], p[2]]) { 0 } else { 255 };
+                    put(c, [s8(p[0]), s8(p[1]), s8(p[2]), a]);
+                }
+            }
+            3 => {
+                for (c, &i) in samples.iter().enumerate() {
+                    put(c, self.palette(i as usize)?);
+                }
+            }
+            4 => {
+                for (c, p) in samples.chunks_exact(2).enumerate() {
+                    let g = s8(p[0]);
+                    put(c, [g, g, g, s8(p[1])]);
+                }
+            }
+            _ => {
+                for (c, p) in samples.chunks_exact(4).enumerate() {
+                    put(c, [s8(p[0]), s8(p[1]), s8(p[2]), s8(p[3])]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn palette(&self, i: usize) -> Result<[u8; 4], String> {
+        match self.plte.get(i * 3..i * 3 + 3) {
+            Some(c) => Ok([c[0], c[1], c[2], self.trns.get(i).copied().unwrap_or(255)]),
+            None => Err(format!("png: palette index {i} out of range (palette has {} colours)", self.plte.len() / 3)),
+        }
     }
 }
 
@@ -222,36 +301,15 @@ pub fn png_decode(b: &[u8]) -> Result<Image, String> {
     }
     // tRNS of grey and RGB pictures: the one sample value (per channel) that is fully transparent
     let mask = ((1u32 << depth) - 1) as u16;
-    let key = |i: usize| u16::from_be_bytes([trns[2 * i], trns[2 * i + 1]]) & mask;
-    let grey_key = if ct == 0 && trns.len() >= 2 { Some(key(0)) } else { None };
-    let rgb_key = if ct == 2 && trns.len() >= 6 { Some([key(0), key(1), key(2)]) } else { None };
-    let pixel = |row: &[u8], x: usize| -> Result<[u8; 4], String> {
-        let s = |k: usize| sample(row, k, depth);
-        let s8 = |k: usize| to8(s(k), depth);
-        Ok(match ct {
-            0 => {
-                let g = s8(x);
-                [g, g, g, if grey_key == Some(s(x)) { 0 } else { 255 }]
-            }
-            2 => {
-                let a = if rgb_key == Some([s(3 * x), s(3 * x + 1), s(3 * x + 2)]) { 0 } else { 255 };
-                [s8(3 * x), s8(3 * x + 1), s8(3 * x + 2), a]
-            }
-            3 => {
-                let i = s(x) as usize;
-                let c = plte.get(i * 3..i * 3 + 3).ok_or_else(|| {
-                    format!("png: palette index {i} out of range (palette has {} colours)", plte.len() / 3)
-                })?;
-                [c[0], c[1], c[2], trns.get(i).copied().unwrap_or(255)]
-            }
-            4 => {
-                let g = s8(2 * x);
-                [g, g, g, s8(2 * x + 1)]
-            }
-            _ => [s8(4 * x), s8(4 * x + 1), s8(4 * x + 2), s8(4 * x + 3)],
-        })
+    let k = |i: usize| u16::from_be_bytes([trns[2 * i], trns[2 * i + 1]]) & mask;
+    let key = match ct {
+        0 if trns.len() >= 2 => Some([k(0); 3]),
+        2 if trns.len() >= 6 => Some([k(0), k(1), k(2)]),
+        _ => None,
     };
+    let fmt = Format { ct, depth, plte, trns, key };
     let mut px = vec![[0u8; 4]; w * h];
+    let mut samples = Vec::new();
     let mut off = 0;
     for (xs, ys, dx, dy, pw, ph) in passes {
         let stride = stride_of(pw);
@@ -261,9 +319,7 @@ pub fn png_decode(b: &[u8]) -> Result<Image, String> {
         for r in 0..ph {
             let row = &block[r * (stride + 1) + 1..(r + 1) * (stride + 1)];
             let line = &mut px[(ys + r * dy) * w..][..w];
-            for c in 0..pw {
-                line[xs + c * dx] = pixel(row, c)?;
-            }
+            fmt.row(row, pw, &mut samples, |c, p| line[xs + c * dx] = p)?;
         }
     }
     Ok(Image { w, h, px })
@@ -520,7 +576,7 @@ mod tests {
                     let tag = format!("ct {ct} depth {depth} {w}x{h} interlace {inter}");
                     match png_decode(&mk(w as u32, h as u32, depth, ct, inter as u8, &scan, plte, Some(&scan[..n.min(7)]))) {
                         Ok(im) => assert_eq!(im.px.len(), w * h, "{tag}"),
-                        Err(e) => assert!(e.contains("bad filter type") || e.contains("palette index"), "{tag}: {e}"),
+                        Err(e) => assert!(e.contains("bad filter type") || (ct == 3 && e.contains("palette index")), "{tag}: {e}"),
                     }
                     let e = png_decode(&mk(w as u32, h as u32, depth, ct, inter as u8, &scan[..n - 1], plte, None)).err().expect(&tag);
                     assert!(e.contains("truncated image data"), "{tag}: {e}");
@@ -569,6 +625,9 @@ mod tests {
         assert!(err(&mk(1, 1, 8, 3, 0, &[0, 0], Some(&[]), None)).contains("bad PLTE length 0"));
         assert!(err(&mk(1, 1, 8, 3, 0, &[0, 2], Some(&[1, 2, 3, 4, 5, 6]), None)).contains("palette index 2 out of range (palette has 2 colours)"));
         assert!(err(&mk(2, 1, 1, 3, 0, &[0, 0x40], Some(&[1, 2, 3]), None)).contains("palette index 1 out of range"));
+        // the padding bits after the last pixel of a row are not palette indexes
+        let im = png_decode(&mk(1, 2, 2, 3, 0, &[0, 0x7f, 0, 0x3f], Some(&[1, 2, 3, 4, 5, 6]), None)).unwrap();
+        assert_eq!(im.px, [[4, 5, 6, 255], [1, 2, 3, 255]]);
         // image data trouble
         assert!(err(&mk(1, 1, 8, 0, 0, &[5, 0], None, None)).contains("bad filter type 5"));
         let mut v = vec![137, 80, 78, 71, 13, 10, 26, 10];
