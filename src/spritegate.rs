@@ -23,8 +23,29 @@ pub struct SpriteScore {
 
 const SUB: usize = 4;
 
-/// Scores `m` (uwr space: 1 unit = 1 pixel of the 32-row picture, x - 16, z up) against `s`.
+/// Scores `m` (uwr space: 1 unit = 1 pixel of the 32-row picture, x - 16, z up) against `s`, with the flat
+/// face colours.
 pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
+    score(m, s, None)
+}
+
+/// A texture as the textured files use it: `uv(position, face normal)` gives a face corner's UV (v up, as
+/// the OBJ writer takes it, for positions in `m`'s own space), `px` is the `w` x `h` picture from the top row.
+pub struct Textured<'a> {
+    pub uv: &'a dyn Fn([f64; 3], [f64; 3]) -> [f64; 2],
+    pub w: usize,
+    pub h: usize,
+    pub px: &'a [[u8; 3]],
+}
+
+/// Like `sprite_match`, but every point of the model has the colour of the texel its face shows there
+/// (corner UVs interpolated across the triangle, sampled nearest): what a textured reader draws, unlit.
+/// The silhouette is that of `sprite_match` (same shape); the colour tells how well the texture lies on it.
+pub fn sprite_match_textured(m: &Mesh, s: &Sprite, t: &Textured) -> SpriteScore {
+    score(m, s, Some(t))
+}
+
+fn score(m: &Mesh, s: &Sprite, tex: Option<&Textured>) -> SpriteScore {
     if s.w == 0 || s.h == 0 {
         return SpriteScore { silhouette: 0.0, colour: 999.0 };
     }
@@ -99,6 +120,14 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
         if det.abs() < 1e-12 {
             continue;
         }
+        // the face's corner UVs, as the writers make them (per corner, from the face normal)
+        let corner_uv: Option<[[f64; 2]; 3]> = match tex {
+            Some(tx) if tx.w > 0 && tx.h > 0 && tx.px.len() == tx.w * tx.h => {
+                let n = t.newell(&f.v);
+                Some([(tx.uv)(p[0], n), (tx.uv)(p[1], n), (tx.uv)(p[2], n)])
+            }
+            _ => None,
+        };
         let lo = |k: usize| p.iter().map(|q| q[k]).fold(f64::MAX, f64::min);
         let hi = |k: usize| p.iter().map(|q| q[k]).fold(f64::MIN, f64::max);
         // sub-sample index I has x = (I + 0.5)/4 - 16 + ox, J has z = (J + 0.5)/4 + oz
@@ -122,7 +151,16 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
                 let k = i as usize + j as usize * nx;
                 if y < depth[k] {
                     depth[k] = y;
-                    col[k] = f.colour;
+                    col[k] = match (&corner_uv, tex) {
+                        (Some(q), Some(tx)) => {
+                            let u = (s1 * q[0][0] + s2 * q[1][0] + s0 * q[2][0]) / sum;
+                            let v = (s1 * q[0][1] + s2 * q[1][1] + s0 * q[2][1]) / sum;
+                            let tx_x = ((u * tx.w as f64).floor().max(0.0) as usize).min(tx.w - 1);
+                            let tx_y = (((1.0 - v) * tx.h as f64).floor().max(0.0) as usize).min(tx.h - 1);
+                            tx.px[tx_x + tx_y * tx.w]
+                        }
+                        _ => f.colour,
+                    };
                 }
             }
         }
@@ -517,6 +555,49 @@ mod tests {
         let sc = sprite_match(&m, &s);
         assert_eq!(sc.silhouette, 1.0);
         assert_eq!(sc.colour, 1.0); // |128 - 127.5| on red and on blue
+    }
+
+    #[test]
+    fn textured_score_reads_the_texture() {
+        // sprite: left half red, right half green; the model is all white (flat colour far off)
+        let mut px = vec![C; 256];
+        for y in 4..12 {
+            for x in 4..12 {
+                px[x + y * 16] = if x < 8 { R } else { [0, 255, 0, 255] };
+            }
+        }
+        let s = Sprite { w: 16, h: 16, px };
+        let mut m = uwr_slab(&s);
+        for f in m.faces.iter_mut() {
+            f.colour = [255, 255, 255];
+        }
+        let flat = sprite_match(&m, &s);
+        assert_eq!(flat.silhouette, 1.0);
+        assert!(flat.colour > 90.0, "{flat:?}");
+        // the texture is the sprite, planar from the front (uwr space: x = px * 2 - 16, z = 32 - py * 2)
+        let tex: Vec<[u8; 3]> = s.px.iter().map(|p| [p[0], p[1], p[2]]).collect();
+        let uv = |p: [f64; 3], _: [f64; 3]| [(p[0] + 16.0) / 32.0, p[2] / 32.0];
+        let good = sprite_match_textured(&m, &s, &Textured { uv: &uv, w: 16, h: 16, px: &tex });
+        assert_eq!(good, SpriteScore { silhouette: 1.0, colour: 0.0 });
+        // a texture laid on mirrored is a wrong picture: same shape, colours off
+        let flip = |p: [f64; 3], _: [f64; 3]| [1.0 - (p[0] + 16.0) / 32.0, p[2] / 32.0];
+        let bad = sprite_match_textured(&m, &s, &Textured { uv: &flip, w: 16, h: 16, px: &tex });
+        assert_eq!(bad.silhouette, 1.0);
+        assert!(bad.colour > 90.0, "{bad:?}");
+        // v up: upside down is wrong too on a picture with a red top and a green foot
+        let mut px = vec![C; 256];
+        for y in 4..12 {
+            for x in 4..12 {
+                px[x + y * 16] = if y < 8 { R } else { [0, 255, 0, 255] };
+            }
+        }
+        let s2 = Sprite { w: 16, h: 16, px };
+        let tex2: Vec<[u8; 3]> = s2.px.iter().map(|p| [p[0], p[1], p[2]]).collect();
+        assert_eq!(sprite_match_textured(&m, &s2, &Textured { uv: &uv, w: 16, h: 16, px: &tex2 }).colour, 0.0);
+        let down = |p: [f64; 3], _: [f64; 3]| [(p[0] + 16.0) / 32.0, 1.0 - p[2] / 32.0];
+        assert!(sprite_match_textured(&m, &s2, &Textured { uv: &down, w: 16, h: 16, px: &tex2 }).colour > 90.0);
+        // a texture whose size does not match its pixels is not read: the flat score
+        assert_eq!(sprite_match_textured(&m, &s, &Textured { uv: &uv, w: 16, h: 15, px: &tex }), flat);
     }
 
     #[test]

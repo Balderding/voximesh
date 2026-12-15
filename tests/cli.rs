@@ -586,6 +586,12 @@ fn texture_flag() {
     assert_eq!(code, 0, "{e}");
     let row = &rows(&out)[0];
     assert!(row.contains(r#""outputs": ["002.obj", "002.mtl", "002.png"]"#), "{row}");
+    // the textured model is scored too: the plank's texture is the sprite itself, so the only distance left is
+    // where a 3-row picture's row edge falls inside a picture pixel of the 32-row grid (0.625); the flat colour is
+    // one tone for both rows (27.5). UVs pulled half a texel inside squeezed the picture: 7.5
+    assert_eq!(json_field(row, "colour_textured"), "0.625", "{row}");
+    assert_eq!(json_field(row, "colour"), "27.500", "{row}");
+    assert!(std::fs::read_to_string(out.join("report.txt")).unwrap().contains(" tex col 1"));
     // the texture is the sprite (no outline, nothing transparent)
     assert_eq!(std::fs::read(out.join("002.png")).unwrap()[..8], [137, 80, 78, 71, 13, 10, 26, 10]);
     let obj = std::fs::read_to_string(out.join("002.obj")).unwrap();
@@ -608,6 +614,7 @@ fn texture_flag() {
     run(&[&s(&d.join("002-plank.png")), "-o", &s(&flat)]);
     let fobj = std::fs::read_to_string(flat.join("002.obj")).unwrap();
     assert!(!fobj.contains("vt ") && !flat.join("002.png").exists());
+    assert!(!rows(&flat)[0].contains("colour_textured"));
     // without vt lines, /vt parts and comments it is the flat OBJ (uwr reads usemtl c_RRGGBB only)
     let strip = |o: &str| -> Vec<String> {
         o.lines()

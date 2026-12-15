@@ -9,7 +9,7 @@ use crate::out_obj::{bounds, to_blender_space, to_uwr_space, uwr_header, write_o
 use crate::quads::tris_to_quads;
 use crate::recipe::{self, Recipe};
 use crate::sprite::{flat_grid, Sprite};
-use crate::spritegate::{gate, ignore_scaled, ingame_reference, sprite_match, with_ignored};
+use crate::spritegate::{gate, ignore_scaled, ingame_reference, sprite_match, sprite_match_textured, with_ignored, Textured};
 use crate::stage0;
 use crate::texture::{atlas_of, is_side, planar_uv, Layout};
 use crate::vox;
@@ -122,6 +122,9 @@ pub struct JobResult {
     /// Scores against the original sprite, only when the gate used the in-game picture.
     pub silhouette_original: Option<f64>,
     pub colour_original: Option<f64>,
+    /// With a texture: the colour score of the textured model (the texture's texels instead of the flat
+    /// face colours) against the same picture as `colour`. Reported only; the gate scores the flat colours.
+    pub colour_textured: Option<f64>,
     pub outputs: Vec<String>,
 }
 
@@ -144,6 +147,7 @@ impl JobResult {
             gate_ref: String::new(),
             silhouette_original: None,
             colour_original: None,
+            colour_textured: None,
             outputs: vec![],
         }
     }
@@ -517,6 +521,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         r.colour = None;
         r.silhouette_original = None;
         r.colour_original = None;
+        r.colour_textured = None;
         r.gate_ref.clear();
         r.reason = reason;
     };
@@ -549,6 +554,14 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         None
     };
     let (sw, sh) = (so.w as f64, so.h as f64);
+    if let Some(t) = &texture {
+        // the textured model as a reader shows it (uwr space, the texture file's own pixels and UVs)
+        let s = 32.0 / sh;
+        let uv = |p: [f64; 3], n: [f64; 3]| layout.uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n));
+        let px = layout.pixels(t);
+        let tex = Textured { uv: &uv, w: layout.tex_w, h: layout.tex_h, px: &px };
+        r.colour_textured = Some(sprite_match_textured(&um, ingame.as_ref().unwrap_or(&orig), &tex).colour);
+    }
     let written: Result<(), String> = match target {
         Target::Uwr => {
             let mut header = uwr_header(&stem, &um, rep.open_edges);
@@ -713,6 +726,9 @@ pub fn report_json(rs: &[JobResult]) -> String {
             match (r.silhouette_original, r.colour_original) {
                 (Some(s), Some(c)) => format!(", \"silhouette_original\": {s:.3}, \"colour_original\": {c:.3}"),
                 _ => String::new(),
+            } + &match r.colour_textured {
+                Some(c) => format!(", \"colour_textured\": {c:.3}"),
+                None => String::new(),
             },
             outs.join(", "),
             if i + 1 < rs.len() { "," } else { "" }
@@ -733,6 +749,9 @@ pub fn report_txt(rs: &[JobResult], jobs: usize) -> String {
         }
         if let (Some(s), Some(c)) = (r.silhouette, r.colour) {
             o.push_str(&format!("  sil {s:.3} col {c:.0}"));
+        }
+        if let Some(c) = r.colour_textured {
+            o.push_str(&format!(" tex col {c:.0}"));
         }
         if r.gate_ref == "in-game" {
             o.push_str(" ref in-game");
