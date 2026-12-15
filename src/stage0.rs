@@ -1,6 +1,6 @@
 //! Stage 0: a sprite plus a recipe become 3D voxels (slab, box, roll, blade, dome, ball, rim).
 
-use crate::outline2d::{block_factor, edge_dist, inside, smooth_loops_k, Cells, Loop};
+use crate::outline2d::{block_factor, edge_dist, inside, smooth_loops_k, soften_loops, Cells, Loop};
 use crate::recipe::{assign, regions_of, Axis, ColourMode, PartSpec, Pieces, Recipe, Shape};
 use crate::sprite::{RegionMap, Sprite};
 use crate::vox::VoxModel;
@@ -49,6 +49,259 @@ pub struct Solid {
     /// Per front column `x + w*z`: the sprite pixel (index into `px_part`) whose part owns the
     /// column and whose colour it takes, or `u32::MAX` when the column is empty.
     pub col_px: Vec<u32>,
+    /// Boxes rebuilt as true cuboids (recipe `crate`); their voxels are only a stand-in for the
+    /// exact mesh `convert` writes.
+    pub crates: Vec<Crate>,
+    /// Recipe `soften`: above 0 the outlines were straightened over steps this long, so a pixel no
+    /// longer keeps its majority and `front_ok` leaves the coverage check to the sprite gate.
+    pub soften: f64,
+}
+
+/// A box drawn in 3/4 view, rebuilt as a true cuboid that is posed so the sprite camera sees the
+/// drawing: its three visible faces project onto the drawn ones. Points are (u, v, t) in sprite
+/// pixels: u right, v up, t = depth behind the sprite plane.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crate {
+    /// Part (index + 1) of the two faces across edge i: the visible face not holding edge i, and
+    /// the hidden face opposite to it.
+    pub parts: [u16; 3],
+    pub body: u16,
+    /// The face pair drawn highest (the lid and the bottom).
+    pub lid: usize,
+    /// The corner nearest to the camera.
+    pub near: [f64; 3],
+    /// The three edges from `near`: at right angles to each other, every t above 0.
+    pub edge: [[f64; 3]; 3],
+    /// Colour cells along each edge (1 = one colour per face).
+    pub cells: [usize; 3],
+    /// Per face pair a: the colours of its cells, index cj + cells[j] * ck over the other two edges
+    /// j < k; empty when every face has one colour.
+    pub cell_colour: [Vec<[u8; 3]>; 3],
+}
+
+impl Crate {
+    /// The other two edges of face pair `a`, ascending.
+    pub fn others(a: usize) -> (usize, usize) {
+        [(1, 2), (0, 2), (0, 1)][a]
+    }
+
+    /// Position of p along the three edges (0 to 1 inside the cuboid).
+    pub fn coords(&self, p: [f64; 3]) -> [f64; 3] {
+        [0, 1, 2].map(|i| {
+            let e = self.edge[i];
+            (0..3).map(|k| (p[k] - self.near[k]) * e[k]).sum::<f64>() / (0..3).map(|k| e[k] * e[k]).sum::<f64>()
+        })
+    }
+
+    /// The point at edge coordinates `s`.
+    pub fn point(&self, s: [f64; 3]) -> [f64; 3] {
+        [0, 1, 2].map(|k| self.near[k] + (0..3).map(|i| s[i] * self.edge[i][k]).sum::<f64>())
+    }
+
+    /// The face pair whose face is nearest to the inside point at `s` (ties: the lower pair).
+    pub fn nearest_pair(&self, s: [f64; 3]) -> usize {
+        let dist = |i: usize| s[i].min(1.0 - s[i]) * (0..3).map(|k| self.edge[i][k].powi(2)).sum::<f64>().sqrt();
+        (0..3).fold(0, |b, i| if dist(i) < dist(b) { i } else { b })
+    }
+
+    /// Colour cell of face pair `a` at `s`.
+    pub fn cell(&self, a: usize, s: [f64; 3]) -> usize {
+        let (j, k) = Crate::others(a);
+        let at = |i: usize| ((s[i].clamp(0.0, 1.0) * self.cells[i] as f64) as usize).min(self.cells[i] - 1);
+        at(j) + self.cells[j] * at(k)
+    }
+
+    /// (crate, face pair) of a part id.
+    pub fn of_part(crates: &[Crate], part: u16) -> Option<(&Crate, usize)> {
+        crates.iter().find_map(|c| c.parts.iter().position(|&p| p == part).map(|a| (c, a)))
+    }
+}
+
+/// The drawn face holding the front point q, seen from the near corner with the drawn edges `d`:
+/// (face pair a, position along the other two edges j < k).
+fn crate_sector(q: (f64, f64), near: (f64, f64), d: &[(f64, f64); 3]) -> (usize, f64, f64) {
+    let (x, y) = (q.0 - near.0, q.1 - near.1);
+    let mut best = (0, 0.0, 0.0, f64::NEG_INFINITY);
+    for a in 0..3 {
+        let (j, k) = Crate::others(a);
+        let det = d[j].0 * d[k].1 - d[j].1 * d[k].0;
+        if det.abs() < 1e-12 {
+            continue;
+        }
+        let sj = (x * d[k].1 - y * d[k].0) / det;
+        let sk = (d[j].0 * y - d[j].1 * x) / det;
+        if sj.min(sk) > best.3 {
+            best = (a, sj, sk, sj.min(sk));
+        }
+    }
+    (best.0, best.1, best.2)
+}
+
+/// Convex hull (counter-clockwise, no collinear points) of integer points.
+fn convex_hull(pts: &BTreeSet<(i64, i64)>) -> Vec<(f64, f64)> {
+    let p: Vec<(i64, i64)> = pts.iter().copied().collect();
+    if p.len() < 3 {
+        return p.iter().map(|&(x, y)| (x as f64, y as f64)).collect();
+    }
+    let cross = |o: (i64, i64), a: (i64, i64), b: (i64, i64)| (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0);
+    let mut hull: Vec<(i64, i64)> = Vec::new();
+    for pass in 0..2 {
+        let start = hull.len();
+        let it: Box<dyn Iterator<Item = &(i64, i64)>> = if pass == 0 { Box::new(p.iter()) } else { Box::new(p.iter().rev()) };
+        for &q in it {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], q) <= 0 {
+                hull.pop();
+            }
+            hull.push(q);
+        }
+        hull.pop();
+    }
+    hull.iter().map(|&(x, y)| (x as f64, y as f64)).collect()
+}
+
+/// The drawn box of a `crate` part: near corner and the three drawn edges from it (front units),
+/// and each edge's depth away from the camera.
+struct CrateFit {
+    near: (f64, f64),
+    d: [(f64, f64); 3],
+    z: [f64; 3],
+}
+
+/// Share of the pixels in the six-sided fit or the part that are in both (the fit must cover the
+/// drawing this well, or the part is not a box in 3/4 view).
+const CRATE_FIT_MIN: f64 = 0.9;
+
+/// Fits a cuboid seen in 3/4 view to the part's pixels (`mask`). The outline's convex hull is cut
+/// down to six corners and made point-symmetric (opposite edges parallel and equal, as every
+/// parallel view of a cuboid is). Its three edge directions are the drawn edges; the corner inside
+/// the outline where the three visible faces meet is one of two points, and the one whose three
+/// faces are more even in colour wins (`skip` pixels are not counted). The depths follow from the
+/// edges being at right angles in space: d_i . d_j + z_i z_j = 0.
+fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<CrateFit, String> {
+    let (w, h) = (s.w, s.h);
+    let err = |why: &str| format!("part {name}: crate needs a box drawn in 3/4 view ({why})");
+    let mut pts: BTreeSet<(i64, i64)> = BTreeSet::new();
+    for py in 0..h {
+        for px in 0..w {
+            if mask[px + py * w] {
+                let (u, v) = (px as i64, (h - 1 - py) as i64);
+                pts.extend([(u, v), (u + 1, v), (u, v + 1), (u + 1, v + 1)]);
+            }
+        }
+    }
+    let mut hull = convex_hull(&pts);
+    if hull.len() < 6 {
+        return Err(err("its outline has fewer than six corners"));
+    }
+    while hull.len() > 6 {
+        let n = hull.len();
+        let area = |i: usize| {
+            let (a, b, c) = (hull[(i + n - 1) % n], hull[i], hull[(i + 1) % n]);
+            ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs()
+        };
+        let drop = (0..n).fold(0, |b, i| if area(i) < area(b) { i } else { b });
+        hull.remove(drop);
+    }
+    // centre and three half diagonals: corners centre +- half[i]
+    let mut q = [0.0f64; 8];
+    q[0] = hull.iter().map(|p| p.0).sum::<f64>() / 6.0;
+    q[1] = hull.iter().map(|p| p.1).sum::<f64>() / 6.0;
+    for i in 0..3 {
+        q[2 + 2 * i] = (hull[i].0 - hull[i + 3].0) / 2.0;
+        q[3 + 2 * i] = (hull[i].1 - hull[i + 3].1) / 2.0;
+    }
+    let corners = |q: &[f64; 8]| -> Vec<(f64, f64)> {
+        (0..6).map(|i| { let sg = if i < 3 { 1.0 } else { -1.0 }; (q[0] + sg * q[2 + 2 * (i % 3)], q[1] + sg * q[3 + 2 * (i % 3)]) }).collect()
+    };
+    // the hull sits up to a pixel outside the drawing: move the eight numbers in steps of 1, 1/2 and
+    // 1/4 px while that lowers the count of pixels on the wrong side of the outline
+    let (u0, u1) = (pts.iter().map(|p| p.0).min().unwrap_or(0).max(1) as usize - 1, (pts.iter().map(|p| p.0).max().unwrap_or(0) as usize + 1).min(w));
+    let wrong = |q: &[f64; 8]| -> usize {
+        let c = corners(q);
+        let mut n = 0;
+        for py in 0..h {
+            for px in u0..u1 {
+                let (u, v) = (px as f64 + 0.5, (h - py) as f64 - 0.5);
+                let inside = (0..6).all(|i| {
+                    let (a, b) = (c[i], c[(i + 1) % 6]);
+                    (b.0 - a.0) * (v - a.1) - (b.1 - a.1) * (u - a.0) >= 0.0
+                });
+                n += (inside != mask[px + py * w]) as usize;
+            }
+        }
+        n
+    };
+    let mut best_wrong = wrong(&q);
+    for step in [1.0, 0.5, 0.25] {
+        loop {
+            let mut moved = false;
+            for k in 0..8 {
+                for sg in [1.0, -1.0] {
+                    let mut t = q;
+                    t[k] += sg * step;
+                    let n = wrong(&t);
+                    if n < best_wrong {
+                        (q, best_wrong, moved) = (t, n, true);
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+    let c = corners(&q);
+    let sub = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0, a.1 - b.1);
+    let add = |a: (f64, f64), b: (f64, f64)| (a.0 + b.0, a.1 + b.1);
+    let neg = |a: (f64, f64)| (-a.0, -a.1);
+    let dot = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
+    let (ea, eb, ec) = (sub(c[1], c[0]), sub(c[2], c[1]), sub(c[3], c[2]));
+    let cands = [(add(c[0], eb), [neg(eb), ea, ec]), (add(add(c[0], ea), ec), [neg(ec), eb, neg(ea)])];
+    let mut best: Option<(f64, CrateFit)> = None;
+    for (near, d) in cands {
+        // three edges of a corner seen from outside are more than 90 degrees apart
+        let len = |a: (f64, f64)| dot(a, a).sqrt();
+        let obtuse = (0..3).all(|i| {
+            let j = (i + 1) % 3;
+            dot(d[i], d[j]) < -0.02 * len(d[i]) * len(d[j])
+        });
+        if !obtuse {
+            continue;
+        }
+        let z = [0, 1, 2].map(|i| {
+            let (j, k) = Crate::others(i);
+            (-dot(d[i], d[j]) * dot(d[i], d[k]) / dot(d[j], d[k])).sqrt()
+        });
+        // colour evenness of the three drawn faces, and how well the six-sided fit covers the part
+        let mut sum = [([0.0f64; 3], [0.0f64; 3], 0usize); 3];
+        let (mut both, mut either) = (0usize, 0usize);
+        for py in 0..h {
+            for px in 0..w {
+                let i = px + py * w;
+                let (a, sj, sk) = crate_sector((px as f64 + 0.5, (h - py) as f64 - 0.5), near, &d);
+                let in_fit = sj <= 1.0 && sk <= 1.0;
+                both += (in_fit && mask[i]) as usize;
+                either += (in_fit || mask[i]) as usize;
+                if mask[i] && !skip[i] {
+                    let e = &mut sum[a];
+                    for k in 0..3 {
+                        let x = s.px[i][k] as f64;
+                        e.0[k] += x;
+                        e.1[k] += x * x;
+                    }
+                    e.2 += 1;
+                }
+            }
+        }
+        if (both as f64) < CRATE_FIT_MIN * either as f64 {
+            continue;
+        }
+        let score: f64 = sum.iter().filter(|e| e.2 > 0).map(|e| (0..3).map(|k| e.1[k] - e.0[k] * e.0[k] / e.2 as f64).sum::<f64>()).sum();
+        if best.as_ref().is_none_or(|b| score < b.0) {
+            best = Some((score, CrateFit { near, d, z }));
+        }
+    }
+    best.map(|b| b.1).ok_or_else(|| err("no six-sided outline with three faces meeting at a corner fits it"))
 }
 
 const NB: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
@@ -222,7 +475,7 @@ fn part_geometry(px_part: &[u16], w: usize, h: usize, scale: usize, pi1: u16, sp
     let at = |&(x, z): &(usize, usize)| ((x as f64 + 0.5) / sc, (z as f64 + 0.5) / sc);
 
     // boundary distance, only when the shape needs it
-    let need_e = matches!(spec.shape, Shape::Dome { .. } | Shape::Rim { .. });
+    let need_e = matches!(spec.shape, Shape::Dome { .. } | Shape::Rim { .. } | Shape::Puff { .. });
     let mut e = Vec::new();
     if need_e {
         let mut edges: Vec<((f64, f64), (f64, f64))> = Vec::new();
@@ -315,6 +568,12 @@ fn pixel_dist(w: usize, h: usize, i: usize, u: f64, v: f64) -> f64 {
     (du * du + dv * dv).sqrt()
 }
 
+/// Smoothed and pixel-path loops of a mask: straightened over `soften` px when that is above 0
+/// (the gate cells are then not kept), else `smooth_loops_k`.
+fn loops_of(mask: &[bool], w: usize, h: usize, cells: Option<&Cells>, k: usize, soften: f64) -> (Vec<Loop>, Vec<Loop>) {
+    if soften > 0.0 { soften_loops(mask, w, h, soften) } else { smooth_loops_k(mask, w, h, cells, k) }
+}
+
 /// Smooth mode column owners. Each body (4-connected front piece, bridge pixels included) is
 /// smoothed as one union mask; a column inside it goes to the part of the pixel under it, or,
 /// over a non-part pixel, to the nearest part pixel of that body (recipe parts before bridge
@@ -330,7 +589,7 @@ fn pixel_dist(w: usize, h: usize, i: usize, u: f64, v: f64) -> f64 {
 /// the part holding the point strictly wins, else the lower part. So the border is
 /// smooth like an outer outline, and every column still has exactly one owner.
 #[allow(clippy::too_many_arguments)]
-fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[bool], lab: &[u32], nb: usize, scale: usize, n_recipe: usize, k: usize) -> Vec<u32> {
+fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[bool], lab: &[u32], nb: usize, scale: usize, n_recipe: usize, k: usize, soften: f64) -> Vec<u32> {
     let (w, h) = (s.w, s.h);
     let (cw, ch, sc) = (w * scale, h * scale, scale as f64);
     // the gate does not score black pixels, nor a dark outline (recipe outline_dark)
@@ -340,7 +599,7 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[boo
     let unions: Vec<Vec<Loop>> = (1..=nb as u32)
         .map(|b| {
             let m: Vec<bool> = lab.iter().map(|&l| l == b).collect();
-            smooth_loops_k(&m, w, h, Some(&cells), k).0
+            loops_of(&m, w, h, Some(&cells), k, soften).0
         })
         .collect();
     // smoothed outline of each part within each body that holds more than one part
@@ -358,11 +617,12 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[boo
         let b = bi as u32 + 1;
         for &p in ps {
             let m: Vec<bool> = (0..w * h).map(|i| lab[i] == b && px_part[i] == p).collect();
-            part_loops.insert((b, p), smooth_loops_k(&m, w, h, Some(&cells), k).0);
+            part_loops.insert((b, p), loops_of(&m, w, h, Some(&cells), k, soften).0);
         }
     }
     // a part outline stays within half a block of its pixels
-    let reach = k as i64;
+    let reach = (k as i64).max((soften / 2.0).ceil() as i64 + 1);
+    let lone = if soften > 0.0 { reach } else { 2 };
     let nearest = |b: u32, i: usize, u: f64, v: f64, part: Option<u16>| -> Option<usize> {
         let (px, py) = ((i % w) as i64, (i / w) as i64);
         let mut best: Option<(bool, f64, u16, usize)> = None;
@@ -377,7 +637,7 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[boo
                 if lab[j] != b || part.is_some_and(|p| px_part[j] != p) {
                     continue;
                 }
-                if part.is_none() && (dx.abs() > 2 || dy.abs() > 2) {
+                if part.is_none() && (dx.abs() > lone || dy.abs() > lone) {
                     continue;
                 }
                 // a bridge pixel (black) only when no recipe part pixel is near
@@ -450,13 +710,13 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[boo
 /// Smooth-mode half-thickness of every column owned by part `pi1` (see `part_geometry`): the
 /// profiles use the part's own smoothed loops, worked out per 4-connected blob of the part.
 #[allow(clippy::too_many_arguments)]
-fn part_geometry_smooth(px_part: &[u16], w: usize, h: usize, scale: usize, k: usize, pi1: u16, spec: &PartSpec, col_px: &[u32], hh: &mut [f64]) {
+fn part_geometry_smooth(px_part: &[u16], w: usize, h: usize, scale: usize, k: usize, soften: f64, pi1: u16, spec: &PartSpec, col_px: &[u32], hh: &mut [f64]) {
     let cw = w * scale;
     let sc = scale as f64;
     let mask: Vec<bool> = px_part.iter().map(|&p| p == pi1).collect();
     let mask16: Vec<u16> = mask.iter().map(|&b| b as u16).collect();
     let (blob, nblob) = front_components(w, h, &mask16);
-    let (loops, paths) = smooth_loops_k(&mask, w, h, None, k);
+    let (loops, paths) = loops_of(&mask, w, h, None, k, soften);
     // Blob of each loop: the pixel left of (inside) its first unit edge on the pixel path.
     let mut blob_loops: Vec<Vec<Loop>> = vec![Vec::new(); nblob];
     for (lp, path) in loops.iter().zip(paths) {
@@ -472,7 +732,7 @@ fn part_geometry_smooth(px_part: &[u16], w: usize, h: usize, scale: usize, k: us
         .map(|k| (k % cw, k / cw, blob[col_px[k] as usize] as usize - 1))
         .collect();
 
-    let need_e = matches!(spec.shape, Shape::Dome { .. } | Shape::Rim { .. });
+    let need_e = matches!(spec.shape, Shape::Dome { .. } | Shape::Rim { .. } | Shape::Puff { .. });
     // A column the body union gives this part but that lies outside the part's own smoothed loops
     // (a cut stair corner at a part border) counts as on the part's edge.
     let ins: Vec<bool> = cols.iter().map(|&(x, z, _)| { let p = col_at(x, z, sc); inside(&loops, p.0, p.1) }).collect();
@@ -607,6 +867,12 @@ fn profile(
             (rr * rr - (p.0 - cen.0).powi(2) - (p.1 - cen.1).powi(2)).max(0.0).sqrt()
         }
         Shape::Rim { width, rim, inner } => (if e() <= *width { *rim } else { *inner }) / 2.0,
+        // a stand-in: `build` replaces the columns of a crate with its cuboid
+        Shape::Crate { .. } => 0.0,
+        Shape::Puff { depth } => {
+            let t = if emax > 0.0 { (e() / emax).clamp(0.0, 1.0) } else { 0.0 };
+            depth.unwrap_or(2.0 * emax) / 2.0 * (1.0 - (1.0 - t) * (1.0 - t)).sqrt()
+        }
     }
 }
 
@@ -714,6 +980,75 @@ fn fit_plane(pts: &[([u8; 3], f64, f64)], t: &[f64]) -> [f64; 3] {
     [mt - b * mu - c * mv, b, c]
 }
 
+/// Colour distance within which a crate cell takes a colour another cell already has.
+const CELL_MERGE: u32 = 36;
+
+/// A crate face without counted pixels takes a sibling face's colour; with colour cells, every
+/// cell of a drawn face takes one of the sprite's own colours: the pixel colour of the cell
+/// nearest to the cell's mean, or a colour an earlier cell took when that is within `CELL_MERGE`
+/// of the mean (cells in face, row, column order). A cell without pixels has the face's colour.
+fn crate_colours(s: &Sprite, px_part: &[u16], ignore: &[bool], cr: &mut Crate, parts: &mut [PartInfo]) {
+    let (w, h) = (s.w, s.h);
+    let counted = |i: usize| !ignore[i] && s.px[i][3] > 0 && s.px[i][0] as u32 + s.px[i][1] as u32 + s.px[i][2] as u32 > 0;
+    let has: Vec<bool> = cr.parts.iter().map(|&p| (0..w * h).any(|i| px_part[i] == p && counted(i))).collect();
+    if let Some(src) = (0..3).find(|&a| has[a]) {
+        let from = parts[cr.parts[src] as usize - 1].clone();
+        for a in (0..3).filter(|&a| !has[a]) {
+            let name = parts[cr.parts[a] as usize - 1].name.clone();
+            parts[cr.parts[a] as usize - 1] = PartInfo { name, ..from.clone() };
+        }
+    }
+    if cr.cells.iter().all(|&n| n == 1) {
+        return;
+    }
+    let near = (cr.near[0], cr.near[1]);
+    let d = cr.edge.map(|e| (e[0], e[1]));
+    let mut cell_px: [Vec<Vec<[u8; 3]>>; 3] =
+        [0, 1, 2].map(|a| { let (j, k) = Crate::others(a); vec![Vec::new(); cr.cells[j] * cr.cells[k]] });
+    for py in 0..h {
+        for px in 0..w {
+            let i = px + py * w;
+            if !cr.parts.contains(&px_part[i]) || !counted(i) {
+                continue;
+            }
+            let (a, sj, sk) = crate_sector((px as f64 + 0.5, (h - py) as f64 - 0.5), near, &d);
+            let (j, k) = Crate::others(a);
+            let mut sc = [0.0; 3];
+            sc[j] = sj;
+            sc[k] = sk;
+            cell_px[a][cr.cell(a, sc)].push([s.px[i][0], s.px[i][1], s.px[i][2]]);
+        }
+    }
+    let dist = |c: [u8; 3], m: [f64; 3]| (0..3).map(|k| (c[k] as f64 - m[k]).abs()).sum::<f64>();
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    for a in 0..3 {
+        let face = parts[cr.parts[a] as usize - 1].colour;
+        let mut out = Vec::with_capacity(cell_px[a].len());
+        for px in &cell_px[a] {
+            if px.is_empty() {
+                out.push(face);
+                continue;
+            }
+            let n = px.len() as f64;
+            let mean = [0, 1, 2].map(|k| px.iter().map(|c| c[k] as f64).sum::<f64>() / n);
+            let nearest = |list: &[[u8; 3]]| list.iter().copied().fold(None, |b: Option<[u8; 3]>, c| match b {
+                Some(b) if dist(b, mean) <= dist(c, mean) => Some(b),
+                _ => Some(c),
+            });
+            let col = match nearest(&palette) {
+                Some(c) if dist(c, mean) <= CELL_MERGE as f64 => c,
+                _ => {
+                    let c = nearest(px).expect("cell has pixels");
+                    palette.push(c);
+                    c
+                }
+            };
+            out.push(col);
+        }
+        cr.cell_colour[a] = out;
+    }
+}
+
 pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     if s.w == 0 || s.h == 0 {
         return Err("sprite is empty".to_string());
@@ -734,8 +1069,8 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     // smooth outlines work in the picture's pixel-art blocks (a 2x upscale smooths like its 1x)
     let k = block_factor(w, h, |i, j| s.px[i] == s.px[j]);
     let (lab, nb) = front_components(w, h, &px_part);
-    let col_px: Vec<u32> = if r.smooth {
-        smooth_owners(s, &px_part, &dropped, &dark_line, &lab, nb, scale, r.parts.len(), k)
+    let mut col_px: Vec<u32> = if r.smooth {
+        smooth_owners(s, &px_part, &dropped, &dark_line, &lab, nb, scale, r.parts.len(), k, r.soften)
     } else {
         (0..cw * ch)
             .map(|k| {
@@ -747,13 +1082,65 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     let mut hh = vec![0.0f64; cw * ch];
     for (pi, spec) in specs.iter().enumerate() {
         if r.smooth {
-            part_geometry_smooth(&px_part, w, h, scale, k, pi as u16 + 1, spec, &col_px, &mut hh);
+            part_geometry_smooth(&px_part, w, h, scale, k, r.soften, pi as u16 + 1, spec, &col_px, &mut hh);
         } else {
             part_geometry(&px_part, w, h, scale, pi as u16 + 1, spec, &mut hh);
         }
     }
+    // crates: fit the drawn box, give each drawn face its own part, and take the part's columns back
+    // (the cuboid fills them below)
+    let bridge_at = (specs.len() > r.parts.len()).then_some(r.parts.len());
+    let mut fits: Vec<(CrateFit, [u16; 3], u16, usize, u32, usize)> = Vec::new();
+    for pi in 0..r.parts.len() {
+        let Shape::Crate { cells } = specs[pi].shape else { continue };
+        let pi1 = pi as u16 + 1;
+        let name = specs[pi].name.clone();
+        let mask: Vec<bool> = px_part.iter().map(|&p| p == pi1).collect();
+        let anchor = mask.iter().position(|&b| b).expect("a part has pixels");
+        let body = lab[anchor];
+        if (0..w * h).any(|i| (lab[i] == body) != mask[i]) {
+            return Err(format!("part {name}: a crate must be one connected piece and the only part of its body"));
+        }
+        let skip: Vec<bool> = (0..w * h).map(|i| dark_line[i] || s.px[i][0] as u32 + s.px[i][1] as u32 + s.px[i][2] as u32 == 0).collect();
+        let fit = crate_fit(s, &mask, &skip, &name)?;
+        // face pair a shows between the other two edges: name it by where it is drawn
+        let mid: Vec<(f64, f64)> = (0..3)
+            .map(|a| {
+                let (j, k) = Crate::others(a);
+                (fit.near.0 + (fit.d[j].0 + fit.d[k].0) / 2.0, fit.near.1 + (fit.d[j].1 + fit.d[k].1) / 2.0)
+            })
+            .collect();
+        let top = (0..3).fold(0, |b, a| if mid[a].1 > mid[b].1 { a } else { b });
+        let left = (0..3).filter(|&a| a != top).fold(usize::MAX, |b, a| if b == usize::MAX || mid[a].0 < mid[b].0 { a } else { b });
+        let mut ids = [pi1; 3];
+        for a in 0..3 {
+            let face = if a == top { "top" } else if a == left { "left" } else { "right" };
+            if a == 0 {
+                specs[pi].name = format!("{name} {face}");
+            } else {
+                let mut sp = specs[pi].clone();
+                sp.name = format!("{name} {face}");
+                specs.push(sp);
+                ids[a] = specs.len() as u16;
+            }
+        }
+        for c in col_px.iter_mut() {
+            if *c != u32::MAX && mask[*c as usize] {
+                *c = u32::MAX;
+            }
+        }
+        for py in 0..h {
+            for px in 0..w {
+                if mask[px + py * w] {
+                    px_part[px + py * w] = ids[crate_sector((px as f64 + 0.5, (h - py) as f64 - 0.5), fit.near, &fit.d).0];
+                }
+            }
+        }
+        fits.push((fit, ids, body as u16, cells, anchor as u32, top));
+    }
     let max_shift = specs.iter().map(|p| p.shift.abs()).fold(0.0, f64::max);
-    let hmax = hh.iter().cloned().fold(0.0, f64::max) + max_shift;
+    let crate_half = fits.iter().map(|f| f.0.z.iter().sum::<f64>() / 2.0).fold(0.0, f64::max);
+    let hmax = (hh.iter().cloned().fold(0.0, f64::max) + max_shift).max(crate_half);
     let d = 2 * (hmax * scale as f64).ceil() as usize + 2;
     let y_mid = (d / 2) as f64;
     let mut part = vec![0u16; cw * d * ch];
@@ -772,6 +1159,45 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
                 }
             }
         }
+    }
+    // the cuboids, centred in depth on the sprite plane
+    let mut crates: Vec<Crate> = Vec::new();
+    for (fit, ids, body, cells, anchor, lid) in fits {
+        let near = [fit.near.0, fit.near.1, -fit.z.iter().sum::<f64>() / 2.0];
+        let edge = [0, 1, 2].map(|i| [fit.d[i].0, fit.d[i].1, fit.z[i]]);
+        let len = edge.map(|e| (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt());
+        let longest = len.iter().cloned().fold(0.0, f64::max);
+        let cr = Crate {
+            parts: ids,
+            body,
+            lid,
+            near,
+            edge,
+            cells: len.map(|l| ((cells as f64 * l / longest).round() as usize).max(1)),
+            cell_colour: [Vec::new(), Vec::new(), Vec::new()],
+        };
+        for z in 0..ch {
+            for x in 0..cw {
+                let i = x / scale + (h - 1 - z / scale) * w;
+                if col_px[x + cw * z] != u32::MAX || dropped[i] {
+                    continue;
+                }
+                let (u, v) = col_at(x, z, scale as f64);
+                let mut any = false;
+                for y in 0..d {
+                    let t = ((y as f64 + 0.5) - y_mid) / scale as f64;
+                    let sc = cr.coords([u, v, t]);
+                    if sc.iter().all(|&c| (0.0..=1.0).contains(&c)) {
+                        part[x + cw * (y + d * z)] = ids[cr.nearest_pair(sc)];
+                        any = true;
+                    }
+                }
+                if any {
+                    col_px[x + cw * z] = if ids.contains(&px_part[i]) { i as u32 } else { anchor };
+                }
+            }
+        }
+        crates.push(cr);
     }
     // bodies
     let mut body = vec![0u16; part.len()];
@@ -813,11 +1239,14 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
             }
         }
     }
-    let parts: Vec<PartInfo> = specs
+    let mut parts: Vec<PartInfo> = specs
         .iter()
         .enumerate()
-        .map(|(pi, sp)| part_info(s, &px_part, &dark_line, pi as u16 + 1, &sp.name, r.colour, pi >= r.parts.len()))
+        .map(|(pi, sp)| part_info(s, &px_part, &dark_line, pi as u16 + 1, &sp.name, r.colour, bridge_at == Some(pi)))
         .collect();
+    for cr in crates.iter_mut() {
+        crate_colours(s, &px_part, &ignore, cr, &mut parts);
+    }
     let so = Solid {
         w: cw,
         d,
@@ -834,6 +1263,8 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         body_px,
         smooth: r.smooth,
         col_px,
+        crates,
+        soften: r.soften,
     };
     if r.pieces == Pieces::One && components(&so) != 1 {
         return Err("parts do not touch in depth (check shift)".to_string());
@@ -853,6 +1284,7 @@ pub fn front_ok(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
     if so.smooth {
         return front_majority(so, s, m);
     }
+    let is_crate = |p: u16| Crate::of_part(&so.crates, p).is_some();
     for py in 0..h {
         for px in 0..w {
             let i = px + py * w;
@@ -863,10 +1295,17 @@ pub fn front_ok(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
             if m.id[i] == 0 && p != 0 && !(m.outline[i] && s.px[i][3] > 0) {
                 return Err(format!("front: pixel ({px},{py}) is not body or outline but has a part"));
             }
+            // a crate is a cuboid fitted to its drawing, not a copy of its pixels: `build` checked the fit
+            if is_crate(p) {
+                continue;
+            }
             for dz in 0..sc {
                 for dx in 0..sc {
                     let (x, z) = (px * sc + dx, (h - 1 - py) * sc + dz);
                     let mut filled = 0;
+                    if (0..so.d).any(|y| is_crate(so.part[x + so.w * (y + so.d * z)])) {
+                        continue;
+                    }
                     for y in 0..so.d {
                         let k = so.part[x + so.w * (y + so.d * z)];
                         if k != 0 {
@@ -891,12 +1330,14 @@ pub fn front_ok(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
 fn front_majority(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
     let (w, h, sc) = (s.w, s.h, so.scale);
     let k = block_factor(w, h, |i, j| s.px[i] == s.px[j]);
+    let is_crate = |p: u16| Crate::of_part(&so.crates, p).is_some();
+    let crate_column = |x: usize, z: usize| (0..so.d).any(|y| is_crate(so.part[x + so.w * (y + so.d * z)]));
     let column_filled = |x: usize, z: usize| -> Result<bool, String> {
         let mut first = 0u16;
         for y in 0..so.d {
             let p = so.part[x + so.w * (y + so.d * z)];
             if p != 0 {
-                if first != 0 && p != first {
+                if first != 0 && p != first && !(is_crate(p) && is_crate(first)) {
                     return Err(format!("front: column ({x},{z}) holds two parts"));
                 }
                 first = p;
@@ -930,10 +1371,20 @@ fn front_majority(so: &Solid, s: &Sprite, m: &RegionMap) -> Result<(), String> {
                 return Err(format!("front: pixel ({px},{py}) is not body or outline but has a part"));
             }
             let mut filled = 0usize;
+            let mut in_crate = is_crate(p);
             for dz in 0..sc {
                 for dx in 0..sc {
                     filled += column_filled(px * sc + dx, (h - 1 - py) * sc + dz)? as usize;
+                    in_crate |= !so.crates.is_empty() && crate_column(px * sc + dx, (h - 1 - py) * sc + dz);
                 }
+            }
+            // a crate is a cuboid fitted to its drawing, not a copy of its pixels (`build` checked the
+            // fit), and softened outlines leave the pixels by design: the sprite gate scores both
+            if in_crate || so.soften > 0.0 {
+                if so.dropped[i] && filled > 0 {
+                    return Err(format!("pixel ({px}, {py}) is dropped but has {filled} columns"));
+                }
+                continue;
             }
             let f = filled as f64 / (sc * sc) as f64;
             let fb = if k > 1 { block_f[px / k + (py / k) * bw] } else { f };
@@ -1004,11 +1455,31 @@ pub fn to_vox(so: &Solid, s: &Sprite) -> Result<VoxModel, String> {
         let p = s.px[so.col_px[x + so.w * z] as usize];
         [p[0], p[1], p[2]]
     };
+    // a crate voxel takes the pixel its nearest face shows there (a hidden face copies the drawn
+    // face opposite to it), or the face colour where that pixel is not a counted crate pixel
+    let voxel_colour = |x: usize, y: usize, z: usize| -> [u8; 3] {
+        let Some((cr, a)) = Crate::of_part(&so.crates, so.part[x + so.w * (y + so.d * z)]) else { return colour_at(x, z) };
+        let sc = so.scale as f64;
+        let mut c = cr.coords([(x as f64 + 0.5) / sc, (z as f64 + 0.5) / sc, ((y as f64 + 0.5) - so.y_mid) / sc]);
+        c[a] = 0.0;
+        let p = cr.point(c);
+        let (pu, pv) = (p[0].floor(), p[1].floor());
+        if pu >= 0.0 && pv >= 0.0 && pu < s.w as f64 && pv < s.h as f64 {
+            let i = pu as usize + (s.h - 1 - pv as usize) * s.w;
+            let q = s.px[i];
+            if cr.parts.contains(&so.px_part[i]) && !so.ignore[i] && q[3] > 0 {
+                return [q[0], q[1], q[2]];
+            }
+        }
+        so.parts[cr.parts[a] as usize - 1].colour
+    };
     let mut cols: BTreeSet<[u8; 3]> = BTreeSet::new();
     for z in 0..so.h {
-        for x in 0..so.w {
-            if so.col_px[x + so.w * z] != u32::MAX {
-                cols.insert(colour_at(x, z));
+        for y in 0..so.d {
+            for x in 0..so.w {
+                if so.part[x + so.w * (y + so.d * z)] != 0 {
+                    cols.insert(voxel_colour(x, y, z));
+                }
             }
         }
     }
@@ -1025,13 +1496,39 @@ pub fn to_vox(so: &Solid, s: &Sprite) -> Result<VoxModel, String> {
         for y in 0..so.d {
             for x in 0..so.w {
                 if so.part[x + so.w * (y + so.d * z)] != 0 {
-                    let ci = list.binary_search(&colour_at(x, z)).unwrap() + 1;
+                    let ci = list.binary_search(&voxel_colour(x, y, z)).unwrap() + 1;
                     voxels.push([x as u8, y as u8, z as u8, ci as u8]);
                 }
             }
         }
     }
     Ok(VoxModel { size: [so.w as u32, so.d as u32, so.h as u32], voxels, palette, warnings: Vec::new() })
+}
+
+/// An 80 x 80 drawing of a 28 x 24 x 20 box seen from 35 degrees above and turned 40 degrees: the
+/// top red, the two sides green and blue. Returns the sprite, the near corner and the three edges
+/// (u, v, t) it was drawn from.
+#[cfg(test)]
+pub fn test_crate_sprite() -> (Sprite, (f64, f64), [[f64; 3]; 3]) {
+    let (th, ph) = (40f64.to_radians(), 35f64.to_radians());
+    let e = [
+        [28.0 * th.cos(), 28.0 * th.sin() * ph.sin(), 28.0 * th.sin() * ph.cos()],
+        [-24.0 * th.sin(), 24.0 * th.cos() * ph.sin(), 24.0 * th.cos() * ph.cos()],
+        [0.0, -20.0 * ph.cos(), 20.0 * ph.sin()],
+    ];
+    let (near, d) = ((40.0, 44.0), e.map(|v| (v[0], v[1])));
+    let (w, h) = (80, 80);
+    let mut px = vec![[0u8, 0, 0, 0]; w * h];
+    for py in 0..h {
+        for x in 0..w {
+            let (a, sj, sk) = crate_sector((x as f64 + 0.5, (h - py) as f64 - 0.5), near, &d);
+            if sj <= 1.0 && sk <= 1.0 {
+                // face pair 2 lies between the two level edges: the top
+                px[x + py * w] = [[0, 255, 0, 255], [0, 0, 255, 255], [255, 0, 0, 255]][a];
+            }
+        }
+    }
+    (Sprite { w, h, px }, near, e)
 }
 
 #[cfg(test)]
@@ -1095,6 +1592,86 @@ mod tests {
             let c = v.palette[u - 1];
             assert!(sprite_cols.contains(&[c[0], c[1], c[2]]), "palette colour not in sprite");
         }
+    }
+
+    #[test]
+    fn crate_is_a_true_cuboid() {
+        let (s, near, e) = test_crate_sprite();
+        let r = rc(1, "", &rest(r#""crate""#));
+        let so = build(&s, &r).unwrap();
+        assert_eq!(so.crates.len(), 1);
+        let c = &so.crates[0];
+        // the edges are at right angles and all lead away from the camera
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            let dot: f64 = (0..3).map(|k| c.edge[i][k] * c.edge[j][k]).sum();
+            assert!(dot.abs() < 1e-9, "edges {i} and {j}: {dot}");
+            assert!(c.edge[i][2] > 0.0);
+        }
+        // and they are the drawn box: 28, 24 and 20 px long, the near corner where it was drawn
+        let mut len: Vec<f64> = c.edge.iter().map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()).collect();
+        len.sort_by(|a, b| a.total_cmp(b));
+        for (got, want) in len.iter().zip([20.0, 24.0, 28.0]) {
+            assert!((got - want).abs() < 1.5, "lengths {len:?}");
+        }
+        assert!((c.near[0] - near.0).abs() < 0.75 && (c.near[1] - near.1).abs() < 0.75, "near {:?}", c.near);
+        let deep: f64 = e.iter().map(|v| v[2]).sum();
+        assert!((c.edge.iter().map(|v| v[2]).sum::<f64>() - deep).abs() < 1.5);
+        // one part per drawn face, in the face's colour, named by where it is drawn
+        let face = |n: &str| so.parts.iter().find(|p| p.name == format!("p {n}")).unwrap_or_else(|| panic!("no face {n}")).colour;
+        assert_eq!((face("top"), face("left"), face("right")), ([255, 0, 0], [0, 255, 0], [0, 0, 255]));
+        assert_eq!(so.parts.len(), 3);
+        checks(&so, &s, &r);
+        // the stage 0 voxels show the drawn faces, hidden faces the face opposite
+        let v = to_vox(&so, &s).unwrap();
+        let used: BTreeSet<u8> = v.voxels.iter().map(|x| x[3]).collect();
+        assert_eq!(used.len(), 3);
+    }
+
+    #[test]
+    fn crate_needs_a_box_drawing() {
+        // a rectangle has four corners, a ring is not six-sided
+        let e = build(&rect(8, 6), &rc(1, "", &rest(r#""crate""#))).err().unwrap();
+        assert!(e.contains("part p: crate needs a box drawn in 3/4 view"), "{e}");
+        let rows: Vec<String> = (0..24)
+            .map(|y| (0..24).map(|x| if (5.0..=11.0).contains(&((x as f64 - 11.5).powi(2) + (y as f64 - 11.5).powi(2)).sqrt()) { 'r' } else { '.' }).collect())
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
+        let e = build(&sp(&refs), &rc(1, "", &rest(r#""crate""#))).err().unwrap();
+        assert!(e.contains("crate needs a box drawn in 3/4 view"), "{e}");
+        // a crate shares its body with no other part
+        let (mut s, _, _) = test_crate_sprite();
+        for p in s.px.iter_mut().filter(|p| p[1] == 255) {
+            *p = [100, 0, 0, 255];
+        }
+        let parts = r#"{"name":"a","colours":["640000"],"recipe":"slab","thickness":1},{"name":"p","rest":true,"recipe":"crate"}"#;
+        let e = build(&s, &rc(1, "", parts)).err().unwrap();
+        assert!(e.contains("the only part of its body"), "{e}");
+    }
+
+    #[test]
+    fn puff_is_round() {
+        // a 9 px disc as a puff: about as deep as wide in the middle, thin at the edge
+        let rows: Vec<String> = (0..9)
+            .map(|y| (0..9).map(|x| if ((x as f64 - 4.0).powi(2) + (y as f64 - 4.0).powi(2)).sqrt() <= 4.5 { 'r' } else { '.' }).collect())
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
+        let s = sp(&refs);
+        let r = rc(4, "", &rest(r#""puff""#));
+        let so = build(&s, &r).unwrap();
+        let mid = depth(&so, 18, 18) as i32;
+        assert!((mid - 36).abs() <= 4, "middle depth {mid}");
+        let mut prev = 0;
+        for x in 0..=18 {
+            let dp = depth(&so, x, 18);
+            assert!(dp >= prev, "depth falls toward the middle at {x}");
+            prev = dp;
+        }
+        assert!(depth(&so, 1, 18) <= 16, "edge depth {}", depth(&so, 1, 18));
+        checks(&so, &s, &r);
+        let r = rc(4, "", &rest(r#""puff","depth":4"#));
+        let mid = depth(&build(&s, &r).unwrap(), 18, 18) as i32;
+        assert!((mid - 16).abs() <= 1, "depth 4 px gives {mid}");
     }
 
     #[test]
