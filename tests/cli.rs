@@ -414,8 +414,33 @@ fn bad_recipe_row() {
     assert_eq!(code, 2);
     let r = rows(&out);
     assert_eq!(json_field(&r[0], "status"), "error", "{}", r[0]);
-    assert!(r[0].contains("recipe: part p: unknown key thiknes"), "{}", r[0]);
+    // the message names the file, the part, the key and what the part takes
+    assert!(
+        json_field(&r[0], "reason").starts_with("recipe 002-plank.recipe.json: part p: unknown key thiknes (did you mean thickness?); a slab part takes "),
+        "{}",
+        r[0]
+    );
     assert_eq!(json_field(&r[1], "status"), "ok", "{}", r[1]);
+}
+
+#[test]
+fn recipe_errors_from_the_sprite_name_the_file() {
+    let d = tmp("bad_recipe_region");
+    std::fs::write(d.join("002-plank.png"), plank_png()).unwrap();
+    std::fs::write(
+        d.join("002-plank.recipe.json"),
+        r#"{"voximesh_recipe":1,"parts":[{"name":"p","regions":[9],"recipe":"slab","thickness":2}]}"#,
+    )
+    .unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "reason"), "recipe 002-plank.recipe.json: part p names region 9 but the sprite has 2 regions", "{r}");
+    std::fs::write(d.join("002-plank.recipe.json"), "{\n  \"voximesh_recipe\": 1,\n  \"parts\": [}\n").unwrap();
+    run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    let r = &rows(&out)[0];
+    assert!(json_field(r, "reason").starts_with("recipe 002-plank.recipe.json: line 3 col 13: "), "{r}");
 }
 
 #[test]

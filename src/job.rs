@@ -380,6 +380,14 @@ fn solid_surface_cells(so: &stage0::Solid) -> usize {
     surface_cells(&g)
 }
 
+/// A recipe error names its file: `recipe: ...` becomes `recipe <file>: ...` (other errors stay as they are).
+fn name_recipe(e: String, file: &str) -> String {
+    match e.strip_prefix("recipe: ") {
+        Some(rest) if !file.is_empty() => format!("recipe {file}: {rest}"),
+        _ => e,
+    }
+}
+
 /// A recipe row: sprite -> stage 0 -> convert -> gates -> files.
 fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg, mut r: JobResult) -> JobResult {
     r.recipe = rp.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -400,21 +408,21 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     let recipe: Recipe = match recipe::load(rp) {
         Ok(x) => x,
         Err(e) => {
-            r.reason = e;
+            r.reason = name_recipe(e, &r.recipe);
             return r;
         }
     };
     let so = match stage0::build(&sprite, &recipe) {
         Ok(s) => s,
         Err(e) => {
-            r.reason = e;
+            r.reason = name_recipe(e, &r.recipe);
             return r;
         }
     };
     let rmap = match recipe::regions_of(&sprite, &recipe) {
         Ok(m) => m,
         Err(e) => {
-            r.reason = e;
+            r.reason = name_recipe(e, &r.recipe);
             return r;
         }
     };
