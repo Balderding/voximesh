@@ -1,161 +1,93 @@
-"""Before/after comparison sheet of two voximesh uwr batch output folders.
-  python compare.py OLD_BATCH NEW_BATCH OUT.png [--labels "Plan 2" "Plan 3"] [--jobs 4]
-One row per NNN present as NNN.obj in both folders:
-  original sprite | OLD sprite-camera view | NEW sprite-camera view | OLD 3/4 front | NEW 3/4 front
-The row label is the id plus each folder's report.json status / silhouette / colour / triangles.
-Environment: VOXIMESH_BLENDER (Blender exe), VOXIMESH_UWR (uwr folder, read only),
-VOXIMESH_SPRITES (folder of NNN-name.png originals). Renders are hidden Blender workbench (CPU) runs,
-at most 4 processes with 2 threads each; intermediates go to compare-work/ beside OUT.png."""
-import os, sys, json, subprocess, argparse
-from concurrent.futures import ThreadPoolExecutor
-from PIL import Image, ImageDraw, ImageFont
+"""Comparison sheets of voximesh batch output folders: one row per item id, one labelled column per view.
 
-def need(name):
-    v = os.environ.get(name)
-    if not v:
-        sys.exit(f'{name} is not set (see the README, section Pictures)')
-    return v
+  python compare.py OLD_BATCH NEW_BATCH OUT.png [--labels "Plan 2" "Plan 3"] [--textured]
+      before/after: original sprite | OLD and NEW from the sprite camera | OLD and NEW 3/4 front
+  python compare.py OUT.png --voxels BATCH
+      stage 0 voxels (BATCH holds <id>.stage0.vox from `voximesh --voxels`) as coloured cubes:
+      original sprite | 3/4 front | side (depth) | from above
+  python compare.py OUT.png --col "LABEL=KIND:PATH" [--col ...]
+      free columns, left to right, each with its label above it. With OLD NEW or --voxels the --col
+      columns are added on the right. Kinds (see sheetlib.py): sprite, pic, cam, front, q, back, side, top,
+      the same with -tex (textured), vox-q, vox-side, vox-top, vox-front, vox-back.
+      Example: --col "Flat=q:work/flat32" --col "Textured=q-tex:work/tex32" --col "Voxels=vox-q:work/vox32"
 
-NOWIN = 0x08000000 if os.name == 'nt' else 0
-HERE = os.path.dirname(os.path.abspath(__file__))
-BG = (52, 52, 56)
-CELLBG = (66, 66, 71)
-WHITE = (240, 240, 240)
-GREY = (190, 190, 194)
-AMBER = (255, 191, 0)
-CELL, LABELW, GAP, HEAD, PAD = 240, 250, 6, 34, 10
+Options: --sprites DIR (original pictures <id>*.png; default $VOXIMESH_SPRITES; without it there is no
+original column), --ids 004,060 (default: the ids every 3D column has), --report LABEL=BATCH (report.json
+rows shown in the row label; default: every batch folder of a 3D column), --per N (rows per page, writes
+OUT-01.png ...), --cell PX (default 240), --jobs N (Blender processes, default 2, at most 4, 2 threads each),
+--work DIR (renders; default compare-work/ beside OUT.png), --blender EXE (default $VOXIMESH_BLENDER).
+With $VOXIMESH_UWR set, the sprite camera reads the original's size from the game folder (read only).
+Exit code 1 and the reason on stderr when Blender, a folder or a picture is missing. Everything runs hidden."""
+import argparse, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sheetlib
+from sheetlib import Column, SheetError
 
-def font(size):
-    for n in ('arial.ttf', 'DejaVuSans.ttf', 'LiberationSans-Regular.ttf'):
-        try:
-            return ImageFont.truetype(n, size)
-        except OSError:
-            pass
-    try:
-        return ImageFont.load_default(size)
-    except TypeError:
-        return ImageFont.load_default()
 
-def read_report(folder):
-    p = os.path.join(folder, 'report.json')
-    if not os.path.exists(p):
-        return {}
-    with open(p, encoding='utf-8') as f:
-        rows = json.load(f)
-    out = {}
-    for r in rows:
-        for o in r.get('outputs', []):
-            if o.endswith('.obj'):
-                out[o[:3]] = r
-    return out
+def parse_args(argv):
+    ap = argparse.ArgumentParser(prog='compare.py', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('paths', nargs='+', metavar='PATH', help='OLD_BATCH NEW_BATCH OUT.png, or just OUT.png')
+    ap.add_argument('--labels', nargs=2, default=['Old', 'New'], metavar=('OLD', 'NEW'))
+    ap.add_argument('--textured', action='store_true', help='show the textures of textured OBJs')
+    ap.add_argument('--voxels', metavar='BATCH')
+    ap.add_argument('--col', action='append', default=[], metavar='LABEL=KIND:PATH')
+    ap.add_argument('--sprites', metavar='DIR')
+    ap.add_argument('--ids')
+    ap.add_argument('--report', action='append', default=[], metavar='LABEL=BATCH')
+    ap.add_argument('--per', type=int, default=0)
+    ap.add_argument('--cell', type=int, default=240)
+    ap.add_argument('--jobs', type=int, default=2)
+    ap.add_argument('--work', metavar='DIR')
+    ap.add_argument('--blender', metavar='EXE')
+    return ap.parse_args(argv)
 
-def render(blender, script, mdir, odir, ids, jobs, env, failures):
-    os.makedirs(odir, exist_ok=True)
-    chunks = [ids[k::jobs] for k in range(jobs) if ids[k::jobs]]
-    return [(blender, script, mdir, odir, ','.join(c), env) for c in chunks]
 
-def run_task(t):
-    blender, script, mdir, odir, idl, env = t
-    p = subprocess.run([blender, '-b', '--factory-startup', '-t', '2', '--python', script, '--', mdir, odir, idl],
-                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=NOWIN)
-    if p.returncode != 0:
-        return f'blender failed ({p.returncode}) on {os.path.basename(script)}: {p.stderr.decode(errors="replace")[-300:]}'
-    return None
+def columns_of(a):
+    """The column list and the report list (or None) the arguments ask for."""
+    if len(a.paths) == 3:
+        old, new = (sheetlib.need_dir(p, 'batch folder') for p in a.paths[:2])
+    elif len(a.paths) == 1:
+        old = new = None
+        if not (a.col or a.voxels):
+            raise SheetError('with only OUT.png give --col or --voxels (or give OLD_BATCH NEW_BATCH OUT.png)')
+    else:
+        raise SheetError('give OLD_BATCH NEW_BATCH OUT.png, or OUT.png with --col / --voxels')
+    cols, reports = [], None
+    sprites = a.sprites or os.environ.get('VOXIMESH_SPRITES')
+    if sprites:
+        cols.append(Column('Original sprite', 'sprite', sheetlib.need_dir(sprites, 'sprite folder')))
+    elif old or a.voxels:
+        print('note: no --sprites folder and VOXIMESH_SPRITES is not set: no original sprite column', file=sys.stderr)
+    if old:
+        t = '-tex' if a.textured else ''
+        cols += [Column(f'{a.labels[0]} sprite camera', 'cam' + t, old), Column(f'{a.labels[1]} sprite camera', 'cam' + t, new),
+                 Column(f'{a.labels[0]} 3/4 front', 'q' + t, old), Column(f'{a.labels[1]} 3/4 front', 'q' + t, new)]
+        reports = [(a.labels[0], old), (a.labels[1], new)]
+    if a.voxels:
+        v = sheetlib.need_dir(a.voxels, 'voxel folder')
+        cols += [Column('Voxels 3/4 front', 'vox-q', v), Column('Voxels side (depth)', 'vox-side', v),
+                 Column('Voxels from above', 'vox-top', v)]
+        if reports is not None:
+            reports.append(('Voxels', v))
+    cols += [sheetlib.parse_column(s) for s in a.col]
+    if a.report:
+        reports = []
+        for s in a.report:
+            label, eq, path = s.partition('=')
+            if not (eq and label.strip()):
+                raise SheetError(f'bad --report "{s}": write it as LABEL=BATCH')
+            reports.append((label.strip(), sheetlib.need_dir(path.strip(), 'report folder')))
+    return cols, reports
 
-def fit(path, size):
-    """Picture centred in a size x size cell on the cell colour; None file -> empty cell."""
-    cell = Image.new('RGBA', (size, size), CELLBG + (255,))
-    if path and os.path.exists(path):
-        im = Image.open(path).convert('RGBA')
-        s = min(size / im.width, size / im.height)
-        im = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.LANCZOS)
-        cell.alpha_composite(im, ((size - im.width) // 2, (size - im.height) // 2))
-    return cell.convert('RGB')
 
-def sprite_cell(path, size):
-    cell = Image.new('RGBA', (size, size), CELLBG + (255,))
-    if path and os.path.exists(path):
-        im = Image.open(path).convert('RGBA')
-        s = max(1, min(size // im.width, size // im.height))
-        im = im.resize((im.width * s, im.height * s), Image.NEAREST)
-        cell.alpha_composite(im, ((size - im.width) // 2, (size - im.height) // 2))
-    return cell.convert('RGB')
+def main(argv=None):
+    a = parse_args(argv)
+    cols, reports = columns_of(a)
+    ids = [i for i in a.ids.split(',') if i] if a.ids else None
+    _, problems = sheetlib.build_sheets(cols, a.paths[-1], ids=ids, work=a.work, jobs=a.jobs, reports=reports,
+                                        per=a.per, cell=a.cell, blender=a.blender)
+    return sheetlib.finish(problems)
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('old'); ap.add_argument('new'); ap.add_argument('out')
-    ap.add_argument('--labels', nargs=2, default=['Old', 'New'])
-    ap.add_argument('--jobs', type=int, default=4)
-    a = ap.parse_args()
-    blender, uwr, sprites = need('VOXIMESH_BLENDER'), need('VOXIMESH_UWR'), need('VOXIMESH_SPRITES')
-    jobs = max(1, min(a.jobs, 4))
-    old, new = os.path.abspath(a.old), os.path.abspath(a.new)
-    ids_of = lambda d: {f[:3] for f in os.listdir(d) if f.endswith('.obj')}
-    ids = sorted(ids_of(old) & ids_of(new))
-    if not ids:
-        sys.exit('no NNN.obj id is present in both folders')
-    out = os.path.abspath(a.out)
-    work = os.path.join(os.path.dirname(out), 'compare-work')
-    env = dict(os.environ, RM_RES='600', RM_EXPOSURE='0.8')
-    dirs = {}
-    tasks = []
-    for tag, mdir in (('old', old), ('new', new)):
-        dirs[tag] = (os.path.join(work, tag + '-cam'), os.path.join(work, tag + '-views'))
-        tasks += render(blender, os.path.join(HERE, 'sprite_cam.py'), mdir, dirs[tag][0], ids, jobs, env, None)
-        tasks += render(blender, os.path.join(HERE, 'blender_views.py'), mdir, dirs[tag][1], ids, jobs, env, None)
-    with ThreadPoolExecutor(max_workers=jobs) as ex:   # never more than 4 Blender processes at once
-        errs = [e for e in ex.map(run_task, tasks) if e]
-    for e in errs:
-        print(e, file=sys.stderr)
-    reps = (read_report(old), read_report(new))
-    origs = {f[:3]: os.path.join(sprites, f) for f in os.listdir(sprites) if f.lower().endswith('.png')}
 
-    cols = ['Original sprite', f'{a.labels[0]} sprite camera', f'{a.labels[1]} sprite camera',
-            f'{a.labels[0]} 3/4 front', f'{a.labels[1]} 3/4 front']
-    rowh = CELL + GAP
-    W = PAD * 2 + LABELW + 5 * (CELL + GAP)
-    H = PAD * 2 + HEAD + len(ids) * rowh
-    sheet = Image.new('RGB', (W, H), BG)
-    d = ImageDraw.Draw(sheet)
-    fh, fb, fs = font(18), font(16), font(14)
-    x0 = PAD + LABELW
-    for c, name in enumerate(cols):
-        d.text((x0 + c * (CELL + GAP) + CELL // 2, PAD + HEAD - 6), name, font=fh, fill=WHITE, anchor='ms')
-    missing = []
-    for r, i in enumerate(ids):
-        y = PAD + HEAD + r * rowh
-        d.text((PAD, y + 4), i, font=font(26), fill=WHITE)
-        ty = y + 40
-        for lab, rep in zip(a.labels, reps):
-            row = rep.get(i)
-            d.text((PAD, ty), lab, font=fb, fill=WHITE)
-            ty += 20
-            if not row:
-                d.text((PAD, ty), 'no report row', font=fs, fill=GREY)
-                ty += 20
-            else:
-                st = row.get('status', '?')
-                d.text((PAD, ty), st, font=fs, fill=WHITE if st == 'ok' else AMBER)
-                d.text((PAD + 90, ty), f"{row.get('triangles', '?')} tri", font=fs, fill=GREY)
-                ty += 18
-                d.text((PAD, ty), f"sil {row.get('silhouette', '?')}  col {row.get('colour', '?')}", font=fs, fill=GREY)
-                ty += 26
-        files = [origs.get(i)]
-        for tag in ('old', 'new'):
-            files.append(os.path.join(dirs[tag][0], f'{i}-512.png'))
-        for tag in ('old', 'new'):
-            files.append(os.path.join(dirs[tag][1], f'{i}-q.png'))
-        for c, p in enumerate(files):
-            if not (p and os.path.exists(p)):
-                missing.append((i, cols[c]))
-            cell = sprite_cell(p, CELL) if c == 0 else fit(p, CELL)
-            sheet.paste(cell, (x0 + c * (CELL + GAP), y))
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    sheet.save(out)
-    print(f'{out}: {len(ids)} rows')
-    for i, c in missing:
-        print(f'missing picture {i} / {c}', file=sys.stderr)
-    if errs or missing:
-        sys.exit(1)
-
-main()
+if __name__ == '__main__':
+    sheetlib.run(main)
