@@ -348,12 +348,15 @@ fn merge_regions(m: RegionMap, w: usize, merge: u32) -> RegionMap {
     // new numbers: groups by their first pixel (the lowest old id in the group)
     let mut gorder: Vec<usize> = (0..anchors.len()).collect();
     gorder.sort_by_key(|&g| first_old[g]);
+    let mut gpixels = vec![0usize; anchors.len()];
+    for k in 0..n {
+        gpixels[group[k]] += m.regions[k].pixels;
+    }
     let mut new_id = vec![0u16; anchors.len()];
     let mut regions = Vec::with_capacity(anchors.len());
     for (i, &g) in gorder.iter().enumerate() {
         new_id[g] = i as u16 + 1;
-        let pixels = (0..n).filter(|&k| group[k] == g).map(|k| m.regions[k].pixels).sum();
-        regions.push(Region { colour: m.regions[anchors[g]].colour, pixels, first: m.regions[first_old[g]].first });
+        regions.push(Region { colour: m.regions[anchors[g]].colour, pixels: gpixels[g], first: m.regions[first_old[g]].first });
     }
     let id = m.id.iter().map(|&k| if k == 0 { 0 } else { new_id[group[k as usize - 1]] }).collect();
     RegionMap { w: m.w, h: m.h, id, outline: m.outline, regions }
@@ -365,9 +368,13 @@ fn base_regions(s: &Sprite, o: Outline, dark: u8) -> Result<RegionMap, String> {
     let body = |x: i32, y: i32| -> bool {
         s.opaque(x, y) && (o == Outline::Keep || !outline[(x + y * w) as usize])
     };
-    // u32 while flooding, so a picture with more regions than u16 holds still ends (then Err)
+    // u32 while flooding, so a picture with more regions than u16 holds still ends (then Err); past
+    // MAX_REGIONS the regions are only counted, so a hostile picture (a 4096 px checkerboard has 16.7
+    // million) does not keep a list of millions
     let mut id = vec![0u32; s.w * s.h];
     let mut regions: Vec<Region> = Vec::new();
+    let mut count = 0usize;
+    let mut stack = Vec::new();
     for y in 0..h {
         for x in 0..w {
             if !body(x, y) || id[(x + y * w) as usize] != 0 {
@@ -375,9 +382,10 @@ fn base_regions(s: &Sprite, o: Outline, dark: u8) -> Result<RegionMap, String> {
             }
             let p = s.at(x, y);
             let col = [p[0], p[1], p[2]];
-            let n = (regions.len() + 1) as u32;
+            count += 1;
+            let n = count as u32;
             let mut pixels = 0;
-            let mut stack = vec![(x, y)];
+            stack.push((x, y));
             id[(x + y * w) as usize] = n;
             while let Some((cx, cy)) = stack.pop() {
                 pixels += 1;
@@ -392,11 +400,13 @@ fn base_regions(s: &Sprite, o: Outline, dark: u8) -> Result<RegionMap, String> {
                     }
                 }
             }
-            regions.push(Region { colour: col, pixels, first: (x as usize, y as usize) });
+            if count <= MAX_REGIONS {
+                regions.push(Region { colour: col, pixels, first: (x as usize, y as usize) });
+            }
         }
     }
-    if regions.len() > MAX_REGIONS {
-        return Err(format!("sprite: too many regions ({} > {MAX_REGIONS})", regions.len()));
+    if count > MAX_REGIONS {
+        return Err(format!("sprite: too many regions ({count} > {MAX_REGIONS})"));
     }
     let id = id.into_iter().map(|k| k as u16).collect();
     Ok(RegionMap { w: s.w, h: s.h, id, outline, regions })
@@ -686,6 +696,36 @@ mod tests {
         let m = region_map_with(&sp(32, 32, &px), Outline::Keep, 0, 1).unwrap();
         assert_eq!(m.regions.len(), 2);
         assert_eq!(m.id[16 + 3 * 32], m.id[17 + 3 * 32]);
+    }
+
+    #[test]
+    fn region_limit_is_exact() {
+        // 65535 one-pixel dots fit (ids 1..=65535 in row-major order); one more is an Err with the count
+        let dots = |n: usize| {
+            let mut px = vec![C; 512 * 512];
+            for k in 0..n {
+                px[2 * (k % 256) + 2 * (k / 256) * 512] = R;
+            }
+            sp(512, 512, &px)
+        };
+        let s = dots(MAX_REGIONS);
+        let m = region_map(&s, Outline::Keep).unwrap();
+        assert_eq!(m.regions.len(), MAX_REGIONS);
+        assert_eq!(m.id[2], 2);
+        assert_eq!(m.id[2 * 255 + 2 * 255 * 512], 0);
+        assert_eq!(m.regions[MAX_REGIONS - 1].first, (2 * 254, 2 * 255));
+        // merging keeps every lone dot (no neighbours, so not even a speck can join anything)
+        for merge in [1, 40] {
+            let g = region_map_with(&s, Outline::Keep, 0, merge).unwrap();
+            assert_eq!(g.id, m.id);
+            assert!(g.regions.iter().all(|r| r.pixels == 1));
+        }
+        let e = region_map(&dots(MAX_REGIONS + 1), Outline::Keep).err().expect("too many");
+        assert_eq!(e, "sprite: too many regions (65536 > 65535)");
+        // a checkerboard: every pixel its own region; the count stays exact past the limit
+        let px: Vec<[u8; 4]> = (0..300 * 300).map(|i| if (i % 300 + i / 300) % 2 == 0 { R } else { B }).collect();
+        let e = region_map(&sp(300, 300, &px), Outline::Keep).err().expect("too many");
+        assert_eq!(e, "sprite: too many regions (90000 > 65535)");
     }
 
     #[test]
