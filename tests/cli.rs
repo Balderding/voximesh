@@ -414,8 +414,33 @@ fn bad_recipe_row() {
     assert_eq!(code, 2);
     let r = rows(&out);
     assert_eq!(json_field(&r[0], "status"), "error", "{}", r[0]);
-    assert!(r[0].contains("recipe: part p: unknown key thiknes"), "{}", r[0]);
+    // the message names the file, the part, the key and what the part takes
+    assert!(
+        json_field(&r[0], "reason").starts_with("recipe 002-plank.recipe.json: part p: unknown key thiknes (did you mean thickness?); a slab part takes "),
+        "{}",
+        r[0]
+    );
     assert_eq!(json_field(&r[1], "status"), "ok", "{}", r[1]);
+}
+
+#[test]
+fn recipe_errors_from_the_sprite_name_the_file() {
+    let d = tmp("bad_recipe_region");
+    std::fs::write(d.join("002-plank.png"), plank_png()).unwrap();
+    std::fs::write(
+        d.join("002-plank.recipe.json"),
+        r#"{"voximesh_recipe":1,"parts":[{"name":"p","regions":[9],"recipe":"slab","thickness":2}]}"#,
+    )
+    .unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "reason"), "recipe 002-plank.recipe.json: part p names region 9 but the sprite has 2 regions", "{r}");
+    std::fs::write(d.join("002-plank.recipe.json"), "{\n  \"voximesh_recipe\": 1,\n  \"parts\": [}\n").unwrap();
+    run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    let r = &rows(&out)[0];
+    assert!(json_field(r, "reason").starts_with("recipe 002-plank.recipe.json: line 3 col 13: "), "{r}");
 }
 
 #[test]
@@ -694,6 +719,22 @@ fn converted_over_budget_row() {
     assert_eq!(json_field(r, "status"), "over-budget", "{r}");
     assert!(json_field(r, "reason").ends_with("triangles > 4"), "{r}");
     assert!(out.join("002.obj").exists());
+}
+
+#[test]
+fn blender_budget_counts_the_faces_written() {
+    let d = plank_dir("conv_blender_budget");
+    let out = d.join("out");
+    // the plank comes out as 6 quads (10 triangles before the quad merge)
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--target", "blender", "--budget", "6"]);
+    let r = &rows(&out)[0];
+    assert_eq!((json_field(r, "faces").as_str(), json_field(r, "status").as_str()), ("6", "ok"), "{r}");
+    assert_eq!(code, 0);
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--target", "blender", "--budget", "5"]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 2);
+    assert_eq!(json_field(r, "status"), "over-budget", "{r}");
+    assert_eq!(json_field(r, "reason"), "6 faces > 5", "{r}");
 }
 
 #[test]
@@ -1219,4 +1260,168 @@ fn recipes_missing_folder_is_usage_error() {
     let (code, e) = run(&[&s(&d.join("007-sq.png")), "-o", &s(&d.join("out")), "--recipes", &s(&nope)]);
     assert_eq!(code, 1, "{e}");
     assert!(e.contains("no-such-recipes"), "{e}");
+}
+
+// ---- command line ----
+
+fn usage_error(args: &[&str], want: &str) {
+    let (code, err) = run(args);
+    assert_eq!(code, 1, "{args:?}: {err}");
+    assert!(err.starts_with(&format!("voximesh: {want}")), "{args:?}: {err}");
+    assert!(err.contains("\nusage: voximesh"), "{args:?}: {err}");
+}
+
+#[test]
+fn an_option_is_never_taken_as_a_value() {
+    let d = plank_dir("opt_as_value");
+    let f = s(&d.join("002-plank.png"));
+    usage_error(&[&f, "-o", "--texture"], "-o needs a value, but --texture follows");
+    usage_error(&[&f, "-o", &s(&d.join("out")), "--recipe", "--voxels"], "--recipe needs a value, but --voxels follows");
+    usage_error(&[&f, "-o", ""], "-o needs a folder name");
+    assert!(!Path::new("--texture").exists());
+}
+
+#[test]
+fn an_option_given_twice_is_refused() {
+    let d = plank_dir("opt_twice");
+    let f = s(&d.join("002-plank.png"));
+    let (a, b) = (s(&d.join("a")), s(&d.join("b")));
+    usage_error(&[&f, "-o", &a, "-o", &b], "-o is given twice");
+    usage_error(&[&f, "-o", &a, "--target", "uwr", "--target", "blender"], "--target is given twice");
+    assert!(!d.join("a").exists() && !d.join("b").exists());
+}
+
+#[test]
+fn unknown_option_gets_a_guess() {
+    let d = plank_dir("opt_guess");
+    let f = s(&d.join("002-plank.png"));
+    usage_error(&[&f, "-o", &s(&d.join("out")), "--textures"], "unknown option --textures (did you mean --texture?)");
+    usage_error(&[&f, "-o", &s(&d.join("out")), "--frobnicate"], "unknown option --frobnicate\n");
+    usage_error(&[&f, "-o", &s(&d.join("out")), "--target", "unity"], "unknown target unity (uwr or blender)");
+    usage_error(&[&f, "-o", &s(&d.join("out")), "--budget", "0"], "bad budget 0 (low, high or a number from 1)");
+}
+
+#[test]
+fn regions_refuses_options_it_would_ignore() {
+    let d = plank_dir("regions_extra");
+    let f = s(&d.join("002-plank.png"));
+    usage_error(&["--regions", &f, "--texture"], "--regions takes only its input, --outline, --outline-dark and --merge");
+    usage_error(&["--regions", &f, "--budget", "low"], "--regions takes only");
+}
+
+#[test]
+fn single_input_problems_are_usage_errors() {
+    let d = plank_dir("single_input");
+    let out = d.join("out");
+    usage_error(&[&s(&d), "-o", &s(&out)], &format!("{} is a folder: use --batch", s(&d)));
+    usage_error(
+        &[&s(&d.join("002-plank.png")), "-o", &s(&out), "--recipe", &s(&d.join("nosuch.json"))],
+        &format!("recipe file {} does not exist", s(&d.join("nosuch.json"))),
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn rows_that_are_not_ok_are_named_on_stderr() {
+    let d = tmp("stderr_rows");
+    let inp = d.join("in");
+    std::fs::create_dir_all(&inp).unwrap();
+    std::fs::write(inp.join("003-dagger.vox"), plate()).unwrap();
+    std::fs::write(inp.join("005-junk.vox"), [7u8; 10]).unwrap();
+    let (code, err) = run(&["--batch", &s(&inp), "-o", &s(&d.join("out"))]);
+    assert_eq!(code, 2);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].starts_with("voximesh: 005-junk.vox: error: "), "{err}");
+    // a clean run prints nothing there
+    std::fs::remove_file(inp.join("005-junk.vox")).unwrap();
+    let (code, err) = run(&["--batch", &s(&inp), "-o", &s(&d.join("out"))]);
+    assert_eq!((code, err.as_str()), (0, ""));
+}
+
+#[test]
+fn help_names_every_option_and_the_exit_codes() {
+    let (code, out, _) = run_stdout("--help");
+    assert_eq!(code, 0);
+    for o in [
+        "-o", "--batch", "--recipe", "--recipes", "--target", "--budget", "--jobs", "--gate-pics", "--voxels", "--texture", "--regions",
+        "--outline", "--outline-dark", "--merge", "--help", "--version", "VOXIMESH_GATE_PICS",
+    ] {
+        assert!(out.lines().skip(3).any(|l| l.contains(o)), "help does not explain {o}:\n{out}");
+    }
+    assert!(out.contains("exit code: 0 ") && out.contains("; 1 ") && out.contains("; 2 "), "{out}");
+    // every line fits a console
+    assert!(out.lines().skip(3).all(|l| l.len() <= 110), "{out}");
+}
+
+// ---- batch robustness ----
+
+#[test]
+fn list_file_from_windows_tools() {
+    let d = plank_dir("list_bom");
+    let out = d.join("out");
+    // UTF-8 with a byte order mark, a quoted path (Explorer's "Copy as path") and CRLF
+    let list = d.join("list.txt");
+    std::fs::write(&list, format!("\u{feff}\"{}\"\r\n", s(&d.join("002-plank.png")))).unwrap();
+    let (code, e) = run(&["--batch", &s(&list), "-o", &s(&out)]);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(json_field(&rows(&out)[0], "status"), "ok");
+    // UTF-16 (PowerShell 5's `>`): said plainly, as a usage error
+    let mut b = vec![0xff, 0xfe];
+    for u in "002-plank.png\r\n".encode_utf16() {
+        b.extend(u.to_le_bytes());
+    }
+    std::fs::write(&list, b).unwrap();
+    let (code, e) = run(&["--batch", &s(&list), "-o", &s(&out)]);
+    assert_eq!(code, 1);
+    assert!(e.contains("list.txt is UTF-16: save the list as UTF-8"), "{e}");
+    // a picture given as the list
+    let (code, e) = run(&["--batch", &s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    assert_eq!(code, 1);
+    assert!(e.contains("002-plank.png is not a text list (one path per line): for one input leave out --batch"), "{e}");
+}
+
+#[test]
+fn failed_write_leaves_no_partial_files() {
+    let d = tmp("partial");
+    std::fs::write(d.join("002-plank.png"), plank_png()).unwrap();
+    std::fs::write(
+        d.join("002-plank.recipe.json"),
+        r#"{"voximesh_recipe":1,"texture":true,"parts":[{"name":"p","rest":true,"recipe":"slab","thickness":2}]}"#,
+    )
+    .unwrap();
+    let out = d.join("out");
+    // the texture cannot be written: a folder has its name
+    std::fs::create_dir_all(out.join("002.png")).unwrap();
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "error", "{r}");
+    assert!(r.contains("write failed") && r.contains("\"outputs\": []"), "{r}");
+    assert!(!out.join("002.obj").exists() && !out.join("002.mtl").exists(), "an error row left its OBJ behind");
+    assert!(out.join("002.png").is_dir());
+}
+
+#[test]
+fn recipe_under_another_name_is_a_warning() {
+    let d = tmp("near_recipe");
+    let (inp, rec) = (d.join("in"), d.join("recipes"));
+    std::fs::create_dir_all(&inp).unwrap();
+    std::fs::create_dir_all(&rec).unwrap();
+    std::fs::write(inp.join("002-plank.png"), plank_png()).unwrap();
+    std::fs::write(inp.join("003-plate.png"), plate_png()).unwrap();
+    std::fs::write(rec.join("002-planks.recipe.json"), RECIPE).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&["--batch", &s(&inp), "--recipes", &s(&rec), "-o", &s(&out)]);
+    assert_eq!(code, 0);
+    let r = rows(&out);
+    assert_eq!(json_field(&r[0], "stage"), "slab (unconverted)", "{}", r[0]);
+    assert!(
+        r[0].contains("\"warnings\": [\"no recipe used: 002-planks.recipe.json has item number 002 but is not named 002-plank.recipe.json\"]"),
+        "{}",
+        r[0]
+    );
+    assert!(r[1].contains("\"warnings\": []"), "{}", r[1]);
+    let txt = std::fs::read_to_string(out.join("report.txt")).unwrap();
+    assert!(txt.contains("  warning: no recipe used: 002-planks.recipe.json"), "{txt}");
 }

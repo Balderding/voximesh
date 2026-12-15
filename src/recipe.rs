@@ -72,11 +72,62 @@ const TOP_KEYS: [&str; 14] = [
     "outline_dark", "merge", "texture",
 ];
 const PART_KEYS: [&str; 6] = ["name", "regions", "colours", "rest", "recipe", "shift"];
+/// Every key some shape takes, and every shape name with its aliases (for guesses at a misspelt word).
+const SHAPE_KEYS: [&str; 10] = ["thickness", "depth", "axis", "radius", "centre", "rim", "falloff", "spine", "edge", "width"];
+const KINDS: [&str; 11] = ["slab", "box", "roll", "cylinder", "dome", "blade", "taper", "ball", "sphere", "rim", "extrude-rim"];
+
+/// A value as an error message shows it: scalars as written (long strings cut), lists and objects by kind.
+fn show(v: &Json) -> String {
+    match v {
+        Json::Null => "null".into(),
+        Json::Bool(b) => b.to_string(),
+        Json::Num(n) => n.to_string(),
+        Json::Str(s) if s.chars().count() > 40 => format!("\"{}...\"", s.chars().take(40).collect::<String>()),
+        Json::Str(s) => format!("\"{s}\""),
+        Json::Arr(_) => "a list".into(),
+        Json::Obj(_) => "an object".into(),
+    }
+}
+
+/// Edit distance (insert, delete, replace), ASCII case ignored.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.to_lowercase().chars().collect(), b.to_lowercase().chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut diag = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let next = (diag + usize::from(a[i - 1] != b[j - 1])).min(row[j] + 1).min(row[j - 1] + 1);
+            diag = row[j];
+            row[j] = next;
+        }
+    }
+    row[b.len()]
+}
+
+/// ` (did you mean X?)` for the closest of `known` within two edits of `word`, or nothing.
+pub fn guess(word: &str, known: &[&str]) -> String {
+    let mut best: Option<(usize, &str)> = None;
+    for k in known {
+        let d = distance(word, k);
+        if d <= 2 && d * 3 <= word.chars().count().max(k.len()) && best.map(|b| d < b.0).unwrap_or(true) {
+            best = Some((d, k));
+        }
+    }
+    best.map(|(_, k)| format!(" (did you mean {k}?)")).unwrap_or_default()
+}
 
 fn num(key: &str, v: &Json) -> Result<f64, String> {
     match v {
         Json::Num(n) => Ok(*n),
-        _ => Err(format!("recipe: {key} must be a number")),
+        _ => Err(format!("recipe: {key} must be a number, got {}", show(v))),
+    }
+}
+
+fn list<'a>(key: &str, v: &'a Json) -> Result<&'a [Json], String> {
+    match v {
+        Json::Arr(a) => Ok(a),
+        _ => Err(format!("recipe: {key} must be a list, got {}", show(v))),
     }
 }
 
@@ -91,14 +142,14 @@ fn whole(key: &str, v: &Json) -> Result<i64, String> {
 fn text<'a>(key: &str, v: &'a Json) -> Result<&'a str, String> {
     match v {
         Json::Str(s) => Ok(s),
-        _ => Err(format!("recipe: {key} must be a string")),
+        _ => Err(format!("recipe: {key} must be a string, got {}", show(v))),
     }
 }
 
 fn boolean(key: &str, v: &Json) -> Result<bool, String> {
     match v {
         Json::Bool(b) => Ok(*b),
-        _ => Err(format!("recipe: {key} must be true or false")),
+        _ => Err(format!("recipe: {key} must be true or false, got {}", show(v))),
     }
 }
 
@@ -131,18 +182,21 @@ fn axis(v: &Json) -> Result<Axis, String> {
 fn hex_colour(v: &Json) -> Result<[u8; 3], String> {
     let s = text("colours", v)?;
     if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("recipe: colours {s} is not 6 hex digits"));
+        return Err(format!("recipe: colours {s} is not 6 hex digits (like c87828)"));
     }
     let b = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).unwrap();
     Ok([b(0), b(2), b(4)])
 }
 
 fn part(v: &Json) -> Result<PartSpec, String> {
-    let Json::Obj(o) = v else { return Err("recipe: a part must be an object".into()) };
+    let Json::Obj(o) = v else { return Err(format!("recipe: a part must be an object, got {}", show(v))) };
     let name = match o.iter().find(|(e, _)| e == "name") {
         Some((_, v)) => text("name", v)?.to_string(),
         None => return Err("recipe: a part needs a name".into()),
     };
+    if name.trim().is_empty() {
+        return Err("recipe: a part has an empty name".into());
+    }
     // errors inside the part name it: `recipe: part <name>: ...`
     part_body(o, name.clone()).map_err(|e| {
         if e.starts_with(&format!("recipe: part {name} ")) {
@@ -157,7 +211,14 @@ fn part_body(o: &[(String, Json)], name: String) -> Result<PartSpec, String> {
     let get = |k: &str| o.iter().find(|(e, _)| e == k).map(|(_, v)| v);
     let kind = match get("recipe") {
         Some(v) => text("recipe", v)?,
-        None => return Err(format!("recipe: part {name} needs a recipe key")),
+        None => {
+            // a misspelt `recipe` key is the likely reason: name it instead of "missing"
+            let all: Vec<&str> = PART_KEYS.iter().chain(SHAPE_KEYS.iter()).copied().collect();
+            if let Some((k, _)) = o.iter().find(|(k, _)| !all.contains(&k.as_str())) {
+                return Err(format!("recipe: unknown key {k}{}; part {name} needs a recipe key", guess(k, &all)));
+            }
+            return Err(format!("recipe: part {name} needs a recipe key"));
+        }
     };
     // (key list of the shape, in order)
     let shape_keys: &[&str] = match kind {
@@ -168,11 +229,17 @@ fn part_body(o: &[(String, Json)], name: String) -> Result<PartSpec, String> {
         "blade" | "taper" => &["spine", "edge", "axis"],
         "ball" | "sphere" => &["radius"],
         "rim" | "extrude-rim" => &["width", "rim", "inner"],
-        o => return Err(format!("recipe: part {name} has unknown recipe {o}")),
+        o => {
+            return Err(format!(
+                "recipe: part {name} has unknown recipe {o}{}; the recipes are slab, box, roll (cylinder), dome, blade (taper), ball (sphere), rim (extrude-rim)",
+                guess(o, &KINDS)
+            ))
+        }
     };
+    let allowed: Vec<&str> = PART_KEYS.iter().chain(shape_keys).copied().collect();
     for (k, _) in o {
-        if !PART_KEYS.contains(&k.as_str()) && !shape_keys.contains(&k.as_str()) {
-            return Err(format!("recipe: unknown key {k}"));
+        if !allowed.contains(&k.as_str()) {
+            return Err(format!("recipe: unknown key {k}{}; a {kind} part takes {}", guess(k, &allowed), allowed.join(", ")));
         }
     }
     let need = |k: &str| -> Result<f64, String> {
@@ -198,24 +265,29 @@ fn part_body(o: &[(String, Json)], name: String) -> Result<PartSpec, String> {
     };
     let mut regions = Vec::new();
     if let Some(v) = get("regions") {
-        let Json::Arr(a) = v else { return Err("recipe: regions must be a list".into()) };
-        for e in a {
+        for e in list("regions", v)? {
             let n = whole("regions", e)?;
             if !(1..=65535).contains(&n) {
                 return Err(format!("recipe: regions {n} is outside [1, 65535]"));
+            }
+            if regions.contains(&(n as u16)) {
+                return Err(format!("recipe: part {name} names region {n} twice"));
             }
             regions.push(n as u16);
         }
     }
     let mut colours = Vec::new();
     if let Some(v) = get("colours") {
-        let Json::Arr(a) = v else { return Err("recipe: colours must be a list".into()) };
-        for e in a {
+        for e in list("colours", v)? {
             colours.push(hex_colour(e)?);
         }
     }
     let rest = get("rest").map(|v| boolean("rest", v)).unwrap_or(Ok(false))?;
     let shift = get("shift").map(|v| range("shift", v, -MAX_LEN / 2.0, MAX_LEN / 2.0, false)).unwrap_or(Ok(0.0))?;
+    // such a part could never get a pixel
+    if !rest && regions.is_empty() && colours.is_empty() {
+        return Err(format!("recipe: part {name} needs regions, colours or rest"));
+    }
     Ok(PartSpec { name, regions, colours, rest, shape, shift })
 }
 
@@ -223,10 +295,10 @@ pub fn parse_recipe(text_in: &str) -> Result<Recipe, String> {
     // a UTF-8 byte order mark (PowerShell 5, older editors) is not part of the JSON
     let text_in = text_in.strip_prefix('\u{feff}').unwrap_or(text_in);
     let j = json::parse(text_in).map_err(|e| format!("recipe: {e}"))?;
-    let Json::Obj(o) = &j else { return Err("recipe: the file must be a JSON object".into()) };
+    let Json::Obj(o) = &j else { return Err(format!("recipe: the file must be a JSON object, got {}", show(&j))) };
     for (k, _) in o {
         if !TOP_KEYS.contains(&k.as_str()) {
-            return Err(format!("recipe: unknown key {k}"));
+            return Err(format!("recipe: unknown key {k}{}; the keys are {}", guess(k, &TOP_KEYS), TOP_KEYS.join(", ")));
         }
     }
     let get = |k: &str| o.iter().find(|(e, _)| e == k).map(|(_, v)| v);
@@ -273,16 +345,25 @@ pub fn parse_recipe(text_in: &str) -> Result<Recipe, String> {
     let parts = match get("parts") {
         Some(Json::Arr(a)) if !a.is_empty() => a.iter().map(part).collect::<Result<Vec<_>, _>>()?,
         Some(Json::Arr(_)) => return Err("recipe: parts is empty".into()),
-        Some(_) => return Err("recipe: parts must be a list".into()),
+        Some(v) => return Err(format!("recipe: parts must be a list, got {}", show(v))),
         None => return Err("recipe: parts is missing".into()),
     };
+    for (i, p) in parts.iter().enumerate() {
+        for q in &parts[..i] {
+            if q.name == p.name {
+                return Err(format!("recipe: two parts are named {}", p.name));
+            }
+            if let Some(k) = p.regions.iter().find(|k| q.regions.contains(k)) {
+                return Err(format!("recipe: region {k} is in parts {} and {}", q.name, p.name));
+            }
+        }
+    }
     if parts.iter().filter(|p| p.rest).count() > 1 {
         return Err("recipe: only one part may have rest".into());
     }
     let mut drop: Vec<u16> = Vec::new();
     if let Some(v) = get("drop") {
-        let Json::Arr(a) = v else { return Err("recipe: drop must be a list".into()) };
-        for e in a {
+        for e in list("drop", v)? {
             let n = whole("drop", e)?;
             if !(1..=65535).contains(&n) {
                 return Err(format!("recipe: drop {n} is outside [1, 65535]"));
@@ -351,7 +432,7 @@ pub fn assign(r: &Recipe, m: &RegionMap) -> Result<Vec<u16>, String> {
                 return Err(format!("recipe: region {k} is in drop and in part {}", p.name));
             }
             if out[k - 1] != 0 {
-                return Err(format!("recipe: region {k} is in two parts"));
+                return Err(format!("recipe: region {k} is in parts {} and {}", r.parts[out[k - 1] as usize - 1].name, p.name));
             }
             out[k - 1] = pi as u16 + 1;
         }
@@ -367,7 +448,15 @@ pub fn assign(r: &Recipe, m: &RegionMap) -> Result<Vec<u16>, String> {
                     out[k] = me;
                     by_colour[k] = true;
                 } else if by_colour[k] && out[k] != me {
-                    return Err(format!("recipe: region {} is in two parts", k + 1));
+                    return Err(format!(
+                        "recipe: region {} ({:02x}{:02x}{:02x}) is in parts {} and {}",
+                        k + 1,
+                        c[0],
+                        c[1],
+                        c[2],
+                        r.parts[out[k] as usize - 1].name,
+                        p.name
+                    ));
                 }
             }
         }
@@ -454,7 +543,7 @@ mod tests {
         assert!(bad(one(r#","bogus":1"#)).contains("unknown key bogus"));
         assert!(bad(one(r#","band":0"#)).contains("band"));
         assert!(bad(one(r#","floor_deg":90"#)).contains("floor_deg"));
-        assert!(bad(one(r#","smooth":1"#)).contains("smooth must be true or false"));
+        assert!(bad(one(r#","smooth":1"#)).contains("smooth must be true or false, got 1"));
         assert!(!parse_recipe(&one(r#","smooth":false"#)).unwrap().smooth);
         assert!(bad(one("").replace(r#""thickness":1"#, r#""thickness":129"#)).contains("129"));
         let deep = parse_recipe(&one("").replace(r#""thickness":1"#, r#""thickness":83.2"#)).unwrap();
@@ -467,17 +556,17 @@ mod tests {
         assert!(!r.texture);
         assert!(parse_recipe(&one(r#","texture":true"#)).unwrap().texture);
         assert!(!parse_recipe(&one(r#","texture":false"#)).unwrap().texture);
-        assert!(bad(one(r#","texture":1"#)).contains("texture must be true or false"));
+        assert!(bad(one(r#","texture":1"#)).contains("texture must be true or false, got 1"));
     }
 
     #[test]
     fn part_errors_name_the_part() {
         let bad = |s: String| parse_recipe(&s).unwrap_err();
         let two = |second: &str| {
-            format!(r#"{{"voximesh_recipe":1,"parts":[{{"name":"blade","recipe":"slab","thickness":1}},{second}]}}"#)
+            format!(r#"{{"voximesh_recipe":1,"parts":[{{"name":"blade","regions":[1],"recipe":"slab","thickness":1}},{second}]}}"#)
         };
         let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab","thiknes":1}"#));
-        assert_eq!(e, "recipe: part guard: unknown key thiknes");
+        assert!(e.starts_with("recipe: part guard: unknown key thiknes (did you mean thickness?)"), "{e}");
         let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab","thickness":0}"#));
         assert_eq!(e, "recipe: part guard: thickness 0 is outside (0, 128]");
         let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab"}"#));
@@ -487,9 +576,67 @@ mod tests {
         let e = bad(two(r#"{"name":"guard","rest":true,"recipe":"slab","thickness":1,"shift":70}"#));
         assert!(e.starts_with("recipe: part guard: shift 70"), "{e}");
         let e = bad(two(r#"{"name":"guard","rest":"yes","recipe":"slab","thickness":1}"#));
-        assert_eq!(e, "recipe: part guard: rest must be true or false");
+        assert_eq!(e, "recipe: part guard: rest must be true or false, got \"yes\"");
         // a part without a name cannot be named
         assert_eq!(bad(two(r#"{"rest":true,"recipe":"slab","thickness":1}"#)), "recipe: a part needs a name");
+    }
+
+    #[test]
+    fn unknown_keys_say_what_is_allowed() {
+        let bad = |s: String| parse_recipe(&s).unwrap_err();
+        let e = bad(one("").replace("thickness", "thiknes"));
+        assert_eq!(
+            e,
+            "recipe: part p: unknown key thiknes (did you mean thickness?); a slab part takes name, regions, colours, rest, recipe, shift, thickness"
+        );
+        // a key of another shape: no guess, but the list
+        let e = bad(one("").replace(r#""thickness":1"#, r#""thickness":1,"spine":1"#));
+        assert!(e.contains("unknown key spine; a slab part takes"), "{e}");
+        let e = bad(one(r#","Scale":2"#));
+        assert!(e.starts_with("recipe: unknown key Scale (did you mean scale?); the keys are voximesh_recipe, item, scale,"), "{e}");
+        let e = bad(one(r#","colors":"part""#));
+        assert!(e.contains("(did you mean colour?)"), "{e}");
+        // a misspelt recipe key is named, not reported as missing
+        let e = bad(one("").replace(r#""recipe":"slab""#, r#""recipie":"slab""#));
+        assert!(e.contains("unknown key recipie (did you mean recipe?)"), "{e}");
+        let e = bad(one("").replace(r#""recipe":"slab""#, r#""recipe":"slap""#));
+        assert_eq!(
+            e,
+            "recipe: part p has unknown recipe slap (did you mean slab?); the recipes are slab, box, roll (cylinder), dome, blade (taper), ball (sphere), rim (extrude-rim)"
+        );
+        assert_eq!(bad(one(r#","outline":"kep""#)), "recipe: outline kep is not drop or keep");
+    }
+
+    #[test]
+    fn parts_are_checked_against_each_other() {
+        let bad = |parts: &str| parse_recipe(&format!(r#"{{"voximesh_recipe":1,"parts":[{parts}]}}"#)).unwrap_err();
+        let p = |name: &str, extra: &str| format!(r#"{{"name":"{name}","recipe":"slab","thickness":1,{extra}}}"#);
+        let e = bad(&format!("{},{}", p("a", r#""regions":[1]"#), p("a", r#""rest":true"#)));
+        assert_eq!(e, "recipe: two parts are named a");
+        assert_eq!(bad(&p("", r#""rest":true"#)), "recipe: a part has an empty name");
+        let e = bad(&format!("{},{}", p("a", r#""regions":[2,5,2]"#), p("b", r#""rest":true"#)));
+        assert_eq!(e, "recipe: part a names region 2 twice");
+        let e = bad(&format!("{},{}", p("a", r#""regions":[2,5]"#), p("b", r#""regions":[5]"#)));
+        assert_eq!(e, "recipe: region 5 is in parts a and b");
+        // a part that can never get a pixel
+        let e = bad(&format!("{},{}", p("a", r#""shift":1"#), p("b", r#""rest":true"#)));
+        assert_eq!(e, "recipe: part a needs regions, colours or rest");
+        let e = bad(&format!("{},{}", p("a", r#""regions":[],"colours":[]"#), p("b", r#""rest":true"#)));
+        assert_eq!(e, "recipe: part a needs regions, colours or rest");
+    }
+
+    #[test]
+    fn wrong_types_name_the_key_and_the_value() {
+        let bad = |s: String| parse_recipe(&s).unwrap_err();
+        assert_eq!(bad(one(r#","scale":"4""#)), "recipe: scale must be a number, got \"4\"");
+        assert_eq!(bad(one(r#","outline":true"#)), "recipe: outline must be a string, got true");
+        assert_eq!(bad(one(r#","texture":"yes""#)), "recipe: texture must be true or false, got \"yes\"");
+        assert_eq!(bad(one(r#","drop":[1,"2"]"#)), "recipe: drop must be a number, got \"2\"");
+        assert_eq!(bad("[1]".to_string()), "recipe: the file must be a JSON object, got a list");
+        let e = bad(one("").replace(r#""rest":true"#, r#""regions":3"#));
+        assert_eq!(e, "recipe: part p: regions must be a list, got 3");
+        let e = bad(one("").replace(r#""rest":true"#, r#""colours":["red"]"#));
+        assert_eq!(e, "recipe: part p: colours red is not 6 hex digits (like c87828)");
     }
 
     #[test]
@@ -518,13 +665,15 @@ mod tests {
             p("c", r#""rest":true"#)
         ));
         assert_eq!(assign(&ok, &m).unwrap(), vec![1, 2, 3]);
-        let dup = mk(&format!("{},{},{}", p("a", r#""regions":[1]"#), p("b", r#""regions":[1]"#), p("c", r#""rest":true"#)));
-        assert!(assign(&dup, &m).unwrap_err().contains("region 1"));
+        // (built by hand: the parser already refuses a region in two parts)
+        let mut dup = mk(&format!("{},{},{}", p("a", r#""regions":[1]"#), p("b", r#""regions":[2]"#), p("c", r#""rest":true"#)));
+        dup.parts[1].regions = vec![1];
+        assert_eq!(assign(&dup, &m).unwrap_err(), "recipe: region 1 is in parts a and b");
         let none = mk(&format!("{},{}", p("a", r#""regions":[1]"#), p("b", r#""colours":["00ff00"]"#)));
         let e = assign(&none, &m).unwrap_err();
         assert!(e.contains("region 3 (0000ff, 1 px) is in no part"), "{e}");
         let twice = mk(&format!("{},{},{}", p("a", r#""colours":["ff0000"]"#), p("b", r#""colours":["ff0000"]"#), p("c", r#""rest":true"#)));
-        assert!(assign(&twice, &m).unwrap_err().contains("region 1"));
+        assert_eq!(assign(&twice, &m).unwrap_err(), "recipe: region 1 (ff0000) is in parts a and b");
         let big = mk(&format!("{},{}", p("a", r#""regions":[9]"#), p("c", r#""rest":true"#)));
         assert!(assign(&big, &m).unwrap_err().contains("region 9"));
         let empty = mk(&format!("{},{}", p("a", r#""regions":[1,2,3]"#), p("c", r#""rest":true"#)));
@@ -562,6 +711,6 @@ mod tests {
         // parse errors: twice, range, not a list
         assert_eq!(mk(r#","drop":[2,2]"#, rest).unwrap_err(), "recipe: drop names region 2 twice");
         assert!(mk(r#","drop":[0]"#, rest).unwrap_err().contains("drop 0 is outside"));
-        assert_eq!(mk(r#","drop":2"#, rest).unwrap_err(), "recipe: drop must be a list");
+        assert_eq!(mk(r#","drop":2"#, rest).unwrap_err(), "recipe: drop must be a list, got 2");
     }
 }
