@@ -145,19 +145,30 @@ const NB8: [(i32, i32); 8] = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1
 /// `outline_dark` above 0 the dark border). Body pixels keep their colour; every other pixel takes
 /// the colour of its nearest body pixel, grown out one ring at a time (each ring reads only the rings
 /// before it; per pixel the first filled neighbour in `NB8` order wins), so the result does not depend
-/// on the visiting order.
+/// on the visiting order. Lines drawn inside the body (black separator runs, or pixels at or below
+/// `outline_dark`) keep their colour but do not grow: else a black wedge grows from a line into the
+/// background beside it (pile of bones 204 at 32 px), which front faces past the body edge show.
 pub fn texture_of(s: &Sprite, outline_dark: u8) -> Texture {
     let (w, h) = (s.w, s.h);
     let line = outline_mask_dark(s, outline_dark);
-    let mut filled: Vec<bool> = (0..w * h).map(|i| s.px[i][3] > 0 && !line[i]).collect();
+    let body: Vec<bool> = (0..w * h).map(|i| s.px[i][3] > 0 && !line[i]).collect();
     let mut px: Vec<[u8; 3]> = s.px.iter().map(|p| [p[0], p[1], p[2]]).collect();
-    let average = mean(px.iter().zip(&filled).filter(|(_, &f)| f).map(|(p, _)| *p))
+    let average = mean(px.iter().zip(&body).filter(|(_, &f)| f).map(|(p, _)| *p))
         .or_else(|| mean(s.px.iter().filter(|p| p[3] > 0).map(|p| [p[0], p[1], p[2]])))
         .unwrap_or([128, 128, 128]);
-    if !filled.iter().any(|&f| f) {
+    if !body.iter().any(|&f| f) {
         return Texture { w, h, px: vec![average; w * h], average };
     }
+    let drawn_line = |i: usize| s.px[i][0].max(s.px[i][1]).max(s.px[i][2]) <= outline_dark;
+    let mut filled: Vec<bool> = (0..w * h).map(|i| body[i] && !drawn_line(i)).collect();
+    if !filled.iter().any(|&f| f) {
+        filled = body.clone(); // nothing but lines: they are the colour
+    }
+    let keep: Vec<bool> = (0..w * h).map(|i| body[i] && !filled[i]).collect();
     ring_fill(w, h, &mut px, &mut filled);
+    for i in (0..w * h).filter(|&i| keep[i]) {
+        px[i] = [s.px[i][0], s.px[i][1], s.px[i][2]];
+    }
     Texture { w, h, px, average }
 }
 
@@ -268,6 +279,13 @@ mod tests {
         assert_eq!(t.px[3 + 7], [0, 0, 0]);
         assert_eq!(t.px[1 + 7], R);
         assert_eq!(t.px[5 + 7], B);
+        // but it is not a colour to grow: the outline above and below it, and the background, take body colours
+        assert!(t.px.iter().enumerate().all(|(i, &p)| i == 3 + 7 || p == R || p == B), "{:?}", t.px);
+        // an inner line next to the background (pile of bones 204 at 32 px: a black wedge grew into the gap)
+        let s = sp(&["rrkbb", "rrkbb", ".....", "....."]);
+        let t = texture_of(&s, 0);
+        assert_eq!((t.px[2], t.px[2 + 5]), ([0, 0, 0], [0, 0, 0]));
+        assert!(t.px[10..].iter().all(|&p| p == R || p == B), "{:?}", t.px);
     }
 
     #[test]
