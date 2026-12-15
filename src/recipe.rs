@@ -106,7 +106,7 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// ` (did you mean X?)` for the closest of `known` within two edits of `word`, or nothing.
-fn guess(word: &str, known: &[&str]) -> String {
+pub fn guess(word: &str, known: &[&str]) -> String {
     let mut best: Option<(usize, &str)> = None;
     for k in known {
         let d = distance(word, k);

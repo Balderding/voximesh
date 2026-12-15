@@ -1245,3 +1245,95 @@ fn recipes_missing_folder_is_usage_error() {
     assert_eq!(code, 1, "{e}");
     assert!(e.contains("no-such-recipes"), "{e}");
 }
+
+// ---- command line ----
+
+fn usage_error(args: &[&str], want: &str) {
+    let (code, err) = run(args);
+    assert_eq!(code, 1, "{args:?}: {err}");
+    assert!(err.starts_with(&format!("voximesh: {want}")), "{args:?}: {err}");
+    assert!(err.contains("\nusage: voximesh"), "{args:?}: {err}");
+}
+
+#[test]
+fn an_option_is_never_taken_as_a_value() {
+    let d = plank_dir("opt_as_value");
+    let f = s(&d.join("002-plank.png"));
+    usage_error(&[&f, "-o", "--texture"], "-o needs a value, but --texture follows");
+    usage_error(&[&f, "-o", &s(&d.join("out")), "--recipe", "--voxels"], "--recipe needs a value, but --voxels follows");
+    usage_error(&[&f, "-o", ""], "-o needs a folder name");
+    assert!(!Path::new("--texture").exists());
+}
+
+#[test]
+fn an_option_given_twice_is_refused() {
+    let d = plank_dir("opt_twice");
+    let f = s(&d.join("002-plank.png"));
+    let (a, b) = (s(&d.join("a")), s(&d.join("b")));
+    usage_error(&[&f, "-o", &a, "-o", &b], "-o is given twice");
+    usage_error(&[&f, "-o", &a, "--target", "uwr", "--target", "blender"], "--target is given twice");
+    assert!(!d.join("a").exists() && !d.join("b").exists());
+}
+
+#[test]
+fn unknown_option_gets_a_guess() {
+    let d = plank_dir("opt_guess");
+    let f = s(&d.join("002-plank.png"));
+    usage_error(&[&f, "-o", &s(&d.join("out")), "--textures"], "unknown option --textures (did you mean --texture?)");
+    usage_error(&[&f, "-o", &s(&d.join("out")), "--frobnicate"], "unknown option --frobnicate\n");
+    usage_error(&[&f, "-o", &s(&d.join("out")), "--target", "unity"], "unknown target unity (uwr or blender)");
+    usage_error(&[&f, "-o", &s(&d.join("out")), "--budget", "0"], "bad budget 0 (low, high or a number from 1)");
+}
+
+#[test]
+fn regions_refuses_options_it_would_ignore() {
+    let d = plank_dir("regions_extra");
+    let f = s(&d.join("002-plank.png"));
+    usage_error(&["--regions", &f, "--texture"], "--regions takes only its input, --outline, --outline-dark and --merge");
+    usage_error(&["--regions", &f, "--budget", "low"], "--regions takes only");
+}
+
+#[test]
+fn single_input_problems_are_usage_errors() {
+    let d = plank_dir("single_input");
+    let out = d.join("out");
+    usage_error(&[&s(&d), "-o", &s(&out)], &format!("{} is a folder: use --batch", s(&d)));
+    usage_error(
+        &[&s(&d.join("002-plank.png")), "-o", &s(&out), "--recipe", &s(&d.join("nosuch.json"))],
+        &format!("recipe file {} does not exist", s(&d.join("nosuch.json"))),
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn rows_that_are_not_ok_are_named_on_stderr() {
+    let d = tmp("stderr_rows");
+    let inp = d.join("in");
+    std::fs::create_dir_all(&inp).unwrap();
+    std::fs::write(inp.join("003-dagger.vox"), plate()).unwrap();
+    std::fs::write(inp.join("005-junk.vox"), [7u8; 10]).unwrap();
+    let (code, err) = run(&["--batch", &s(&inp), "-o", &s(&d.join("out"))]);
+    assert_eq!(code, 2);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].starts_with("voximesh: 005-junk.vox: error: "), "{err}");
+    // a clean run prints nothing there
+    std::fs::remove_file(inp.join("005-junk.vox")).unwrap();
+    let (code, err) = run(&["--batch", &s(&inp), "-o", &s(&d.join("out"))]);
+    assert_eq!((code, err.as_str()), (0, ""));
+}
+
+#[test]
+fn help_names_every_option_and_the_exit_codes() {
+    let (code, out, _) = run_stdout("--help");
+    assert_eq!(code, 0);
+    for o in [
+        "-o", "--batch", "--recipe", "--recipes", "--target", "--budget", "--jobs", "--gate-pics", "--voxels", "--texture", "--regions",
+        "--outline", "--outline-dark", "--merge", "--help", "--version", "VOXIMESH_GATE_PICS",
+    ] {
+        assert!(out.lines().skip(3).any(|l| l.contains(o)), "help does not explain {o}:\n{out}");
+    }
+    assert!(out.contains("exit code: 0 ") && out.contains("; 1 ") && out.contains("; 2 "), "{out}");
+    // every line fits a console
+    assert!(out.lines().skip(3).all(|l| l.len() <= 110), "{out}");
+}
