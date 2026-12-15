@@ -794,7 +794,7 @@ mod tests {
 
     #[test]
     fn ladder_climbs_only_for_budget_errors() {
-        let ok = CheckReport { open_edges: 0, nonmanifold_edges: 0, triangles: 100, pieces: 3 };
+        let ok = CheckReport { open_edges: 0, nonmanifold_edges: 0, flipped_edges: 0, malformed: 0, triangles: 100, pieces: 3 };
         assert!(!budget_may_fix(&ok));
         assert!(budget_may_fix(&CheckReport { open_edges: 2, ..ok.clone() }));
         assert!(budget_may_fix(&CheckReport { nonmanifold_edges: 1, ..ok.clone() }));
