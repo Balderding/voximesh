@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Everything since 0.2.0.
+
+### Added
+
 - Textures: `--texture` (CLI and batch) or recipe key `"texture": true` writes the sprite's own pixels as
   `<stem>.png` beside a converted row's OBJ, with planar UVs from the sprite camera (the front shows the picture
   1:1). The OBJ keeps the flat `usemtl c_RRGGBB` groups (uwr's loader still sees the flat colours) and each
@@ -10,28 +14,62 @@
   copy with every near-black pixel refilled, so sides do not streak black lines. The Blender `.glb` embeds the
   PNG (NEAREST, clamp to edge). std-only PNG encoder (stored zlib blocks). Default off: every output
   byte-identical to before.
-- `recipes/uwr128/204-piece-of-wood`: `outline_dark` 10 -> 11 (its outline greys 11 now drop; 12 failed the
-  silhouette gate at 0.912; 11 scores sil 0.974, col 24).
-- Smooth outlines on block-upscaled pictures: a picture made of aligned k x k blocks (k >= 2, at least 8 px
-  left per side at 1x) is smoothed in blocks, so a 2x upscale gives exactly the 1x outline scaled by 2 instead of
-  keeping every 2-px stair step as a corner. The front check then accepts a pixel when its block holds the majority.
-- Smooth inner borders: where two parts of a body meet, each part's outline in that body is smoothed too and the
-  columns near the border follow it, so the border loses its pixel stair steps like an outer outline (every column
-  still has exactly one part). Also fixed: an outline with exactly one kept corner (a right triangle) was never
-  smoothed and fell back to chamfered pixel steps.
 - Dark outlines: recipe key `outline_dark` (and `--outline-dark` for `--regions`). Pixels with max(r, g, b) <= N
   that are 8-connected through such pixels to the background are the outline: dropped with `outline: drop`,
   ignored by the sprite gate like black, left out of part colours. Default 0 keeps the old pure-black rule.
 - Region merge: recipe key `merge` (and `--merge` for `--regions`). Neighbouring regions within a colour distance
   join one region (anchored on the largest regions, no chaining), and specks under w x h / 512 px join their
   nearest-colour neighbour, so a 128 px picture gives a short map. Default 0 is unchanged.
-- `--regions` prints a compact map for pictures over 32 px per side, and a closed stdout pipe ends it quietly
-  (it used to panic with "failed printing to stdout").
+- `--regions` prints a compact map for pictures over 32 px per side.
+- Lengths may be up to 128 sprite pixels and `shift` up to 64 (for 128 px pictures).
+- `recipes/uwr32/`: recipes for the 32 px in-game pictures of the eight test items (8 of 8 ok at the default
+  budget).
+- `recipes/uwr128/`: recipes for 128 px pictures of the eight test items (7 of 8 ok).
+
+### Changed
+
+- Smooth outlines on block-upscaled pictures: a picture made of aligned k x k blocks (k >= 2, at least 8 px
+  left per side at 1x) is smoothed in blocks, so a 2x upscale gives exactly the 1x outline scaled by 2 instead of
+  keeping every 2-px stair step as a corner. The front check then accepts a pixel when its block holds the majority.
+- Smooth inner borders: where two parts of a body meet, each part's outline in that body is smoothed too and the
+  columns near the border follow it, so the border loses its pixel stair steps like an outer outline (every column
+  still has exactly one part).
 - Flat part colour (`colour: part`): the part's representative tone, the part colour closest to its mean colour
   in each sprite-gate block, instead of the most common colour (shading pulled parts to their darkest tone). On
   the 16 px and 32 px test sets the colour scores stay equal or improve (32 px shield 31 -> 12, bones 76 -> 36).
-- Lengths may be up to 128 sprite pixels and `shift` up to 64 (for 128 px pictures).
-- `recipes/uwr128/`: recipes for 128 px pictures of the eight test items.
+- `recipes/uwr128/204-piece-of-wood`: `outline_dark` 10 -> 11 (its outline greys 11 now drop; 12 failed the
+  silhouette gate at 0.912; 11 scores sil 0.974, col 24).
+
+### Fixed
+
+- An outline with exactly one kept corner (a right triangle) was never smoothed and fell back to chamfered pixel
+  steps.
+- `--regions` into a closed stdout pipe (`| head`) ends quietly (it used to panic with "failed printing to
+  stdout").
+
+### Tools and tests
+
+- `tools/compare.py` is importable (`main()` runs only as a script) and builds sheets from free column lists
+  with a label above each column: `--col "LABEL=KIND:PATH"` (original pictures, ready pictures, sprite camera,
+  front, 3/4 front, 3/4 back, side, top, voxel views). `--textured` renders `--texture` output with its texture
+  (image nodes Closest + clamp to edge, workbench texture colour). `--voxels BATCH` shows `<id>.stage0.vox`
+  files as coloured cubes from 3/4 front, the side and above. Also `--ids`, `--report`, `--per`, `--cell`,
+  `--work`, `--sprites`, `--blender`. `VOXIMESH_UWR` and `VOXIMESH_SPRITES` are optional for it now.
+- `tools/sheet.py` and `tools/blender_sheet.py` use the same engine (`tools/sheetlib.py`): they no longer run
+  uwr's render and collage scripts, take `--textured`, `--sprites`, `--work`, and write their renders to
+  `sheet-work/` beside the sheets instead of beside the batch folder. Default `--jobs` is 2 (at most 4).
+- The tools give a clear error and exit 1 when Blender or a folder is missing, and a failing Blender script is
+  an error now (Blender runs with `--python-exit-code 1`; before, its failure showed only as a missing picture).
+  New Blender sides `tools/vox_views.py` and `tools/bl_common.py`; `tools/blender_views.py` takes a view list
+  (front, q, back, side, top); `tools/sprite_cam.py` works without `VOXIMESH_UWR`.
+- `tools/import_check.py` reports image textures, their filters and UV layers, prints `FAILED <file>: <reason>`
+  for a file that does not import and exits 1 when any failed.
+- `tests/golden.rs`: end-to-end regression test on five sprites drawn in the test; pins triangle counts, gate
+  scores, ladder tries and OBJ hashes with and without `--texture`, and checks that two runs are identical.
+- `tests/docs.rs`: the README option table, usage block and recipe key tables are checked against `src/main.rs`
+  and `src/recipe.rs`, so an undocumented or stale option or key fails the tests.
+- README restructured: what it is, quick start, recipe format with a worked example, one table each for the
+  options, the top-level recipe keys and the part keys, then outputs, gates, tools, results and the plan.
 
 ## 0.2.0 (2026-12-13)
 

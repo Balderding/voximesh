@@ -1,71 +1,59 @@
-"""Sheets for a voximesh uwr batch output dir (read-only use of the uwr game folder's tools and pictures).
-Environment: VOXIMESH_BLENDER = blender executable, VOXIMESH_UWR = the uwr game folder (holds data/ and
-work/weapons3d/), VOXIMESH_PY = python with PIL for uwr's collage script (default: this python).
-  python sheet.py BATCHDIR OUTPREFIX [--per 24] [--jobs 8]
-Steps: (1) in-game 32x32 pictures copied to BATCHDIR/../pics-<name> (missing ones = 2x of the 16 px original),
-(2) uwr render_models.py (3/4 front/back), (3) sprite_cam.py (sprite camera), (4) uwr collage3.py in chunks.
-Writes OUTPREFIX-01.png, -02.png ... (5 labelled columns: original | 32x32 | sprite camera | 3/4 front | 3/4 back)."""
-import os, sys, subprocess, shutil, argparse
-from PIL import Image
-def need(name):
-    v = os.environ.get(name)
-    if not v:
-        sys.exit(f'{name} is not set (see the README, section Pictures)')
-    return v
-BL = need('VOXIMESH_BLENDER')
-UWR = need('VOXIMESH_UWR')
-W = UWR.rstrip('/\\') + '/work/weapons3d/'
-PY = os.environ.get('VOXIMESH_PY') or sys.executable
-HERE = os.path.dirname(os.path.abspath(__file__))
-NOWIN = 0x08000000
-ap = argparse.ArgumentParser()
-ap.add_argument('batch'); ap.add_argument('out')
-ap.add_argument('--per', type=int, default=24); ap.add_argument('--jobs', type=int, default=8)
-a = ap.parse_args()
-batch = os.path.abspath(a.batch)
-ids = sorted(f[:3] for f in os.listdir(batch) if f.endswith('.obj'))
-name = os.path.basename(batch)
-base = os.path.dirname(batch)
-pics, rdir, pdir = (os.path.join(base, f'{p}-{name}') for p in ('pics', 'render', 'proof'))
-os.makedirs(pics, exist_ok=True)
-failed = False
-for i in ids:   # read-only copy of the in-game pictures
-    src = f'{UWR}/data/newsprites3d/objects/{i}.png'
-    dst = f'{pics}/{i}.png'
-    if os.path.exists(src):
-        shutil.copyfile(src, dst)
-    else:
-        orig = f'{UWR}/data/sprites/objects/{i}.png'
-        if not os.path.exists(orig):
-            print(f'missing picture for {i}: {orig}', file=sys.stderr)
-            failed = True
-            continue
-        im = Image.open(orig).convert('RGBA')
-        im.resize((im.width * 2, im.height * 2), Image.NEAREST).save(dst)
-env = dict(os.environ, RM_RES='600', RM_EXPOSURE='0.8')
-def run_parallel(script, outdir, e):
-    chunks = [ids[k::a.jobs] for k in range(a.jobs)]
-    global failed
-    ps = [subprocess.Popen([BL, '-b', '--factory-startup', '--python', script, '--', batch, outdir, ','.join(c)],
-                           env=e, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=NOWIN)
-          for c in chunks if c]
-    for p in ps:
-        _, err = p.communicate()
-        if p.returncode != 0:
-            print(f'blender failed ({p.returncode}) running {os.path.basename(script)}:',
-                  err.decode(errors='replace')[-300:], file=sys.stderr)
-            failed = True
-run_parallel(W + 'render_models.py', rdir, env)
-run_parallel(os.path.join(HERE, 'sprite_cam.py'), pdir, env)
-n = 0
-for k in range(0, len(ids), a.per):
-    n += 1
-    out = f'{a.out}-{n:02d}.png'
-    r = subprocess.run([PY, W + 'collage3.py', out, pics, pdir, rdir] + ids[k:k + a.per],
-                       creationflags=NOWIN, capture_output=True, text=True)
-    print(out, r.stdout.strip(), r.stderr.strip()[-200:])
-    if r.returncode != 0:
-        print(f'collage failed ({r.returncode}) for {out}', file=sys.stderr)
-        failed = True
-if failed:
-    sys.exit(1)
+"""Review sheets of a voximesh uwr batch output folder, 24 items a page.
+  python sheet.py BATCHDIR OUTPREFIX [--per 24] [--jobs 2] [--textured] [--sprites DIR] [--pics DIR] [--work DIR]
+Writes OUTPREFIX-01.png, -02.png ... with five labelled columns:
+  original | in-game picture | 3D from the sprite camera | 3D 3/4 front | 3D 3/4 back
+Pictures are <id>*.png. Originals: --sprites, else $VOXIMESH_UWR/data/sprites/objects, else $VOXIMESH_SPRITES.
+In-game pictures: --pics, else $VOXIMESH_UWR/data/newsprites3d/objects; an item without one shows its original.
+Needs $VOXIMESH_BLENDER (or --blender). Nothing is written beside BATCHDIR or into the game folder: the
+renders go to --work (default sheet-work/ beside the sheets). Everything runs hidden."""
+import argparse, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sheetlib
+from sheetlib import Column, SheetError
+
+
+def picture_folders(a):
+    """(original folders, in-game folders) from the arguments and the environment."""
+    uwr = (os.environ.get('VOXIMESH_UWR') or '').rstrip('/\\')
+    if uwr and not os.path.isdir(uwr):
+        raise SheetError(f'VOXIMESH_UWR folder {uwr} does not exist')
+    orig = a.sprites or (os.path.join(uwr, 'data', 'sprites', 'objects') if uwr else os.environ.get('VOXIMESH_SPRITES'))
+    if not orig:
+        raise SheetError('no original pictures: pass --sprites DIR, or set VOXIMESH_UWR (the game folder) '
+                         'or VOXIMESH_SPRITES')
+    orig = sheetlib.need_dir(orig, 'sprite folder')
+    pics = a.pics or (os.path.join(uwr, 'data', 'newsprites3d', 'objects') if uwr else None)
+    if pics:
+        pics = sheetlib.need_dir(pics, 'in-game picture folder')
+    return orig, pics
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='sheet.py', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('batch')
+    ap.add_argument('out')
+    ap.add_argument('--per', type=int, default=24)
+    ap.add_argument('--jobs', type=int, default=2)
+    ap.add_argument('--textured', action='store_true')
+    ap.add_argument('--sprites', metavar='DIR')
+    ap.add_argument('--pics', metavar='DIR')
+    ap.add_argument('--work', metavar='DIR')
+    ap.add_argument('--blender', metavar='EXE')
+    a = ap.parse_args(argv)
+    batch = sheetlib.need_dir(a.batch, 'batch folder')
+    if a.per < 1:
+        raise SheetError('--per needs a positive number')
+    orig, pics = picture_folders(a)
+    t = '-tex' if a.textured else ''
+    cols = [Column('original', 'sprite', orig),
+            Column('in-game picture', 'sprite', f'{pics};{orig}' if pics else orig),
+            Column('3D from sprite camera', 'cam' + t, batch),
+            Column('3D 3/4 front', 'q' + t, batch),
+            Column('3D 3/4 back', 'back' + t, batch)]
+    work = a.work or os.path.join(os.path.dirname(os.path.abspath(a.out)), 'sheet-work')
+    _, problems = sheetlib.build_sheets(cols, a.out, work=work, jobs=a.jobs, per=a.per, blender=a.blender, paged=True)
+    return sheetlib.finish(problems)
+
+
+if __name__ == '__main__':
+    sheetlib.run(main)
