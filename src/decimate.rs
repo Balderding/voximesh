@@ -769,7 +769,95 @@ fn compact(s: &State, label: &[u16]) -> LabeledMesh {
             out_label.push(label[t]);
         }
     }
-    LabeledMesh { verts, tris: out_tris, label: out_label }
+    let mut m = LabeledMesh { verts, tris: out_tris, label: out_label };
+    flip_slivers(&mut m);
+    m
+}
+
+/// The corner of `t` within MIN_SEP of the line of its longest side (index in `t`), if any: a
+/// sliver, which a 4-decimal OBJ or a float32 mesh can round to zero area.
+fn sliver_corner(verts: &[[f64; 3]], t: [u32; 3]) -> Option<usize> {
+    let p = |k: usize| verts[t[k] as usize];
+    let n = cross(sub(p(1), p(0)), sub(p(2), p(0)));
+    // side k is opposite corner k
+    let side = |k: usize| {
+        let e = sub(p((k + 2) % 3), p((k + 1) % 3));
+        dot(e, e)
+    };
+    let k = (0..3).fold(0, |best, k| if side(k) > side(best) { k } else { best });
+    (dot(n, n).sqrt() < MIN_SEP * side(k).sqrt()).then_some(k)
+}
+
+/// Collapses can leave a sliver: a triangle (c, u, w) whose corner c lies on its longest side
+/// (u, w). Each one is flipped with the triangle (w, u, d) across that side into (c, u, d) and
+/// (c, d, w), which cover the same surface (both take the label of (w, u, d), the sliver has no
+/// area to colour). A flip is made only when it adds no edge that exists, the new triangles are
+/// no slivers and keep the normal of (w, u, d) within MIN_COS. Meshes without slivers are not
+/// touched; the triangle count does not change.
+fn flip_slivers(m: &mut LabeledMesh) {
+    if !m.tris.iter().any(|&t| sliver_corner(&m.verts, t).is_some()) {
+        return;
+    }
+    let key = |a: u32, b: u32| (a.min(b), a.max(b));
+    let mut edge_tris: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    for (ti, t) in m.tris.iter().enumerate() {
+        for k in 0..3 {
+            edge_tris.entry(key(t[k], t[(k + 1) % 3])).or_default().push(ti);
+        }
+    }
+    let normal = |m: &LabeledMesh, t: [u32; 3]| {
+        let p = |i: u32| m.verts[i as usize];
+        cross(sub(p(t[1]), p(t[0])), sub(p(t[2]), p(t[0])))
+    };
+    // each flip removes a sliver and makes none, so this ends; the bound is a guard
+    for _ in 0..m.tris.len() {
+        let mut flipped = false;
+        for i in 0..m.tris.len() {
+            let t = m.tris[i];
+            let Some(k) = sliver_corner(&m.verts, t) else { continue };
+            let (c, u, w) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+            let list = &edge_tris[&key(u, w)];
+            if list.len() != 2 {
+                continue;
+            }
+            let j = if list[0] == i { list[1] } else { list[0] };
+            let tj = m.tris[j];
+            // tj runs w -> u: rotate it to (w, u, d)
+            let Some(r) = (0..3).find(|&r| tj[r] == w && tj[(r + 1) % 3] == u) else { continue };
+            let d = tj[(r + 2) % 3];
+            if d == c || edge_tris.contains_key(&key(c, d)) {
+                continue;
+            }
+            let (n1, n2) = ([c, u, d], [c, d, w]);
+            if sliver_corner(&m.verts, n1).is_some() || sliver_corner(&m.verts, n2).is_some() {
+                continue;
+            }
+            let Some(nj) = unit(normal(m, tj)) else { continue };
+            let ok = |t: [u32; 3]| {
+                let n = normal(m, t);
+                0.5 * dot(n, n).sqrt() >= MIN_AREA && unit(n).is_some_and(|n| dot(n, nj) >= MIN_COS)
+            };
+            if !ok(n1) || !ok(n2) {
+                continue;
+            }
+            m.tris[i] = n1;
+            m.tris[j] = n2;
+            m.label[i] = m.label[j];
+            edge_tris.remove(&key(u, w));
+            edge_tris.insert(key(c, d), vec![i, j]);
+            for (e, from, to) in [(key(w, c), i, j), (key(u, d), j, i)] {
+                for x in edge_tris.get_mut(&e).expect("edge of a triangle") {
+                    if *x == from {
+                        *x = to;
+                    }
+                }
+            }
+            flipped = true;
+        }
+        if !flipped {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -836,7 +924,8 @@ mod tests {
         }
     }
 
-    /// Triangles with area < 1e-9, and distinct vertices within 1/512 on every axis.
+    /// Triangles with area < 1e-9 or height < 1/512 over their longest side, and distinct vertices
+    /// within 1/512 on every axis.
     fn degenerate(m: &LabeledMesh) -> Vec<String> {
         let mut bad = Vec::new();
         for (ti, t) in m.tris.iter().enumerate() {
@@ -845,6 +934,12 @@ mod tests {
             let area = 0.5 * dot(n, n).sqrt();
             if area < 1e-9 {
                 bad.push(format!("triangle {ti} {t:?} area {area:e}"));
+            }
+            // a corner within MIN_SEP of the opposite side's line: a sliver that a 4-decimal OBJ
+            // or a float32 mesh rounds to zero area
+            let longest = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| dot(sub(p(t[j]), p(t[i])), sub(p(t[j]), p(t[i]))).sqrt()).into_iter().fold(0.0, f64::max);
+            if 2.0 * area < MIN_SEP * longest {
+                bad.push(format!("triangle {ti} {t:?} height {:e} over its longest side {longest}", 2.0 * area / longest));
             }
         }
         for i in 0..m.verts.len() {
@@ -1153,6 +1248,41 @@ mod tests {
         for (what, o) in [("solid slab", solid), ("noisy slab", noisy_slab()), ("round shield", round_shield())] {
             let (m, n, dt) = run4(&o, 4096);
             println!("TIMING {what}: decimate -> {n} in {dt:.2}s");
+            assert_clean(&m, n);
+        }
+    }
+
+    /// A drawn box as a 128 px sprite gives it (scale 1): a 2:1 pixel-stair hexagon, extruded.
+    fn stair_prism() -> Occ {
+        occ(68, 30, 68, |x, y, z| {
+            let (u, v) = ((x - 34).abs(), (z - 34).abs());
+            ((2..28).contains(&y) && u <= 30 && v <= 30 && u + 2 * v <= 76) as u16
+        })
+    }
+
+    #[test]
+    fn sliver_is_flipped() {
+        // c sits 1e-4 above the side u-w of the triangle (w, u, d) below it
+        let (c, u, w, d) = (0u32, 1u32, 2u32, 3u32);
+        let verts = vec![[1.0, 1e-4, 0.0], [0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, -1.0, 0.0]];
+        let mut m = LabeledMesh { verts: verts.clone(), tris: vec![[u, w, c], [w, u, d]], label: vec![7, 3] };
+        flip_slivers(&mut m);
+        assert_eq!(m.tris, vec![[c, u, d], [c, d, w]]);
+        assert_eq!(m.label, vec![3, 3]);
+        // a mesh without slivers is left alone
+        let mut m = LabeledMesh { verts, tris: vec![[u, w, d]], label: vec![1] };
+        m.verts[0][1] = 0.5;
+        let before = m.clone();
+        flip_slivers(&mut m);
+        assert_eq!((m.tris, m.label), (before.tris, before.label));
+    }
+
+    #[test]
+    fn no_slivers_on_flat_faces() {
+        let o = stair_prism();
+        for budget in [4096, 2000, 1000, 500, 200] {
+            let (m, n) = run(&o, budget);
+            println!("STAIR-PRISM budget {budget} -> {n}");
             assert_clean(&m, n);
         }
     }
