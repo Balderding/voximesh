@@ -598,9 +598,9 @@ fn texture_flag() {
     let (b, (nv, nvt)) = uv_bounds(&obj);
     assert!(nvt >= nv);
     // the plank fills the picture: front UVs span the left half, side UVs the right half of the 16 x 3
-    // atlas, half a texel inside (so linear sampling does not read the other half or past the edge)
-    for (k, want) in b.iter().zip([0.5 / 16.0, 15.5 / 16.0, 0.5 / 3.0, 2.5 / 3.0]) {
-        assert!((k - want).abs() < 1e-5, "{b:?}");
+    // atlas, exactly (the right edge a hair short, so nearest sampling stays in its half)
+    for (k, want) in b.iter().zip([0.0, 1.0, 0.0, 1.0]) {
+        assert!((k - want).abs() < 1e-4, "{b:?}");
     }
     assert!(obj.lines().filter(|l| l.starts_with("f ")).all(|l| l[2..].split(' ').all(|p| p.contains('/'))));
     // the faces are the same as without the flag
@@ -651,8 +651,8 @@ fn texture_recipe_key_and_blender() {
     let glb = std::fs::read(bl.join("002-plank.glb")).unwrap();
     let gj = String::from_utf8_lossy(&glb);
     assert!(gj.contains("\"baseColorTexture\"") && gj.contains("\"TEXCOORD_0\"") && gj.contains("image/png"));
-    for (k, want) in b.iter().zip([0.5 / 16.0, 15.5 / 16.0, 0.5 / 3.0, 2.5 / 3.0]) {
-        assert!((k - want).abs() < 1e-5, "{b:?}");
+    for (k, want) in b.iter().zip([0.0, 1.0, 0.0, 1.0]) {
+        assert!((k - want).abs() < 1e-4, "{b:?}");
     }
     // the texture would replace the input: an error row, the input stays
     let before = std::fs::read(d.join("002-plank.png")).unwrap();
@@ -675,11 +675,12 @@ fn texture_square_flag() {
     let be = |o: usize| u32::from_be_bytes(png[o..o + 4].try_into().unwrap());
     assert_eq!((be(16), be(20), png[24], png[25]), (64, 64, 8, 6));
     let obj = std::fs::read_to_string(out.join("002.obj")).unwrap();
-    // the 16 x 3 atlas x4 = 64 x 12 at the top: u spans the picture, v its top 12 rows, half a texel inside
+    // the 16 x 3 atlas x4 = 64 x 12 at the top: u spans the picture, v its top 12 rows (the right edge and the
+    // foot a hair inside)
     assert!(obj.contains("# texture: 002.png 64x64 RGBA = sprite pixels x4, planar from the front, nearest; atlas 64x12 in the top left (left half front and back, right half sides)\n"), "{obj}");
     let (b, _) = uv_bounds(&obj);
-    for (k, want) in b.iter().zip([0.5 / 64.0, 63.5 / 64.0, 1.0 - 11.5 / 64.0, 1.0 - 0.5 / 64.0]) {
-        assert!((k - want).abs() < 1e-5, "{b:?}");
+    for (k, want) in b.iter().zip([0.0, 1.0, 1.0 - 12.0 / 64.0, 1.0]) {
+        assert!((k - want).abs() < 1e-4, "{b:?}");
     }
     assert!(obj.lines().filter(|l| l.starts_with("f ")).all(|l| l[2..].split(' ').all(|p| p.contains('/'))));
     // geometry and material groups are those of the plain --texture run

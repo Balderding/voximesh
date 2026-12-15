@@ -83,18 +83,18 @@ impl Layout {
     }
 
     /// A picture UV (`planar_uv`, v up) into the written picture: the left atlas half for front and back
-    /// faces, the right half for side faces. The point stays half a written texel inside its half, so
-    /// neither nearest nor linear sampling at a face corner reads the other half or past the atlas.
+    /// faces, the right half for side faces. Exact (every texel at its own width on a face), but the right edge
+    /// and the foot stay a hair (1/1000 atlas pixel) inside, so nearest sampling (the glb sampler, uwr's texel
+    /// fetch) at a face corner never reads the other half or past the atlas. Pulling corners half a texel
+    /// inside, for linear sampling, squeezed the picture by up to a texel across a face.
     pub fn uv(&self, uv: [f64; 2], side: bool) -> [f64; 2] {
         let (w, h, k) = (self.sprite_w as f64, self.sprite_h as f64, self.k as f64);
-        let inset = 0.5 / k;
-        let x = (uv[0] * w).clamp(inset, w - inset) + if side { w } else { 0.0 };
-        let u = if self.k == 1 { x / self.tex_w as f64 } else { x * k / self.tex_w as f64 };
+        let x = (uv[0] * w).clamp(0.0, w - 1e-3) + if side { w } else { 0.0 };
         if self.k == 1 && self.tex_h == self.sprite_h {
-            return [u, uv[1].clamp(inset / h, 1.0 - inset / h)];
+            return [x / self.tex_w as f64, uv[1]];
         }
-        let down = ((1.0 - uv[1]) * h).clamp(inset, h - inset);
-        [u, 1.0 - down * k / self.tex_h as f64]
+        let down = ((1.0 - uv[1]) * h).clamp(0.0, h - 1e-3);
+        [x * k / self.tex_w as f64, 1.0 - down * k / self.tex_h as f64]
     }
 
     /// The written picture's pixels from the atlas (`atlas_of`): enlarged `k` times; past the atlas (square
@@ -330,14 +330,19 @@ mod tests {
         assert_eq!(l.uv([0.25, 0.3], false), [0.125, 0.3]);
         assert_eq!(l.uv([0.25, 0.3], true), [0.625, 0.3]);
         assert_eq!(l.uv([0.7, 0.85], true), [(0.7 * 8.0 + 8.0) / 16.0, 0.85]);
-        // at the border: half a texel inside its half, so linear sampling reads no other half
-        assert_eq!(l.uv([0.0, 0.0], false), [0.5 / 16.0, 0.125]);
-        assert_eq!(l.uv([1.0, 1.0], false), [7.5 / 16.0, 0.875]);
-        assert_eq!(l.uv([0.0, 0.5], true), [8.5 / 16.0, 0.5]);
-        assert_eq!(l.uv([1.0, 0.5], true), [15.5 / 16.0, 0.5]);
-        // nearest sampling reads the same texel as without the inset
+        // at the border: exact, but for the right edge, a hair short so nearest sampling stays in its half
+        assert_eq!(l.uv([0.0, 0.0], false), [0.0, 0.0]);
+        assert_eq!(l.uv([0.0, 0.5], true), [0.5, 0.5]);
+        assert_eq!(l.uv([1.0, 1.0], false), [(8.0 - 1e-3) / 16.0, 1.0]);
         assert_eq!((l.uv([1.0, 0.0], false)[0] * 16.0).floor(), 7.0);
         assert_eq!((l.uv([1.0, 0.0], true)[0] * 16.0).floor(), 15.0);
+        // a face over the whole picture shows every texel at its own width: the face's point at t across reads
+        // texel floor(t * 8) (corners pulled half a texel inside squeezed the picture: the edge texels half as wide)
+        let (a, b) = (l.uv([0.0, 0.5], false)[0], l.uv([1.0, 0.5], false)[0]);
+        for i in 0..80 {
+            let t = (i as f64 + 0.5) / 80.0;
+            assert_eq!(((a + (b - a) * t) * 16.0).floor() as usize, (t * 8.0) as usize, "{t}");
+        }
     }
 
     #[test]
@@ -347,10 +352,12 @@ mod tests {
         assert_eq!((l.tex_w, l.tex_h, l.k, l.square), (256, 256, 4, true));
         assert_eq!(l.uv([0.5, 0.5], false), [0.25, 0.75]);
         assert_eq!(l.uv([0.5, 0.5], true), [0.75, 0.75]);
-        // the picture's top is v = 1, its foot v = 0.5; corners sit half a written texel inside
-        assert_eq!(l.uv([0.0, 1.0], false), [0.5 / 256.0, 1.0 - 0.5 / 256.0]);
-        assert_eq!(l.uv([1.0, 0.0], true), [255.5 / 256.0, 0.5 + 0.5 / 256.0]);
-        assert_eq!(l.uv([1.0, 0.0], false), [127.5 / 256.0, 0.5 + 0.5 / 256.0]);
+        // the picture's top is v = 1, its foot v = 0.5 (a hair above, as the right edge a hair left: nearest
+        // sampling stays on the atlas's own texels)
+        assert_eq!(l.uv([0.0, 1.0], false), [0.0, 1.0]);
+        assert_eq!(l.uv([1.0, 0.0], true), [(32.0 - 1e-3 + 32.0) * 4.0 / 256.0, 1.0 - (32.0 - 1e-3) * 4.0 / 256.0]);
+        assert_eq!((l.uv([1.0, 0.0], false)[0] * 256.0).floor(), 127.0);
+        assert_eq!(((1.0 - l.uv([1.0, 0.0], false)[1]) * 256.0).floor(), 127.0);
         // 128 px sprite: 256 x 128, x1; in 128 it does not fit; a wide sprite is limited by its width
         assert_eq!(Layout::square(128, 128, 256).unwrap().k, 1);
         assert_eq!(Layout::square(128, 128, 128).unwrap_err(), "texture: the 256x128 atlas of a 128x128 sprite does not fit 128x128");
