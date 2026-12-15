@@ -3,7 +3,7 @@
 //! gradient of the part's own tones), and separate bodies rest on the floor.
 
 use crate::dc::{dual_contour, BandField, Occ, OutwardField, SmoothParams};
-use crate::decimate::decimate;
+use crate::decimate::decimate_each;
 use crate::mesh::{LabeledMesh, Mesh};
 use crate::out_obj::to_uwr_space;
 use crate::recipe::{ColourMode, Pieces, Recipe};
@@ -20,20 +20,22 @@ pub struct Converted {
     pub rest_ok: Result<(), String>,
 }
 
-/// The decimated bodies before colours and resting. Triangle labels index `pairs`.
-struct Smoothed {
-    lm: LabeledMesh,
+/// The decimated bodies before colours and resting, for each budget of a ladder: contouring and
+/// the fields do not depend on the budget, and one decimation run serves every budget.
+/// Triangle labels index `pairs`.
+pub struct Prepared {
+    /// (budget, mesh, collapses before it) per budget; equal collapse counts: equal meshes.
+    meshes: Vec<(usize, LabeledMesh, usize)>,
     /// (body id, part id) per triangle label, both from 1, ascending.
     pairs: Vec<(u16, u16)>,
     #[cfg(test)]
     triangles_before: usize,
-    reached: usize,
 }
 
 /// Per body (ascending id): DC of that body's voxels, cropped to its bounds plus one empty voxel.
 /// Triangle labels become (body, part) pairs so the body of every triangle survives decimation;
 /// bodies share no edges, so this adds no label-border planes and decimates exactly as part labels.
-fn smooth(so: &Solid, r: &Recipe, tri_budget: usize) -> Smoothed {
+pub fn prepare(so: &Solid, r: &Recipe, budgets: &[usize]) -> Prepared {
     let p = SmoothParams::for_scale(r.scale, r.band);
     let (w, d) = (so.w, so.d);
     // bounds per body: lo, hi (inclusive) voxel coordinates
@@ -87,18 +89,17 @@ fn smooth(so: &Solid, r: &Recipe, tri_budget: usize) -> Smoothed {
     // but two bodies can touch at a pixel corner (bodies are 4-connected front pieces); there and
     // across narrow gaps the fields also see the other body. Contact is reported by `touching`.
     let all = Occ { w: so.w, d: so.d, h: so.h, label: so.part.clone() };
-    let reached = {
+    let each = {
         let band = BandField::new(&all, p.band);
         let out = OutwardField::new(&all, r.scale);
         drop(all);
-        decimate(&mut lm, tri_budget, &|v| band.get(v), &|v| out.get(v))
+        decimate_each(&lm, budgets, &|v| band.get(v), &|v| out.get(v))
     };
-    Smoothed {
-        lm,
+    Prepared {
+        meshes: budgets.iter().zip(each).map(|(&b, (m, steps))| (b, m, steps)).collect(),
         pairs,
         #[cfg(test)]
         triangles_before,
-        reached,
     }
 }
 
@@ -313,11 +314,34 @@ fn touching(m: &Mesh, vb: &[u16], bodies: usize) -> Option<(usize, usize)> {
     None
 }
 
+#[cfg(test)]
 pub fn convert(so: &Solid, r: &Recipe, tri_budget: usize) -> Converted {
-    let s = smooth(so, r, tri_budget);
-    let mut mesh = s.lm.to_mesh(|l, c| face_colour(&so.parts[s.pairs[l as usize].1 as usize - 1], r.colour, c, so.scale));
+    prepare(so, r, &[tri_budget]).convert(so, r, tri_budget)
+}
+
+impl Prepared {
+    fn get(&self, budget: usize) -> &(usize, LabeledMesh, usize) {
+        self.meshes.iter().find(|m| m.0 == budget).expect("budget was prepared")
+    }
+
+    /// True when every prepared budget above `budget` gives the same mesh as `budget` and that
+    /// mesh is within `budget`: climbing further cannot change the result.
+    pub fn final_at(&self, budget: usize) -> bool {
+        let (_, lm, steps) = self.get(budget);
+        lm.tris.len() <= budget && self.meshes.iter().all(|m| m.0 <= budget || m.2 == *steps)
+    }
+
+    /// `convert` for one of the prepared budgets (same result).
+    pub fn convert(&self, so: &Solid, r: &Recipe, tri_budget: usize) -> Converted {
+        let lm = &self.get(tri_budget).1;
+        convert_mesh(so, r, lm, &self.pairs, #[cfg(test)] self.triangles_before)
+    }
+}
+
+fn convert_mesh(so: &Solid, r: &Recipe, lm: &LabeledMesh, pairs: &[(u16, u16)], #[cfg(test)] triangles_before: usize) -> Converted {
+    let mut mesh = lm.to_mesh(|l, c| face_colour(&so.parts[pairs[l as usize].1 as usize - 1], r.colour, c, so.scale));
     let rest_ok = if r.pieces == Pieces::Separate {
-        let vb = vertex_bodies(&s.lm, &s.pairs);
+        let vb = vertex_bodies(lm, pairs);
         rest(&mut mesh, &vb, so.bodies, so.y_mid, r.floor_deg);
         let mut bad = strays(so);
         if let Some((k, j)) = touching(&mesh, &vb, so.bodies) {
@@ -336,8 +360,8 @@ pub fn convert(so: &Solid, r: &Recipe, tri_budget: usize) -> Converted {
         mesh,
         bodies: so.bodies,
         #[cfg(test)]
-        triangles_before: s.triangles_before,
-        reached: s.reached,
+        triangles_before,
+        reached: lm.tris.len(),
         rest_ok,
     }
 }
@@ -504,9 +528,10 @@ mod tests {
         assert_eq!(meshcheck(&c.mesh).pieces, 3);
         assert!(c.rest_ok.is_ok(), "{:?}", c.rest_ok);
         // the same mesh before the shift
-        let sm = smooth(&so, &r, 4096);
-        assert_eq!(sm.lm.verts.len(), c.mesh.verts.len());
-        let vb = vertex_bodies(&sm.lm, &sm.pairs);
+        let sm = prepare(&so, &r, &[4096]);
+        let lm = &sm.get(4096).1;
+        assert_eq!(lm.verts.len(), c.mesh.verts.len());
+        let vb = vertex_bodies(lm, &sm.pairs);
         assert_eq!(vb.iter().copied().collect::<BTreeSet<u16>>(), BTreeSet::from([1, 2, 3]));
         let alpha = r.floor_deg.to_radians();
         let z0 = c.mesh.verts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
@@ -527,9 +552,9 @@ mod tests {
                 }
                 (lo, hi)
             };
-            assert_eq!(bnd(&c.mesh.verts), bnd(&sm.lm.verts), "body {b}");
+            assert_eq!(bnd(&c.mesh.verts), bnd(&lm.verts), "body {b}");
         }
-        for (a, b) in c.mesh.verts.iter().zip(&sm.lm.verts) {
+        for (a, b) in c.mesh.verts.iter().zip(&lm.verts) {
             assert_eq!((a[0], a[2]), (b[0], b[2]));
         }
     }
@@ -689,5 +714,26 @@ mod tests {
         let fa: Vec<(Vec<u32>, [u8; 3])> = a.mesh.faces.iter().map(|f| (f.v.clone(), f.colour)).collect();
         let fb: Vec<(Vec<u32>, [u8; 3])> = b.mesh.faces.iter().map(|f| (f.v.clone(), f.colour)).collect();
         assert_eq!(fa, fb);
+    }
+
+    #[test]
+    fn prepared_ladder_as_single_converts() {
+        let s = sp(&["...rr...", "..rrrr..", ".rrrrrr.", "rrrrrrrr", ".rrrrrr.", "..rrrr..", "...rr..."]);
+        let r = rc(4, "", SLAB2);
+        let so = build(&s, &r).unwrap();
+        let ladder = [6, 12, 24, 48, 96, 192, 384, 768, 4096];
+        let prep = prepare(&so, &r, &ladder);
+        let key = |c: &Converted| (c.mesh.verts.clone(), c.mesh.faces.iter().map(|f| (f.v.clone(), f.colour)).collect::<Vec<_>>(), c.reached);
+        let single: Vec<_> = ladder.iter().map(|&b| key(&convert(&so, &r, b))).collect();
+        println!("DIAMOND {:?}", single.iter().map(|s| s.2).collect::<Vec<_>>());
+        for (i, &b) in ladder.iter().enumerate() {
+            assert!(key(&prep.convert(&so, &r, b)) == single[i], "budget {b}");
+            // final: no bigger budget changes the mesh, and it is within the budget
+            let same_above = single[i..].iter().all(|s| *s == single[i]);
+            assert_eq!(prep.final_at(b), same_above && single[i].2 <= b, "budget {b}");
+        }
+        assert!(single[0].2 > 6 && !prep.final_at(6));
+        assert!(single[2] != single[3]);
+        assert!(prep.final_at(4096));
     }
 }

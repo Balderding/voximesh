@@ -554,12 +554,28 @@ fn push_edges(s: &State, heap: &mut BinaryHeap<Entry>, v: u32) {
 /// reached. Unused vertices are removed and indices compacted in ascending old order.
 /// `outward` gives the voxels' outward direction near a point (`dc::outward`), None where it is
 /// undefined.
+#[cfg(test)]
 pub fn decimate(
     m: &mut LabeledMesh,
     budget: usize,
     in_band: &dyn Fn([f64; 3]) -> bool,
     outward: &dyn Fn([f64; 3]) -> Option<[f64; 3]>,
 ) -> usize {
+    let (lm, _) = decimate_each(m, &[budget], in_band, outward).pop().expect("one budget");
+    *m = lm;
+    m.tris.len()
+}
+
+/// `decimate` of a copy of `m` for each of `budgets` (any order), in one run: a bigger budget
+/// stops at an earlier point of the same collapse sequence, so its mesh is taken there. Per
+/// budget: the mesh, exactly as `decimate` gives it, and the number of collapses before it
+/// (equal counts: equal meshes).
+pub fn decimate_each(
+    m: &LabeledMesh,
+    budgets: &[usize],
+    in_band: &dyn Fn([f64; 3]) -> bool,
+    outward: &dyn Fn([f64; 3]) -> Option<[f64; 3]>,
+) -> Vec<(LabeledMesh, usize)> {
     let nv = m.verts.len();
     let nt = m.tris.len();
     let mut vtris: Vec<Vec<u32>> = vec![Vec::new(); nv];
@@ -663,6 +679,9 @@ pub fn decimate(
     }
 
     let mut tris = nt;
+    let mut steps = 0;
+    let mut out: Vec<Option<(LabeledMesh, usize)>> = vec![None; budgets.len()];
+    let lowest = budgets.iter().copied().min().unwrap_or(0);
     while let Some(Reverse((bits, len_bits, a, b, va, vb))) = heap.pop() {
         if !s.alive_v[a as usize] || !s.alive_v[b as usize] || s.version[a as usize] != va || s.version[b as usize] != vb {
             continue;
@@ -679,10 +698,19 @@ pub fn decimate(
             s.demoted[b as usize].push(a);
             continue;
         }
-        if cost > FREE_COST && tris <= budget {
-            break;
+        if cost > FREE_COST {
+            // every budget not yet served that this count meets stops here
+            for (k, &budget) in budgets.iter().enumerate() {
+                if out[k].is_none() && tris <= budget {
+                    out[k] = Some((compact(&s, &m.label), steps));
+                }
+            }
+            if tris <= lowest {
+                break;
+            }
         }
         tris -= s.collapse(a, b, to);
+        steps += 1;
         // Only a moved and only a's quadric changed, so only a's edges get new costs. The ring
         // vertices' triangles changed too, which only matters for validity (checked on pop):
         // their edges that were found invalid are queued again at their plain cost.
@@ -705,11 +733,22 @@ pub fn decimate(
         }
     }
 
-    // compact: surviving triangles in order, used vertices in ascending old order
+    for o in &mut out {
+        if o.is_none() {
+            *o = Some((compact(&s, &m.label), steps));
+        }
+    }
+    out.into_iter().map(|o| o.expect("every budget served")).collect()
+}
+
+/// The alive part of `s`: surviving triangles in order (labels from `label`), used vertices in
+/// ascending old order.
+fn compact(s: &State, label: &[u16]) -> LabeledMesh {
+    let (nv, nt) = (s.verts.len(), s.tris.len());
     let mut remap = vec![u32::MAX; nv];
     let mut verts = Vec::new();
     let mut out_tris = Vec::new();
-    let mut label = Vec::new();
+    let mut out_label = Vec::new();
     for t in 0..nt {
         if s.alive_t[t] {
             for &v in &s.tris[t] {
@@ -727,12 +766,10 @@ pub fn decimate(
         if s.alive_t[t] {
             let tri = s.tris[t];
             out_tris.push([remap[tri[0] as usize], remap[tri[1] as usize], remap[tri[2] as usize]]);
-            label.push(m.label[t]);
+            out_label.push(label[t]);
         }
     }
-    *m = LabeledMesh { verts, tris: out_tris, label };
-    debug_assert_eq!(m.tris.len(), tris);
-    m.tris.len()
+    LabeledMesh { verts, tris: out_tris, label: out_label }
 }
 
 #[cfg(test)]
@@ -778,6 +815,25 @@ mod tests {
         let f = OutwardField::new(o, 1);
         let n = decimate(&mut m, budget, &|v| in_band(o, v, 0.5), &|v| f.get(v));
         (m, n)
+    }
+
+    #[test]
+    fn each_budget_as_its_own_run() {
+        for o in [sphere(), box10(), two_label()] {
+            let m0 = dual_contour(&o, &SmoothParams::for_scale(1, 0.5));
+            let f = OutwardField::new(&o, 1);
+            let budgets = [100_000, 60, 1000, 300, 12, 50_000];
+            let each = decimate_each(&m0, &budgets, &|v| in_band(&o, v, 0.5), &|v| f.get(v));
+            assert_eq!(each.len(), budgets.len());
+            for (&b, (lm, _)) in budgets.iter().zip(&each) {
+                let (m, n) = run(&o, b);
+                assert_eq!((&lm.verts, &lm.tris, &lm.label), (&m.verts, &m.tris, &m.label), "budget {b}");
+                assert_eq!(lm.tris.len(), n);
+            }
+            // above the free phase's count the budget changes nothing
+            assert_eq!(each[0].1, each[5].1);
+            assert!(each[1].1 >= each[3].1 && each[3].1 >= each[2].1 && each[2].1 >= each[0].1);
+        }
     }
 
     /// Triangles with area < 1e-9, and distinct vertices within 1/512 on every axis.

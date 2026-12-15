@@ -1,7 +1,7 @@
 //! One model -> one result row; batches over worker threads; report writers.
 
 use crate::check::{front_matches, meshcheck, CheckReport, MAX_TRIANGLES};
-use crate::convert::{convert, uwr_mesh};
+use crate::convert::{prepare, uwr_mesh};
 use crate::flat::{detect, slab};
 use crate::grid::Grid;
 use crate::out_glb::{write_glb, write_glb_textured};
@@ -460,8 +460,9 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         }
     });
     let mut chosen = None;
+    let prep = prepare(&so, &recipe, &ladder);
     for (i, &limit) in ladder.iter().enumerate() {
-        let c = convert(&so, &recipe, limit);
+        let c = prep.convert(&so, &recipe, limit);
         if c.mesh.faces.is_empty() {
             r.status = "empty".into();
             r.reason = "mesh has no faces".into();
@@ -489,7 +490,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
                 fails.push(e);
             }
         }
-        let done = fails.is_empty() || i + 1 == ladder.len() || (sprite_ok && !budget_may_fix(&rep));
+        let done = fails.is_empty() || i + 1 == ladder.len() || (sprite_ok && !budget_may_fix(&rep)) || prep.final_at(limit);
         if done {
             chosen = Some((limit, c, um, rep, sc, sc_orig, fails, i + 1));
             break;
