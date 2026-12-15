@@ -597,9 +597,10 @@ fn texture_flag() {
     assert!(obj.contains("# texture: 002.png = sprite pixels, planar from the front, nearest\n"));
     let (b, (nv, nvt)) = uv_bounds(&obj);
     assert!(nvt >= nv);
-    // the plank fills the picture: front UVs span the left half, side UVs the right half of the atlas
-    for (k, want) in b.iter().zip([0.0, 1.0, 0.0, 1.0]) {
-        assert!((k - want).abs() < 1e-3, "{b:?}");
+    // the plank fills the picture: front UVs span the left half, side UVs the right half of the 16 x 3
+    // atlas, half a texel inside (so linear sampling does not read the other half or past the edge)
+    for (k, want) in b.iter().zip([0.5 / 16.0, 15.5 / 16.0, 0.5 / 3.0, 2.5 / 3.0]) {
+        assert!((k - want).abs() < 1e-5, "{b:?}");
     }
     assert!(obj.lines().filter(|l| l.starts_with("f ")).all(|l| l[2..].split(' ').all(|p| p.contains('/'))));
     // the faces are the same as without the flag
@@ -650,8 +651,8 @@ fn texture_recipe_key_and_blender() {
     let glb = std::fs::read(bl.join("002-plank.glb")).unwrap();
     let gj = String::from_utf8_lossy(&glb);
     assert!(gj.contains("\"baseColorTexture\"") && gj.contains("\"TEXCOORD_0\"") && gj.contains("image/png"));
-    for (k, want) in b.iter().zip([0.0, 1.0, 0.0, 1.0]) {
-        assert!((k - want).abs() < 1e-3, "{b:?}");
+    for (k, want) in b.iter().zip([0.5 / 16.0, 15.5 / 16.0, 0.5 / 3.0, 2.5 / 3.0]) {
+        assert!((k - want).abs() < 1e-5, "{b:?}");
     }
     // the texture would replace the input: an error row, the input stays
     let before = std::fs::read(d.join("002-plank.png")).unwrap();
@@ -660,6 +661,51 @@ fn texture_recipe_key_and_blender() {
     let row = &rows(&d)[0];
     assert!(row.contains("texture 002-plank.png would overwrite the input"), "{row}");
     assert_eq!(std::fs::read(d.join("002-plank.png")).unwrap(), before);
+}
+
+#[test]
+fn texture_square_flag() {
+    let d = plank_dir("texture_square");
+    let out = d.join("out");
+    let (code, e) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--texture-square", "64"]);
+    assert_eq!(code, 0, "{e}");
+    assert!(rows(&out)[0].contains(r#""outputs": ["002.obj", "002.mtl", "002.png"]"#));
+    // 64 x 64, 8-bit RGBA
+    let png = std::fs::read(out.join("002.png")).unwrap();
+    let be = |o: usize| u32::from_be_bytes(png[o..o + 4].try_into().unwrap());
+    assert_eq!((be(16), be(20), png[24], png[25]), (64, 64, 8, 6));
+    let obj = std::fs::read_to_string(out.join("002.obj")).unwrap();
+    // the 16 x 3 atlas x4 = 64 x 12 at the top: u spans the picture, v its top 12 rows, half a texel inside
+    assert!(obj.contains("# texture: 002.png 64x64 RGBA = sprite pixels x4, planar from the front, nearest; atlas 64x12 in the top left (left half front and back, right half sides)\n"), "{obj}");
+    let (b, _) = uv_bounds(&obj);
+    for (k, want) in b.iter().zip([0.5 / 64.0, 63.5 / 64.0, 1.0 - 11.5 / 64.0, 1.0 - 0.5 / 64.0]) {
+        assert!((k - want).abs() < 1e-5, "{b:?}");
+    }
+    assert!(obj.lines().filter(|l| l.starts_with("f ")).all(|l| l[2..].split(' ').all(|p| p.contains('/'))));
+    // geometry and material groups are those of the plain --texture run
+    let plain = d.join("plain");
+    run(&[&s(&d.join("002-plank.png")), "-o", &s(&plain), "--texture"]);
+    let geo = |o: &str| -> Vec<String> {
+        o.lines()
+            .filter(|l| !l.starts_with("vt ") && !l.starts_with('#'))
+            .map(|l| l.split(' ').map(|p| p.split('/').next().unwrap()).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    assert_eq!(geo(&obj), geo(&std::fs::read_to_string(plain.join("002.obj")).unwrap()));
+    assert_eq!(std::fs::read(out.join("002.mtl")).unwrap(), std::fs::read(plain.join("002.mtl")).unwrap());
+    // an atlas that does not fit is an error row; a size that is no power of two a usage error
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--texture-square", "16"]);
+    assert_eq!(code, 0);
+    std::fs::write(d.join("040-wide.png"), rgba_png(40, 3, &vec![[200u8, 120, 40, 255]; 120])).unwrap();
+    std::fs::write(d.join("040-wide.recipe.json"), RECIPE).unwrap();
+    let (code, _) = run(&[&s(&d.join("040-wide.png")), "-o", &s(&out), "--texture-square", "64"]);
+    assert_eq!(code, 2);
+    let row = &rows(&out)[0];
+    assert!(row.contains("texture: the 80x3 atlas of a 40x3 sprite does not fit 64x64"), "{row}");
+    assert!(!out.join("040.png").exists() && !out.join("040.obj").exists());
+    let (code, e) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--texture-square", "100"]);
+    assert_eq!(code, 1);
+    assert!(e.contains("--texture-square needs a power of two from 16 to 4096"), "{e}");
 }
 
 #[test]
