@@ -1,14 +1,15 @@
 {
   "voximesh_recipe": 1,
-  "item": "shortsword, 128 px picture (blade, guard, grip, pommel; the dark outline is kept as body and ignored by the gates)",
+  "item": "shortsword, 128 px picture (blade, guard, grip as a round puff, pommel; outline steps up to 8 px straightened; the dark outline is kept as body and ignored by the gates)",
   "scale": 1,
+  "soften": 8,
   "outline": "keep",
   "outline_dark": 12,
   "merge": 50,
   "colour": "gradient",
   "parts": [
     {"name": "guard", "regions": [16, 17, 18, 19, 20, 21, 24, 33, 34], "recipe": "box", "depth": 9.6},
-    {"name": "grip", "regions": [22, 23, 25, 26, 27, 28, 29, 30, 31, 32, 35, 36, 37, 38, 39, 40, 41], "recipe": "roll", "axis": "auto"},
+    {"name": "grip", "regions": [22, 23, 25, 26, 27, 28, 29, 30, 31, 32, 35, 36, 37, 38, 39, 40, 41], "recipe": "puff", "depth": 14},
     {"name": "pommel", "regions": [42, 43, 44, 45], "recipe": "ball"},
     {"name": "blade", "rest": true, "recipe": "blade", "spine": 4.8, "edge": 1.2, "axis": "auto"}
   ]
