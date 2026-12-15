@@ -1,23 +1,23 @@
 {
   "voximesh_recipe": 1,
-  "item": "popcorn, 128 px picture (thirteen separate kernels, one ball each)",
+  "item": "popcorn, 128 px picture (thirteen separate kernels, one round puff each, 12 px deep)",
   "scale": 1,
   "outline_dark": 24,
   "merge": 50,
   "pieces": "separate",
   "parts": [
-    {"name": "k1", "regions": [1, 3], "recipe": "ball", "radius": 8},
-    {"name": "k2", "regions": [2], "recipe": "ball", "radius": 8},
-    {"name": "k3", "regions": [4, 5, 6], "recipe": "ball", "radius": 8},
-    {"name": "k4", "regions": [7, 9], "recipe": "ball", "radius": 8},
-    {"name": "k5", "regions": [8], "recipe": "ball", "radius": 8},
-    {"name": "k6", "regions": [10, 12], "recipe": "ball", "radius": 8},
-    {"name": "k7", "regions": [11], "recipe": "ball", "radius": 8},
-    {"name": "k8", "regions": [13, 14], "recipe": "ball", "radius": 8},
-    {"name": "k9", "regions": [15], "recipe": "ball", "radius": 8},
-    {"name": "k10", "regions": [16, 17], "recipe": "ball", "radius": 8},
-    {"name": "k11", "regions": [18], "recipe": "ball", "radius": 8},
-    {"name": "k12", "regions": [19, 20], "recipe": "ball", "radius": 8},
-    {"name": "k13", "regions": [21], "recipe": "ball", "radius": 8}
+    {"name": "k1", "regions": [1, 3], "recipe": "puff", "depth": 12},
+    {"name": "k2", "regions": [2], "recipe": "puff", "depth": 12},
+    {"name": "k3", "regions": [4, 5, 6], "recipe": "puff", "depth": 12},
+    {"name": "k4", "regions": [7, 9], "recipe": "puff", "depth": 12},
+    {"name": "k5", "regions": [8], "recipe": "puff", "depth": 12},
+    {"name": "k6", "regions": [10, 12], "recipe": "puff", "depth": 12},
+    {"name": "k7", "regions": [11], "recipe": "puff", "depth": 12},
+    {"name": "k8", "regions": [13, 14], "recipe": "puff", "depth": 12},
+    {"name": "k9", "regions": [15], "recipe": "puff", "depth": 12},
+    {"name": "k10", "regions": [16, 17], "recipe": "puff", "depth": 12},
+    {"name": "k11", "regions": [18], "recipe": "puff", "depth": 12},
+    {"name": "k12", "regions": [19, 20], "recipe": "puff", "depth": 12},
+    {"name": "k13", "regions": [21], "recipe": "puff", "depth": 12}
   ]
 }
