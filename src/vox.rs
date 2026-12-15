@@ -299,4 +299,71 @@ mod tests {
         assert_eq!(r.palette[0], [255, 255, 255, 255]);
         assert_eq!(r.palette[1], [255, 255, 204, 255]);
     }
+
+    #[test]
+    fn hostile_input_is_an_error_not_a_panic() {
+        let good = to_bytes(&sample()).unwrap();
+        assert!(parse(&good).is_ok());
+        // cut anywhere: an error (the MAIN chunk says how long its children are)
+        for cut in 0..good.len() {
+            assert!(parse(&good[..cut]).is_err(), "cut at {cut}");
+        }
+        // any byte of the headers and the first chunks replaced: any outcome but a panic
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize
+        };
+        for i in 0..good.len().min(120) {
+            for val in [0u8, 1, 4, 0x7f, 0x80, 0xff] {
+                let mut v = good.clone();
+                v[i] = val;
+                let _ = parse(&v);
+            }
+        }
+        for _ in 0..5000 {
+            let mut v = good.clone();
+            for _ in 0..1 + rng() % 4 {
+                let i = rng() % v.len();
+                v[i] = rng() as u8;
+            }
+            if let Ok(m) = parse(&v) {
+                assert!(m.size.iter().all(|&s| s <= 256));
+                assert!(m.voxels.iter().all(|x| (x[0] as u32) < m.size[0] && (x[1] as u32) < m.size[1] && (x[2] as u32) < m.size[2]));
+            }
+        }
+        // a voxel count far past the end of the chunk, and one that overflows when multiplied by 4
+        for n in [2u32, 0x4000_0000, u32::MAX] {
+            let mut xyzi = n.to_le_bytes().to_vec();
+            xyzi.extend_from_slice(&[0, 0, 0, 1]);
+            let mut kids = raw_chunk(b"SIZE", &[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+            kids.extend(raw_chunk(b"XYZI", &xyzi));
+            let e = parse(&wrap_main(&kids)).unwrap_err();
+            assert!(e.contains("XYZI chunk truncated"), "{n}: {e}");
+        }
+        // chunk lengths that run past the end or wrap around
+        for (clen, kids) in [(u32::MAX, 0u32), (0, u32::MAX), (u32::MAX, u32::MAX), (0x8000_0000, 0x8000_0000)] {
+            let mut v = b"VOX ".to_vec();
+            v.extend_from_slice(&150u32.to_le_bytes());
+            v.extend_from_slice(b"MAIN");
+            v.extend_from_slice(&clen.to_le_bytes());
+            v.extend_from_slice(&kids.to_le_bytes());
+            v.extend_from_slice(&[0; 40]);
+            assert!(parse(&v).unwrap_err().contains("truncated"));
+        }
+        // short chunks
+        assert!(parse(&wrap_main(&raw_chunk(b"SIZE", &[1, 0, 0, 0]))).unwrap_err().contains("SIZE chunk truncated"));
+        assert!(parse(&wrap_main(&raw_chunk(b"XYZI", &[]))).unwrap_err().contains("truncated"));
+        assert!(parse(&wrap_main(&raw_chunk(b"RGBA", &[0; 1023]))).unwrap_err().contains("RGBA chunk truncated"));
+        // a model without its SIZE, a voxel outside the size, no model at all, not a vox file
+        assert!(parse(&wrap_main(&raw_chunk(b"XYZI", &[1, 0, 0, 0, 0, 0, 0, 1]))).unwrap_err().contains("no SIZE"));
+        let mut kids = raw_chunk(b"SIZE", &[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        kids.extend(raw_chunk(b"XYZI", &[1, 0, 0, 0, 0, 1, 0, 1]));
+        assert!(parse(&wrap_main(&kids)).unwrap_err().contains("outside model size"));
+        assert!(parse(&wrap_main(&[])).unwrap_err().contains("no model"));
+        assert!(parse(b"VOXX\x96\0\0\0").unwrap_err().contains("not a .vox file"));
+        assert!(parse(b"").unwrap_err().contains("truncated"));
+    }
 }
