@@ -1,7 +1,8 @@
 {
   "voximesh_recipe": 1,
-  "item": "wooden shield, 128 px picture (domed boards, metal rim band)",
+  "item": "wooden shield, 128 px picture (domed boards, metal rim band; outline steps up to 8 px straightened)",
   "scale": 1,
+  "soften": 8,
   "outline_dark": 18,
   "merge": 50,
   "parts": [
