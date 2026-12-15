@@ -115,6 +115,48 @@ fn clamp_cost(c: f64) -> f64 {
     if c > 0.0 { c } else { 0.0 }
 }
 
+/// Side of the cells of the coincidence index (voxel units).
+const CELL: f64 = 1.0;
+
+fn cell_of(p: [f64; 3]) -> [i64; 3] {
+    [(p[0] / CELL).floor() as i64, (p[1] / CELL).floor() as i64, (p[2] / CELL).floor() as i64]
+}
+
+fn mid(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5]
+}
+
+/// The triangle across one edge of a fan triangle after the collapse.
+#[derive(Clone, Copy)]
+enum Across {
+    /// Index (in the fan) of another triangle around the new vertex.
+    Fan(usize),
+    /// Unit normal of a triangle outside the fan (None: it has no normal); it does not move.
+    Outside(Option<[f64; 3]>),
+}
+
+/// Buffers of `best_valid`, kept between calls so the inner loop does not allocate.
+#[derive(Default)]
+struct Scratch {
+    na: Vec<u32>,
+    nb: Vec<u32>,
+    /// Sorted ids of the triangles around a and b, and those triangles.
+    fan: Vec<u32>,
+    tri: Vec<[u32; 3]>,
+    /// Per fan triangle: it survives the collapse (it does not hold both a and b).
+    keep: Vec<bool>,
+    /// Per surviving fan triangle: its unit normal now (None for the others).
+    old_n: Vec<Option<[f64; 3]>>,
+    /// Per surviving fan triangle: its unit normal and centroid for the target being tried.
+    new_n: Vec<[f64; 3]>,
+    centroid: Vec<[f64; 3]>,
+    /// (surviving fan triangle, the triangle across one of its edges after the collapse).
+    across: Vec<(usize, Across)>,
+    across_ready: bool,
+    /// Sorted (edge, surviving fan triangle) after the collapse.
+    edges: Vec<((u32, u32), usize)>,
+}
+
 struct State<'a> {
     verts: Vec<[f64; 3]>,
     alive_v: Vec<bool>,
@@ -122,11 +164,11 @@ struct State<'a> {
     quad: Vec<Quadric>,
     tris: Vec<[u32; 3]>,
     alive_t: Vec<bool>,
-    /// Alive triangles around each vertex.
+    /// Alive triangles around each vertex, ascending.
     vtris: Vec<Vec<u32>>,
     tri_piece: Vec<usize>,
     piece_tris: Vec<usize>,
-    /// Vertices by cell of size MIN_SEP (coincidence lookups only).
+    /// Vertices by cell of side CELL (coincidence lookups only).
     cells: BTreeMap<[i64; 3], Vec<u32>>,
     in_band: &'a dyn Fn([f64; 3]) -> bool,
     outward: &'a dyn Fn([f64; 3]) -> Option<[f64; 3]>,
@@ -134,21 +176,13 @@ struct State<'a> {
     /// (dropped or queued at a higher cost); they are queued again at their plain cost when the
     /// vertex's surroundings change.
     demoted: Vec<Vec<u32>>,
-}
-
-fn cell_of(p: [f64; 3]) -> [i64; 3] {
-    [(p[0] / MIN_SEP).floor() as i64, (p[1] / MIN_SEP).floor() as i64, (p[2] / MIN_SEP).floor() as i64]
+    scratch: Scratch,
 }
 
 impl State<'_> {
-    fn tri_cross(&self, t: [u32; 3], moved: u32, to: [f64; 3]) -> [f64; 3] {
-        let p = |i: u32| if i == moved { to } else { self.verts[i as usize] };
-        cross(sub(p(t[1]), p(t[0])), sub(p(t[2]), p(t[0])))
-    }
-
-    /// Sorted neighbours of v.
-    fn neighbours(&self, v: u32) -> Vec<u32> {
-        let mut n: Vec<u32> = Vec::new();
+    /// Sorted neighbours of v, into `n`.
+    fn neighbours_into(&self, v: u32, n: &mut Vec<u32>) {
+        n.clear();
         for &t in &self.vtris[v as usize] {
             for &u in &self.tris[t as usize] {
                 if u != v {
@@ -158,99 +192,228 @@ impl State<'_> {
         }
         n.sort_unstable();
         n.dedup();
+    }
+
+    /// Sorted neighbours of v.
+    fn neighbours(&self, v: u32) -> Vec<u32> {
+        let mut n = Vec::new();
+        self.neighbours_into(v, &mut n);
         n
     }
 
-    /// Candidate targets of edge (a, b) in the brief's order, those in band, with their costs.
-    fn targets(&self, a: u32, b: u32) -> Vec<([f64; 3], f64)> {
+    /// The four candidate targets of edge (a, b) in the brief's order (the quadric's own minimum
+    /// when it has one, the midpoint, a, b) with their costs.
+    fn candidates(&self, a: u32, b: u32) -> ([([f64; 3], f64); 4], usize) {
         let q = self.quad[a as usize].add(&self.quad[b as usize]);
         let (pa, pb) = (self.verts[a as usize], self.verts[b as usize]);
-        let mid = [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5, (pa[2] + pb[2]) * 0.5];
-        let mut list: Vec<[f64; 3]> = Vec::with_capacity(4);
+        let mut list = [([0.0; 3], 0.0); 4];
+        let mut n = 0;
         if let Some(x) = q.argmin() {
-            list.push(x);
+            list[n] = (x, clamp_cost(q.eval(x)));
+            n += 1;
         }
-        list.extend([mid, pa, pb]);
-        list.into_iter().filter(|&x| (self.in_band)(x)).map(|x| (x, clamp_cost(q.eval(x)))).collect()
+        for x in [mid(pa, pb), pa, pb] {
+            list[n] = (x, clamp_cost(q.eval(x)));
+            n += 1;
+        }
+        (list, n)
     }
 
-    /// Cheapest in-band cost, ignoring validity (the queue key). Same value as the minimum over
-    /// `targets`, but `in_band` is only asked for targets in cost order until one is in band.
+    /// Cheapest in-band cost, ignoring validity (the queue key): `in_band` is only asked for
+    /// targets in cost order (ties: the brief's order) until one is in band.
     fn cost(&self, a: u32, b: u32) -> Option<f64> {
-        let q = self.quad[a as usize].add(&self.quad[b as usize]);
-        let (pa, pb) = (self.verts[a as usize], self.verts[b as usize]);
-        let mid = [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5, (pa[2] + pb[2]) * 0.5];
-        let mut list: Vec<([f64; 3], f64)> = Vec::with_capacity(4);
-        if let Some(x) = q.argmin() {
-            list.push((x, clamp_cost(q.eval(x))));
-        }
-        for x in [mid, pa, pb] {
-            list.push((x, clamp_cost(q.eval(x))));
-        }
-        list.sort_by(|x, y| x.1.total_cmp(&y.1));
-        list.into_iter().find(|&(x, _)| (self.in_band)(x)).map(|t| t.1)
+        let (mut list, n) = self.candidates(a, b);
+        list[..n].sort_by(|x, y| x.1.total_cmp(&y.1));
+        list[..n].iter().find(|&&(x, _)| (self.in_band)(x)).map(|t| t.1)
     }
 
-    fn valid(&self, a: u32, b: u32, to: [f64; 3]) -> bool {
-        // link condition: exactly two triangles on the edge and their two opposite vertices are
-        // the only common neighbours
-        let edge_tris: Vec<u32> =
-            self.vtris[a as usize].iter().copied().filter(|&t| self.tris[t as usize].contains(&b)).collect();
-        if edge_tris.len() != 2 {
-            return false;
-        }
-        let (na, nb) = (self.neighbours(a), self.neighbours(b));
-        let common: Vec<u32> = na.iter().copied().filter(|u| nb.binary_search(u).is_ok()).collect();
-        if common.len() != 2 {
-            return false;
-        }
-        for &t in &edge_tris {
-            if !self.tris[t as usize].iter().any(|u| common.contains(u)) {
-                return false;
-            }
-        }
-        // each piece keeps at least MIN_PIECE triangles
-        if self.piece_tris[self.tri_piece[edge_tris[0] as usize]] < MIN_PIECE + 2 {
-            return false;
-        }
-        // surviving triangles keep area and orientation
-        for (v, other) in [(a, b), (b, a)] {
-            for &t in &self.vtris[v as usize] {
-                let tri = self.tris[t as usize];
-                if tri.contains(&other) {
-                    continue;
-                }
-                let old = self.tri_cross(tri, v, self.verts[v as usize]);
-                let new = self.tri_cross(tri, v, to);
-                if 0.5 * dot(new, new).sqrt() < MIN_AREA {
-                    return false;
-                }
-                match (unit(old), unit(new)) {
-                    (Some(o), Some(n)) if dot(o, n) >= MIN_COS => {}
-                    _ => return false,
-                }
-                // Deliberate addition to the brief (controller ruling 2026-12-12): the band holds
-                // on the faces too, not just the vertices: the new triangle's centroid and its 3
-                // edge midpoints must be in band. Without it a sphere collapses to a tetrahedron
-                // whose vertices are all in band.
-                let p = |i: u32| if i == v { to } else { self.verts[i as usize] };
-                let (p0, p1, p2) = (p(tri[0]), p(tri[1]), p(tri[2]));
-                let centroid = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
-                let mid = |a: [f64; 3], b: [f64; 3]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5];
-                if ![centroid, mid(p0, p1), mid(p1, p2), mid(p2, p0)].iter().all(|&q| (self.in_band)(q)) {
-                    return false;
+    /// Smallest-id live triangle outside the (sorted) fan that holds both u and w.
+    fn outside_tri(&self, fan: &[u32], u: u32, w: u32) -> Option<[u32; 3]> {
+        let (x, y) = if self.vtris[u as usize].len() <= self.vtris[w as usize].len() { (u, w) } else { (w, u) };
+        self.vtris[x as usize].iter().filter(|t| fan.binary_search(t).is_err()).map(|&t| self.tris[t as usize]).find(|o| o.contains(&y))
+    }
+
+    fn unit_normal(&self, t: [u32; 3]) -> Option<[f64; 3]> {
+        let p = |i: u32| self.verts[i as usize];
+        unit(cross(sub(p(t[1]), p(t[0])), sub(p(t[2]), p(t[0]))))
+    }
+
+    /// True when some edge of the triangles around a and b is folded now: the unit normals of
+    /// its two triangles have a dot product below FOLD_DOT (a triangle without a normal counts
+    /// as folded). The triangle across an edge is the lowest other one in the fan, else the
+    /// lowest one outside it.
+    fn fan_folded(&self, sc: &Scratch) -> bool {
+        let n_of = |t: [u32; 3]| self.unit_normal(t);
+        for (i, &t) in sc.tri.iter().enumerate() {
+            let Some(n) = n_of(t) else { return true };
+            for k in 0..3 {
+                let (u, w) = (t[k], t[(k + 1) % 3]);
+                let other = sc
+                    .tri
+                    .iter()
+                    .enumerate()
+                    .find(|&(j, o)| j != i && o.contains(&u) && o.contains(&w))
+                    .map(|(_, &o)| o)
+                    .or_else(|| self.outside_tri(&sc.fan, u, w));
+                if let Some(o) = other {
+                    if n_of(o).map_or(-1.0, |m| dot(n, m)) < FOLD_DOT {
+                        return true;
+                    }
                 }
             }
         }
-        if !self.no_new_folds(a, b, to) || !self.keeps_outward(a, b, to) {
+        false
+    }
+
+    /// Lowest normal . outward(centroid) among the triangles around a and b now (those without
+    /// an outward direction do not count, one without a normal counts as -1).
+    fn fan_lowest_outward(&self, sc: &Scratch) -> f64 {
+        let mut lowest = f64::INFINITY;
+        for &t in &sc.tri {
+            let p = |i: u32| self.verts[i as usize];
+            let (p0, p1, p2) = (p(t[0]), p(t[1]), p(t[2]));
+            let c = [0, 1, 2].map(|k| (p0[k] + p1[k] + p2[k]) / 3.0);
+            if let Some(o) = (self.outward)(c) {
+                lowest = lowest.min(unit(cross(sub(p1, p0), sub(p2, p0))).map_or(-1.0, |n| dot(n, o)));
+            }
+        }
+        lowest
+    }
+
+    /// Cheapest valid target (ties: the brief's order) and its cost. A target is valid when it
+    /// is in band and the collapse onto it
+    /// * keeps the mesh closed and edge-manifold (link condition: exactly two triangles on the
+    ///   edge, their two opposite vertices the only common neighbours) and every piece at
+    ///   MIN_PIECE triangles or more;
+    /// * leaves every surviving triangle around a and b with area >= MIN_AREA, its normal
+    ///   within MIN_COS of the old one, and its centroid and 3 edge midpoints in band
+    ///   (deliberate addition to the brief, controller ruling 2026-12-12: the band holds on the
+    ///   faces too, not just the vertices; without it a sphere collapses to a tetrahedron whose
+    ///   vertices are all in band);
+    /// * folds no edge (beyond the brief, controller ruling 2026-12-12, fix round 1: no edge of
+    ///   the triangles around the new vertex may have normals with a dot < FOLD_DOT, unless one
+    ///   of the edges the collapse replaces was already folded: thin DC blades keep their sharp
+    ///   edges);
+    /// * keeps the triangles outward (beyond the brief, controller rulings 2026-12-12, fix
+    ///   rounds 1-2, "loose": orientation comes from the voxels, not the mesh history. A
+    ///   triangle around the new vertex passes when d = normal . outward(centroid) >=
+    ///   MIN_OUTWARD, or when d is no lower than the lowest d among the triangles the collapse
+    ///   replaces (all triangles around a and b before): an area never gets worse than it was,
+    ///   but DC's steep risers and thin noisy parts (where the outward field disagrees with DC
+    ///   itself) can still simplify, so blocky items reach the uwr 4096 gate. Undefined outward
+    ///   passes);
+    /// * puts the vertex within MIN_SEP on every axis of no other vertex (beyond the brief).
+    fn best_valid(&mut self, a: u32, b: u32) -> Option<([f64; 3], f64)> {
+        let mut sc = std::mem::take(&mut self.scratch);
+        let best = self.best_valid_with(a, b, &mut sc);
+        self.scratch = sc;
+        best
+    }
+
+    fn best_valid_with(&self, a: u32, b: u32, sc: &mut Scratch) -> Option<([f64; 3], f64)> {
+        let (list, n) = self.candidates(a, b);
+        let mut best: Option<([f64; 3], f64)> = None;
+        // what does not depend on the target is worked out once, when the first target needs it
+        let mut ready = false;
+        let mut folded: Option<bool> = None;
+        let mut lowest: Option<f64> = None;
+        for &(to, c) in &list[..n] {
+            if !best.map_or(true, |(_, bc)| c < bc) || !(self.in_band)(to) {
+                continue;
+            }
+            if !ready {
+                if !self.prepare(a, b, sc) {
+                    return None;
+                }
+                ready = true;
+            }
+            if self.valid(a, b, to, sc, &mut folded, &mut lowest) {
+                best = Some((to, c));
+            }
+        }
+        best
+    }
+
+    /// The target-independent part of `best_valid`: false when no collapse of (a, b) keeps the
+    /// mesh manifold or its piece large enough; else fills `sc` for `valid`.
+    fn prepare(&self, a: u32, b: u32, sc: &mut Scratch) -> bool {
+        let mut on_edge = self.vtris[a as usize].iter().copied().filter(|&t| self.tris[t as usize].contains(&b));
+        let Some(first) = on_edge.next() else { return false };
+        if on_edge.count() != 1 {
             return false;
         }
-        // beyond the brief: no other vertex within MIN_SEP on every axis
-        let c = cell_of(to);
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if let Some(list) = self.cells.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
+        self.neighbours_into(a, &mut sc.na);
+        self.neighbours_into(b, &mut sc.nb);
+        if sc.na.iter().filter(|u| sc.nb.binary_search(u).is_ok()).count() != 2 {
+            return false;
+        }
+        if self.piece_tris[self.tri_piece[first as usize]] < MIN_PIECE + 2 {
+            return false;
+        }
+        sc.fan.clear();
+        sc.fan.extend(self.vtris[a as usize].iter().chain(&self.vtris[b as usize]));
+        sc.fan.sort_unstable();
+        sc.fan.dedup();
+        sc.tri.clear();
+        sc.keep.clear();
+        sc.old_n.clear();
+        for &t in &sc.fan {
+            let tri = self.tris[t as usize];
+            let keep = !(tri.contains(&a) && tri.contains(&b));
+            sc.tri.push(tri);
+            sc.keep.push(keep);
+            sc.old_n.push(if keep { self.unit_normal(tri) } else { None });
+        }
+        sc.new_n.clear();
+        sc.new_n.resize(sc.fan.len(), [0.0; 3]);
+        sc.centroid.clear();
+        sc.centroid.resize(sc.fan.len(), [0.0; 3]);
+        sc.across_ready = false;
+        true
+    }
+
+    /// Fills `sc.across`: the triangle across every edge of the surviving triangles, with b
+    /// renamed to a: the lowest other surviving one, else the lowest one outside the fan.
+    fn find_across(&self, a: u32, b: u32, sc: &mut Scratch) {
+        sc.across.clear();
+        sc.edges.clear();
+        let renamed = |t: [u32; 3]| t.map(|v| if v == b { a } else { v });
+        for i in (0..sc.tri.len()).filter(|&i| sc.keep[i]) {
+            let t = renamed(sc.tri[i]);
+            for k in 0..3 {
+                let (u, w) = (t[k], t[(k + 1) % 3]);
+                sc.edges.push(((u.min(w), u.max(w)), i));
+            }
+        }
+        sc.edges.sort_unstable();
+        for i in (0..sc.tri.len()).filter(|&i| sc.keep[i]) {
+            let t = renamed(sc.tri[i]);
+            for k in 0..3 {
+                let (u, w) = (t[k], t[(k + 1) % 3]);
+                let key = (u.min(w), u.max(w));
+                let from = sc.edges.partition_point(|e| e.0 < key);
+                match sc.edges[from..].iter().take_while(|e| e.0 == key).find(|e| e.1 != i) {
+                    Some(e) => sc.across.push((i, Across::Fan(e.1))),
+                    None => {
+                        if let Some(o) = self.outside_tri(&sc.fan, u, w) {
+                            sc.across.push((i, Across::Outside(self.unit_normal(o))));
+                        }
+                    }
+                }
+            }
+        }
+        sc.across_ready = true;
+    }
+
+    /// Whether the collapse of (a, b) onto the in-band `to` is valid (see `best_valid`), after
+    /// `prepare` passed. `folded` and `lowest` cache `fan_folded` and `fan_lowest_outward`.
+    fn valid(&self, a: u32, b: u32, to: [f64; 3], sc: &mut Scratch, folded: &mut Option<bool>, lowest: &mut Option<f64>) -> bool {
+        // no other vertex within MIN_SEP on every axis
+        let (lo, hi) = (cell_of(to.map(|x| x - MIN_SEP)), cell_of(to.map(|x| x + MIN_SEP)));
+        for z in lo[2]..=hi[2] {
+            for y in lo[1]..=hi[1] {
+                for x in lo[0]..=hi[0] {
+                    if let Some(list) = self.cells.get(&[x, y, z]) {
                         for &u in list {
                             if u == a || u == b {
                                 continue;
@@ -264,114 +427,63 @@ impl State<'_> {
                 }
             }
         }
-        true
-    }
-
-    /// Smallest dot of the unit normals of `others[own]` and the other triangle on each of its
-    /// edges. That triangle is looked up in `others` first (`edges`: sorted (edge, index) of
-    /// `others`), then among the live triangles around the edge's ends that are not in `skip`
-    /// (sorted); `pos` gives the vertex positions.
-    fn min_edge_dot(
-        &self,
-        own: usize,
-        others: &[[u32; 3]],
-        edges: &[((u32, u32), usize)],
-        skip: &[u32],
-        pos: &dyn Fn(u32) -> [f64; 3],
-    ) -> f64 {
-        let t = others[own];
-        let n_of = |t: [u32; 3]| unit(cross(sub(pos(t[1]), pos(t[0])), sub(pos(t[2]), pos(t[0]))));
-        let Some(n) = n_of(t) else { return -1.0 };
-        let mut worst = f64::INFINITY;
-        for k in 0..3 {
-            let (u, w) = (t[k], t[(k + 1) % 3]);
-            let key = (u.min(w), u.max(w));
-            let from = edges.partition_point(|e| e.0 < key);
-            let mut other = edges[from..].iter().take_while(|e| e.0 == key).find(|e| e.1 != own).map(|e| others[e.1]);
-            if other.is_none() {
-                let (x, y) = if self.vtris[u as usize].len() <= self.vtris[w as usize].len() { (u, w) } else { (w, u) };
-                other = self.vtris[x as usize]
-                    .iter()
-                    .filter(|t| skip.binary_search(t).is_err())
-                    .map(|&t| self.tris[t as usize])
-                    .find(|o| o.contains(&y));
+        // surviving triangles keep area and orientation
+        for i in 0..sc.tri.len() {
+            if !sc.keep[i] {
+                continue;
             }
-            if let Some(o) = other {
-                worst = worst.min(n_of(o).map_or(-1.0, |m| dot(n, m)));
+            let tri = sc.tri[i];
+            let p = |v: u32| if v == a || v == b { to } else { self.verts[v as usize] };
+            let (p0, p1, p2) = (p(tri[0]), p(tri[1]), p(tri[2]));
+            let new = cross(sub(p1, p0), sub(p2, p0));
+            if 0.5 * dot(new, new).sqrt() < MIN_AREA {
+                return false;
+            }
+            match (sc.old_n[i], unit(new)) {
+                (Some(o), Some(n)) if dot(o, n) >= MIN_COS => sc.new_n[i] = n,
+                _ => return false,
+            }
+            sc.centroid[i] = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
+        }
+        // no new fold
+        if !sc.across_ready {
+            self.find_across(a, b, sc);
+        }
+        let new_fold = sc.across.iter().any(|&(i, other)| {
+            let d = match other {
+                Across::Fan(j) => dot(sc.new_n[i], sc.new_n[j]),
+                Across::Outside(m) => m.map_or(-1.0, |m| dot(sc.new_n[i], m)),
+            };
+            d < FOLD_DOT
+        });
+        if new_fold && !*folded.get_or_insert_with(|| self.fan_folded(sc)) {
+            return false;
+        }
+        // the band holds on the faces
+        for i in 0..sc.tri.len() {
+            if !sc.keep[i] {
+                continue;
+            }
+            let tri = sc.tri[i];
+            let p = |v: u32| if v == a || v == b { to } else { self.verts[v as usize] };
+            let (p0, p1, p2) = (p(tri[0]), p(tri[1]), p(tri[2]));
+            if ![sc.centroid[i], mid(p0, p1), mid(p1, p2), mid(p2, p0)].iter().all(|&q| (self.in_band)(q)) {
+                return false;
             }
         }
-        worst
-    }
-
-    /// Beyond the brief (controller ruling 2026-12-12, fix round 1): a collapse may not leave an
-    /// edge of the triangles around the new vertex folded (normals' dot < FOLD_DOT), unless one
-    /// of the edges it replaces was already folded (thin DC blades keep their sharp edges).
-    fn no_new_folds(&self, a: u32, b: u32, to: [f64; 3]) -> bool {
-        let mut fan: Vec<u32> = self.vtris[a as usize].iter().chain(&self.vtris[b as usize]).copied().collect();
-        fan.sort_unstable();
-        fan.dedup();
-        let edges_of = |list: &[[u32; 3]]| {
-            let mut e: Vec<((u32, u32), usize)> = Vec::with_capacity(3 * list.len());
-            for (i, t) in list.iter().enumerate() {
-                for k in 0..3 {
-                    let (u, w) = (t[k], t[(k + 1) % 3]);
-                    e.push(((u.min(w), u.max(w)), i));
+        // the triangles stay outward
+        for i in 0..sc.tri.len() {
+            if !sc.keep[i] {
+                continue;
+            }
+            if let Some(o) = (self.outward)(sc.centroid[i]) {
+                let d = dot(sc.new_n[i], o);
+                if !(d >= MIN_OUTWARD || d >= *lowest.get_or_insert_with(|| self.fan_lowest_outward(sc))) {
+                    return false;
                 }
             }
-            e.sort_unstable();
-            e
-        };
-        let old: Vec<[u32; 3]> = fan.iter().map(|&t| self.tris[t as usize]).collect();
-        let old_edges = edges_of(&old);
-        let cur = |i: u32| self.verts[i as usize];
-        if (0..old.len()).any(|i| self.min_edge_dot(i, &old, &old_edges, &fan, &cur) < FOLD_DOT) {
-            return true;
         }
-        let new: Vec<[u32; 3]> = old
-            .iter()
-            .filter(|t| !(t.contains(&a) && t.contains(&b)))
-            .map(|t| t.map(|v| if v == b { a } else { v }))
-            .collect();
-        let moved = |i: u32| if i == a { to } else { self.verts[i as usize] };
-        let new_edges = edges_of(&new);
-        (0..new.len()).all(|i| self.min_edge_dot(i, &new, &new_edges, &fan, &moved) >= FOLD_DOT)
-    }
-
-    /// Unit normal of `t` . the voxels' outward direction at its centroid; None where that
-    /// direction is undefined, -1 for a triangle without a normal.
-    fn out_dot(&self, t: [u32; 3], pos: &dyn Fn(u32) -> [f64; 3]) -> Option<f64> {
-        let (p0, p1, p2) = (pos(t[0]), pos(t[1]), pos(t[2]));
-        let c = [0, 1, 2].map(|k| (p0[k] + p1[k] + p2[k]) / 3.0);
-        let o = (self.outward)(c)?;
-        Some(unit(cross(sub(p1, p0), sub(p2, p0))).map_or(-1.0, |n| dot(n, o)))
-    }
-
-    /// Beyond the brief (controller rulings 2026-12-12, fix rounds 1-2, "loose"): orientation
-    /// comes from the voxels, not the mesh history. A triangle around the new vertex passes when
-    /// d = normal . outward(centroid) >= MIN_OUTWARD, or when d is no lower than the lowest d
-    /// among the triangles the collapse replaces (all triangles around a and b before): an area
-    /// never gets worse than it was, but DC's steep risers and thin noisy parts (where the
-    /// outward field disagrees with DC itself) can still simplify, so blocky items reach the
-    /// uwr 4096 gate. Undefined outward passes.
-    fn keeps_outward(&self, a: u32, b: u32, to: [f64; 3]) -> bool {
-        let fan = || self.vtris[a as usize].iter().chain(&self.vtris[b as usize]).map(|&t| self.tris[t as usize]);
-        let cur = |i: u32| self.verts[i as usize];
-        let lowest = fan().filter_map(|t| self.out_dot(t, &cur)).fold(f64::INFINITY, f64::min);
-        let moved = |i: u32| if i == a || i == b { to } else { self.verts[i as usize] };
-        fan()
-            .filter(|t| !(t.contains(&a) && t.contains(&b)))
-            .all(|t| self.out_dot(t, &moved).map_or(true, |d| d >= MIN_OUTWARD || d >= lowest))
-    }
-
-    /// Cheapest valid target (ties: the brief's order) and its cost.
-    fn best_valid(&self, a: u32, b: u32) -> Option<([f64; 3], f64)> {
-        let mut best: Option<([f64; 3], f64)> = None;
-        for (x, c) in self.targets(a, b) {
-            if best.map_or(true, |(_, bc)| c < bc) && self.valid(a, b, x) {
-                best = Some((x, c));
-            }
-        }
-        best
+        true
     }
 
     fn cell_remove(&mut self, v: u32) {
@@ -540,6 +652,7 @@ pub fn decimate(
         in_band,
         outward,
         demoted: vec![Vec::new(); nv],
+        scratch: Scratch::default(),
     };
 
     let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
