@@ -6,13 +6,12 @@ use crate::flat::{detect, slab};
 use crate::grid::Grid;
 use crate::out_glb::{write_glb, write_glb_textured};
 use crate::out_obj::{bounds, to_blender_space, to_uwr_space, uwr_header, write_obj, write_obj_textured, Target};
-use crate::png::png_encode_rgb;
 use crate::quads::tris_to_quads;
 use crate::recipe::{self, Recipe};
 use crate::sprite::{flat_grid, Sprite};
-use crate::spritegate::{gate, ignore_scaled, ingame_reference, sprite_match, with_ignored};
+use crate::spritegate::{gate, ignore_scaled, ingame_reference, sprite_match, sprite_match_textured, with_ignored, Textured};
 use crate::stage0;
-use crate::texture::{atlas_of, atlas_uv, is_side, planar_uv};
+use crate::texture::{atlas_of, is_side, planar_uv, Layout};
 use crate::vox;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -37,6 +36,8 @@ pub struct Cfg {
     pub gate_pics: Option<PathBuf>,
     /// `--texture`: converted rows also write `<stem>.png` (the sprite's pixels) and a textured OBJ.
     pub texture: bool,
+    /// `--texture-square N`: the texture is an N x N RGBA picture (turns `texture` on).
+    pub texture_square: Option<usize>,
 }
 
 /// The recipe of an input: `--recipe`; else `<recipes dir>/<stem>.recipe.json` when that file exists;
@@ -121,6 +122,9 @@ pub struct JobResult {
     /// Scores against the original sprite, only when the gate used the in-game picture.
     pub silhouette_original: Option<f64>,
     pub colour_original: Option<f64>,
+    /// With a texture: the colour score of the textured model (the texture's texels instead of the flat
+    /// face colours) against the same picture as `colour`. Reported only; the gate scores the flat colours.
+    pub colour_textured: Option<f64>,
     pub outputs: Vec<String>,
 }
 
@@ -143,6 +147,7 @@ impl JobResult {
             gate_ref: String::new(),
             silhouette_original: None,
             colour_original: None,
+            colour_textured: None,
             outputs: vec![],
         }
     }
@@ -280,7 +285,7 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg
     let mut r = JobResult::new(input, "error", "");
     // stale results of an earlier run go first, whatever this run ends up writing
     if let Ok(stem) = out_stem(input, target) {
-        if let Err(e) = clear_outputs(out_dir, &stem, target, input, cfg.texture) {
+        if let Err(e) = clear_outputs(out_dir, &stem, target, input, cfg.texture || cfg.texture_square.is_some()) {
             r.reason = e;
             return r;
         }
@@ -566,6 +571,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         r.colour = None;
         r.silhouette_original = None;
         r.colour_original = None;
+        r.colour_textured = None;
         r.gate_ref.clear();
         r.reason = reason;
     };
@@ -578,7 +584,17 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     // voxel space; the written vertices are mapped back to that space first), into the atlas half for
     // front/back faces or for side faces (normals are kept by both space transforms).
     let png_name = texture_name(&stem);
-    let texture = if cfg.texture || recipe.texture {
+    let mut layout = Layout::atlas(sprite.w, sprite.h);
+    let texture = if cfg.texture || recipe.texture || cfg.texture_square.is_some() {
+        if let Some(side) = cfg.texture_square {
+            layout = match Layout::square(sprite.w, sprite.h, side) {
+                Ok(l) => l,
+                Err(e) => {
+                    fail_stage(&mut r, e);
+                    return r;
+                }
+            };
+        }
         if same_file(&out_dir.join(&png_name), input) {
             fail_stage(&mut r, format!("texture {png_name} would overwrite the input"));
             return r;
@@ -588,6 +604,14 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         None
     };
     let (sw, sh) = (so.w as f64, so.h as f64);
+    if let Some(t) = &texture {
+        // the textured model as a reader shows it (uwr space, the texture file's own pixels and UVs)
+        let s = 32.0 / sh;
+        let uv = |p: [f64; 3], n: [f64; 3]| layout.uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n));
+        let px = layout.pixels(t);
+        let tex = Textured { uv: &uv, w: layout.tex_w, h: layout.tex_h, px: &px };
+        r.colour_textured = Some(sprite_match_textured(&um, ingame.as_ref().unwrap_or(&orig), &tex).colour);
+    }
     let written: Result<(), String> = match target {
         Target::Uwr => {
             let mut header = uwr_header(&stem, &um, rep.open_edges);
@@ -595,10 +619,10 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             match &texture {
                 None => write_obj(out_dir, &stem, &um, true, &header),
                 Some(_) => {
-                    header.push(format!("texture: {png_name} = sprite pixels, planar from the front, nearest"));
+                    header.push(layout.describe(&png_name));
                     let s = 32.0 / sh;
                     let uv = |p: [f64; 3], n: [f64; 3]| {
-                        atlas_uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n), sprite.w)
+                        layout.uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n))
                     };
                     write_obj_textured(out_dir, &stem, &um, true, &header, uv, &png_name)
                 }
@@ -612,8 +636,8 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
                     // to_blender_space moved x by -cx and z by -lo_z
                     let (lo, hi) = bounds(&out_mesh);
                     let (cx, lz) = ((lo[0] + hi[0]) / 2.0, lo[2]);
-                    let uv = |p: [f64; 3], n: [f64; 3]| atlas_uv(planar_uv([p[0] + cx, 0.0, p[2] + lz], sw, sh), is_side(n), sprite.w);
-                    let png = png_encode_rgb(t.w, t.h, &t.px);
+                    let uv = |p: [f64; 3], n: [f64; 3]| layout.uv(planar_uv([p[0] + cx, 0.0, p[2] + lz], sw, sh), is_side(n));
+                    let png = layout.png(t);
                     write_obj_textured(out_dir, &stem, &m, false, &[], uv, &png_name)
                         .and_then(|_| write_glb_textured(&out_dir.join(format!("{stem}.glb")), &m, uv, &png))
                 }
@@ -622,7 +646,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     };
     let written = written.and_then(|_| match &texture {
         None => Ok(()),
-        Some(t) => std::fs::write(out_dir.join(&png_name), png_encode_rgb(t.w, t.h, &t.px)).map_err(|e| format!("{png_name}: {e}")),
+        Some(t) => std::fs::write(out_dir.join(&png_name), layout.png(t)).map_err(|e| format!("{png_name}: {e}")),
     });
     if let Err(e) = written {
         // an error row leaves no half-written model behind
@@ -766,6 +790,9 @@ pub fn report_json(rs: &[JobResult]) -> String {
             match (r.silhouette_original, r.colour_original) {
                 (Some(s), Some(c)) => format!(", \"silhouette_original\": {s:.3}, \"colour_original\": {c:.3}"),
                 _ => String::new(),
+            } + &match r.colour_textured {
+                Some(c) => format!(", \"colour_textured\": {c:.3}"),
+                None => String::new(),
             },
             outs.join(", "),
             if i + 1 < rs.len() { "," } else { "" }
@@ -786,6 +813,9 @@ pub fn report_txt(rs: &[JobResult], jobs: usize) -> String {
         }
         if let (Some(s), Some(c)) = (r.silhouette, r.colour) {
             o.push_str(&format!("  sil {s:.3} col {c:.0}"));
+        }
+        if let Some(c) = r.colour_textured {
+            o.push_str(&format!(" tex col {c:.0}"));
         }
         if r.gate_ref == "in-game" {
             o.push_str(" ref in-game");

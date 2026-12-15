@@ -4,6 +4,9 @@
 //! mean (`care = ~blk`, `body = body & care`: outline, interior and separator lines alike), while the
 //! model's colour mean takes every covered pixel, also those over black sprite pixels
 //! (sprite_match.py averages `rgb[block][m1]` with `m1 = cov`).
+//! A sprite taller than 32 px is scored on the same 32-row grid by area: a cell is body when at least half of its
+//! pixels are body pixels (the rule the model's coverage uses), not cared about when it reaches half only with
+//! black (outline, ignored) pixels, else empty; its colour is the mean of its body pixels.
 
 use crate::mesh::Mesh;
 use crate::sprite::Sprite;
@@ -20,8 +23,29 @@ pub struct SpriteScore {
 
 const SUB: usize = 4;
 
-/// Scores `m` (uwr space: 1 unit = 1 pixel of the 32-row picture, x - 16, z up) against `s`.
+/// Scores `m` (uwr space: 1 unit = 1 pixel of the 32-row picture, x - 16, z up) against `s`, with the flat
+/// face colours.
 pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
+    score(m, s, None)
+}
+
+/// A texture as the textured files use it: `uv(position, face normal)` gives a face corner's UV (v up, as
+/// the OBJ writer takes it, for positions in `m`'s own space), `px` is the `w` x `h` picture from the top row.
+pub struct Textured<'a> {
+    pub uv: &'a dyn Fn([f64; 3], [f64; 3]) -> [f64; 2],
+    pub w: usize,
+    pub h: usize,
+    pub px: &'a [[u8; 3]],
+}
+
+/// Like `sprite_match`, but every point of the model has the colour of the texel its face shows there
+/// (corner UVs interpolated across the triangle, sampled nearest): what a textured reader draws, unlit.
+/// The silhouette is that of `sprite_match` (same shape); the colour tells how well the texture lies on it.
+pub fn sprite_match_textured(m: &Mesh, s: &Sprite, t: &Textured) -> SpriteScore {
+    score(m, s, Some(t))
+}
+
+fn score(m: &Mesh, s: &Sprite, tex: Option<&Textured>) -> SpriteScore {
     if s.w == 0 || s.h == 0 {
         return SpriteScore { silhouette: 0.0, colour: 999.0 };
     }
@@ -32,17 +56,56 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
     let mut body = vec![false; cols * rows];
     let mut care = vec![true; cols * rows];
     let mut sprite_rgb = vec![[0.0f64; 3]; cols * rows];
-    for r in 0..rows {
-        for x in 0..cols {
-            let sxp = (((x as f64 + 0.5) / sx).floor() as usize).min(s.w - 1);
-            let syp = (((r as f64 + 0.5) / sx).floor() as usize).min(s.h - 1);
-            let p = s.px[sxp + syp * s.w];
-            let opaque = p[3] > 0;
-            let black = opaque && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0;
-            let i = x + r * cols;
-            care[i] = !black; // sprite_match.py: care = ~blk
-            body[i] = opaque && !black;
-            sprite_rgb[i] = [p[0] as f64, p[1] as f64, p[2] as f64];
+    if s.h <= rows {
+        // the sprite is the picture or smaller: every picture pixel reads its one sprite pixel
+        for r in 0..rows {
+            for x in 0..cols {
+                let sxp = (((x as f64 + 0.5) / sx).floor() as usize).min(s.w - 1);
+                let syp = (((r as f64 + 0.5) / sx).floor() as usize).min(s.h - 1);
+                let p = s.px[sxp + syp * s.w];
+                let opaque = p[3] > 0;
+                let black = opaque && p[0] as u32 + p[1] as u32 + p[2] as u32 == 0;
+                let i = x + r * cols;
+                care[i] = !black; // sprite_match.py: care = ~blk
+                body[i] = opaque && !black;
+                sprite_rgb[i] = [p[0] as f64, p[1] as f64, p[2] as f64];
+            }
+        }
+    } else {
+        // a larger sprite: a picture pixel is a cell of several sprite pixels, judged by area with the model's
+        // own coverage rule (covered = at least half). Body = at least half of the cell is body pixels; black
+        // (outline, ignored) pixels count neither way, so a cell that reaches half only with them is not cared
+        // about; everything else is empty. One sampled pixel per cell (the rule above) calls a cell of a thin
+        // part body or outline by the luck of its middle pixel, so even the exact shape scored below 1.
+        let (mut nb, mut nk, mut nall) = (vec![0u32; cols * rows], vec![0u32; cols * rows], vec![0u32; cols * rows]);
+        for py in 0..s.h {
+            let r = (((py as f64 + 0.5) * sx).floor() as usize).min(rows - 1);
+            for px in 0..s.w {
+                let x = (((px as f64 + 0.5) * sx).floor() as usize).min(cols - 1);
+                let p = s.px[px + py * s.w];
+                let i = x + r * cols;
+                nall[i] += 1;
+                if p[3] == 0 {
+                    continue;
+                }
+                if p[0] as u32 + p[1] as u32 + p[2] as u32 == 0 {
+                    nk[i] += 1;
+                } else {
+                    nb[i] += 1;
+                    for c in 0..3 {
+                        sprite_rgb[i][c] += p[c] as f64;
+                    }
+                }
+            }
+        }
+        for i in 0..cols * rows {
+            body[i] = nb[i] > 0 && nb[i] * 2 >= nall[i];
+            care[i] = body[i] || (nb[i] + nk[i]) * 2 < nall[i].max(1);
+            if nb[i] > 0 {
+                for c in 0..3 {
+                    sprite_rgb[i][c] /= nb[i] as f64;
+                }
+            }
         }
     }
     // model: nearest (smallest y) triangle per sub-sample, both facings
@@ -57,6 +120,14 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
         if det.abs() < 1e-12 {
             continue;
         }
+        // the face's corner UVs, as the writers make them (per corner, from the face normal)
+        let corner_uv: Option<[[f64; 2]; 3]> = match tex {
+            Some(tx) if tx.w > 0 && tx.h > 0 && tx.px.len() == tx.w * tx.h => {
+                let n = t.newell(&f.v);
+                Some([(tx.uv)(p[0], n), (tx.uv)(p[1], n), (tx.uv)(p[2], n)])
+            }
+            _ => None,
+        };
         let lo = |k: usize| p.iter().map(|q| q[k]).fold(f64::MAX, f64::min);
         let hi = |k: usize| p.iter().map(|q| q[k]).fold(f64::MIN, f64::max);
         // sub-sample index I has x = (I + 0.5)/4 - 16 + ox, J has z = (J + 0.5)/4 + oz
@@ -80,7 +151,16 @@ pub fn sprite_match(m: &Mesh, s: &Sprite) -> SpriteScore {
                 let k = i as usize + j as usize * nx;
                 if y < depth[k] {
                     depth[k] = y;
-                    col[k] = f.colour;
+                    col[k] = match (&corner_uv, tex) {
+                        (Some(q), Some(tx)) => {
+                            let u = (s1 * q[0][0] + s2 * q[1][0] + s0 * q[2][0]) / sum;
+                            let v = (s1 * q[0][1] + s2 * q[1][1] + s0 * q[2][1]) / sum;
+                            let tx_x = ((u * tx.w as f64).floor().max(0.0) as usize).min(tx.w - 1);
+                            let tx_y = (((1.0 - v) * tx.h as f64).floor().max(0.0) as usize).min(tx.h - 1);
+                            tx.px[tx_x + tx_y * tx.w]
+                        }
+                        _ => f.colour,
+                    };
                 }
             }
         }
@@ -382,6 +462,142 @@ mod tests {
         let mut ignore = vec![false; 256];
         ignore[1 + 16] = true;
         assert_eq!(sprite_match(&m, &with_ignored(&spark, &ignore)), SpriteScore { silhouette: 1.0, colour: 0.0 });
+    }
+
+    /// 128 px: a 32 x 32 block (2 px black outline) and six 1 px lines (1 px black each side, 8 px apart)
+    /// that sit on the middle column of their 4 x 4 cells.
+    fn big_sprite() -> Sprite {
+        let mut px = vec![C; 128 * 128];
+        for y in 14..50 {
+            for x in 14..50 {
+                px[x + y * 128] = if (16..48).contains(&x) && (16..48).contains(&y) { R } else { K };
+            }
+        }
+        for l in 0..6 {
+            let x = 66 + 8 * l;
+            for y in 16..112 {
+                px[x - 1 + y * 128] = K;
+                px[x + y * 128] = R;
+                px[x + 1 + y * 128] = K;
+            }
+        }
+        Sprite { w: 128, h: 128, px }
+    }
+
+    /// The slab of `s`'s pixels that are not pure black (the body as the builder makes it).
+    fn body_slab(s: &Sprite) -> Mesh {
+        let px = s.px.iter().map(|&p| if p == K { C } else { p }).collect();
+        uwr_slab(&Sprite { w: s.w, h: s.h, px })
+    }
+
+    #[test]
+    fn large_sprite_exact_body_scores_1() {
+        // One sampled pixel per cell called every line cell body (its middle pixel) while the model covers a
+        // quarter of it: silhouette 64 / (64 + 6 * 24) = 0.308 for the exact shape. By area the line cells
+        // are mostly outline, so they count neither way.
+        let s = big_sprite();
+        let sc = sprite_match(&body_slab(&s), &s);
+        assert_eq!(sc, SpriteScore { silhouette: 1.0, colour: 0.0 });
+        // a dark outline made black by `with_ignored` is the same picture: same score
+        let mut dark = big_sprite();
+        let mut ignore = vec![false; dark.px.len()];
+        for (i, p) in dark.px.iter_mut().enumerate() {
+            if *p == K {
+                *p = [30, 28, 25, 255];
+                ignore[i] = true;
+            }
+        }
+        assert!(sprite_match(&body_slab(&s), &dark).silhouette < 0.95);
+        assert_eq!(sprite_match(&body_slab(&s), &with_ignored(&dark, &ignore)), sc);
+    }
+
+    #[test]
+    fn large_sprite_wrong_shapes_still_fail() {
+        let s = big_sprite();
+        let exact = body_slab(&s);
+        // one picture pixel (4 sprite pixels) to the right
+        let sc = sprite_match(&exact.map_verts(|p| [p[0] + 1.0, p[1], p[2]]), &s);
+        assert_eq!(sc.silhouette, 56.0 / 64.0);
+        assert!(gate(&sc).is_err());
+        let rect = |x0: usize, x1: usize, y0: usize, y1: usize| {
+            let mut px = vec![C; 128 * 128];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    px[x + y * 128] = R;
+                }
+            }
+            uwr_slab(&Sprite { w: 128, h: 128, px })
+        };
+        // the block 8 px fatter all round: past the outline, over empty cells
+        let sc = sprite_match(&rect(8, 56, 8, 56), &s);
+        assert_eq!(sc.silhouette, 64.0 / 112.0); // 144 cells less the 32 outline cells (its 4 corner cells are a quarter outline: empty)
+        assert!(gate(&sc).is_err());
+        // half the block missing
+        let sc = sprite_match(&rect(16, 32, 16, 48), &s);
+        assert_eq!(sc.silhouette, 0.5);
+        // the block right, plus one plate over the lines and the gaps between them
+        let sc = sprite_match(&merged(&rect(16, 48, 16, 48), &rect(64, 108, 16, 112)), &s);
+        assert_eq!(sc.silhouette, 64.0 / (64.0 + 5.0 * 24.0));
+        assert!(gate(&sc).is_err());
+        // nothing at all
+        assert_eq!(sprite_match(&Mesh::default(), &s).silhouette, 0.0);
+    }
+
+    #[test]
+    fn large_sprite_colour_is_the_cell_mean() {
+        // a 2 x 2 checker of red and blue: every cell's colour is their mean, whatever its middle pixel is
+        let px = (0..128 * 128).map(|i| if (i % 128 / 2 + i / 128 / 2) % 2 == 0 { R } else { [0, 0, 255, 255] }).collect();
+        let s = Sprite { w: 128, h: 128, px };
+        let mut m = uwr_slab(&s);
+        for f in m.faces.iter_mut() {
+            f.colour = [128, 0, 128];
+        }
+        let sc = sprite_match(&m, &s);
+        assert_eq!(sc.silhouette, 1.0);
+        assert_eq!(sc.colour, 1.0); // |128 - 127.5| on red and on blue
+    }
+
+    #[test]
+    fn textured_score_reads_the_texture() {
+        // sprite: left half red, right half green; the model is all white (flat colour far off)
+        let mut px = vec![C; 256];
+        for y in 4..12 {
+            for x in 4..12 {
+                px[x + y * 16] = if x < 8 { R } else { [0, 255, 0, 255] };
+            }
+        }
+        let s = Sprite { w: 16, h: 16, px };
+        let mut m = uwr_slab(&s);
+        for f in m.faces.iter_mut() {
+            f.colour = [255, 255, 255];
+        }
+        let flat = sprite_match(&m, &s);
+        assert_eq!(flat.silhouette, 1.0);
+        assert!(flat.colour > 90.0, "{flat:?}");
+        // the texture is the sprite, planar from the front (uwr space: x = px * 2 - 16, z = 32 - py * 2)
+        let tex: Vec<[u8; 3]> = s.px.iter().map(|p| [p[0], p[1], p[2]]).collect();
+        let uv = |p: [f64; 3], _: [f64; 3]| [(p[0] + 16.0) / 32.0, p[2] / 32.0];
+        let good = sprite_match_textured(&m, &s, &Textured { uv: &uv, w: 16, h: 16, px: &tex });
+        assert_eq!(good, SpriteScore { silhouette: 1.0, colour: 0.0 });
+        // a texture laid on mirrored is a wrong picture: same shape, colours off
+        let flip = |p: [f64; 3], _: [f64; 3]| [1.0 - (p[0] + 16.0) / 32.0, p[2] / 32.0];
+        let bad = sprite_match_textured(&m, &s, &Textured { uv: &flip, w: 16, h: 16, px: &tex });
+        assert_eq!(bad.silhouette, 1.0);
+        assert!(bad.colour > 90.0, "{bad:?}");
+        // v up: upside down is wrong too on a picture with a red top and a green foot
+        let mut px = vec![C; 256];
+        for y in 4..12 {
+            for x in 4..12 {
+                px[x + y * 16] = if y < 8 { R } else { [0, 255, 0, 255] };
+            }
+        }
+        let s2 = Sprite { w: 16, h: 16, px };
+        let tex2: Vec<[u8; 3]> = s2.px.iter().map(|p| [p[0], p[1], p[2]]).collect();
+        assert_eq!(sprite_match_textured(&m, &s2, &Textured { uv: &uv, w: 16, h: 16, px: &tex2 }).colour, 0.0);
+        let down = |p: [f64; 3], _: [f64; 3]| [(p[0] + 16.0) / 32.0, 1.0 - p[2] / 32.0];
+        assert!(sprite_match_textured(&m, &s2, &Textured { uv: &down, w: 16, h: 16, px: &tex2 }).colour > 90.0);
+        // a texture whose size does not match its pixels is not read: the flat score
+        assert_eq!(sprite_match_textured(&m, &s, &Textured { uv: &uv, w: 16, h: 15, px: &tex }), flat);
     }
 
     #[test]

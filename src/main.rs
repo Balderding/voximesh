@@ -28,7 +28,7 @@ use job::Budget;
 use out_obj::Target;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels] [--texture]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels] [--texture]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] [--merge N]";
+const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels] [--texture] [--texture-square N]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels] [--texture] [--texture-square N]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] [--merge N]";
 
 /// `--help`: the usage lines, then what each option means.
 const HELP: &str = "
@@ -143,6 +143,12 @@ fn main() {
             }
             "--voxels" => cfg.voxels = true,
             "--texture" => cfg.texture = true,
+            "--texture-square" => {
+                cfg.texture_square = Some(match val("--texture-square").parse::<usize>() {
+                    Ok(n) if n.is_power_of_two() && (16..=4096).contains(&n) => n,
+                    _ => bad("--texture-square needs a power of two from 16 to 4096"),
+                })
+            }
             "--regions" => regions = Some(val("--regions")),
             "--outline" => {
                 outline = Some(match val("--outline").as_str() {

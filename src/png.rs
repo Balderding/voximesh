@@ -378,10 +378,43 @@ pub fn png_encode_rgb(w: usize, h: usize, px: &[[u8; 3]]) -> Vec<u8> {
     out
 }
 
+/// Like `png_encode_rgb`, 8-bit RGBA (colour type 6, straight alpha).
+pub fn png_encode_rgba(w: usize, h: usize, px: &[[u8; 4]]) -> Vec<u8> {
+    assert_eq!(px.len(), w * h, "png_encode_rgba: {} pixels for {w}x{h}", px.len());
+    let mut raw = Vec::with_capacity(h * (1 + 4 * w));
+    for row in px.chunks(w.max(1)) {
+        raw.push(0);
+        for p in row {
+            raw.extend_from_slice(p);
+        }
+    }
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    put_chunk(&mut out, b"IHDR", &ihdr);
+    put_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    put_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::{data_sprites, png_bytes, rgba_png, tmp};
+
+    #[test]
+    fn png_encode_rgba_round_trips() {
+        let (w, h) = (130usize, 140usize); // 72 940 raw bytes: more than one stored block
+        let px: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % 251) as u8, (i / 7 % 256) as u8, (i * 13 % 256) as u8, (i % 3 * 127) as u8]).collect();
+        let b = png_encode_rgba(w, h, &px);
+        assert_eq!(b[25], 6);
+        let im = png_decode(&b).unwrap();
+        assert_eq!((im.w, im.h), (w, h));
+        assert_eq!(im.px, px);
+        assert_eq!(png_encode_rgba(w, h, &px), b);
+    }
 
     #[test]
     fn png_encode_round_trips() {
