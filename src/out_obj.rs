@@ -60,9 +60,25 @@ pub fn colour_name(c: [u8; 3]) -> String {
     format!("c_{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
+/// What an OBJ reader cannot take, as an error before anything is written: a face that names a missing vertex
+/// (readers reject the file or read past the list) and a coordinate that is not a finite number (`NaN` and
+/// `inf` are not OBJ numbers).
+fn check(stem: &str, m: &Mesh) -> Result<(), String> {
+    for (i, f) in m.faces.iter().enumerate() {
+        if let Some(&v) = f.v.iter().find(|&&v| v as usize >= m.verts.len()) {
+            return Err(format!("{stem}.obj: face {i} uses vertex {v} of {}", m.verts.len()));
+        }
+    }
+    match m.verts.iter().position(|p| p.iter().any(|c| !c.is_finite())) {
+        Some(i) => Err(format!("{stem}.obj: vertex {i} is not finite")),
+        None => Ok(()),
+    }
+}
+
 /// `stem.obj` + `stem.mtl` in `dir`: one material per colour, faces grouped by material in
 /// ascending name order, `\n` line ends, vertices with 4 decimals.
 pub fn write_obj(dir: &Path, stem: &str, m: &Mesh, triangulate: bool, header: &[String]) -> Result<(), String> {
+    check(stem, m)?;
     let t;
     let m = if triangulate {
         t = m.triangulated();
@@ -112,9 +128,10 @@ pub fn write_obj(dir: &Path, stem: &str, m: &Mesh, triangulate: bool, header: &[
 /// Like `write_obj` (same `usemtl c_RRGGBB` groups, names and face order, so a reader that takes the colour
 /// from the material name sees the flat colours unchanged), plus texture coordinates: `vt` lines after the
 /// `v` lines and faces `f v/vt ...`. `uv(position, face normal)` gives a face corner's UV (6 decimals); equal
-/// (vertex, UV) pairs share one `vt`, numbered in order of first use. Every material in the .mtl keeps its
-/// `Kd` and gets `map_Kd <texture>`; the .mtl's first line is `# voximesh: texture nearest` (sample the
-/// texture without filtering).
+/// (vertex, UV) pairs share one `vt`, numbered in order of first use. Every material in the .mtl gets
+/// `map_Kd <texture>` and `Kd 1 1 1`: the MTL rules multiply the texture by `Kd`, so the flat colour there
+/// would tint the picture with itself in readers that follow them (the flat colour stays in the material's
+/// name). The .mtl's first line is `# voximesh: texture nearest` (sample the texture without filtering).
 pub fn write_obj_textured(
     dir: &Path,
     stem: &str,
@@ -124,6 +141,7 @@ pub fn write_obj_textured(
     uv: impl Fn([f64; 3], [f64; 3]) -> [f64; 2],
     texture: &str,
 ) -> Result<(), String> {
+    check(stem, m)?;
     let t;
     let m = if triangulate {
         t = m.triangulated();
@@ -140,12 +158,7 @@ pub fn write_obj_textured(
     let mut mtl = String::from("# voximesh: texture nearest\n");
     for c in groups.keys() {
         mtl.push_str(&format!(
-            "newmtl {}\nKd {:.6} {:.6} {:.6}\nmap_Kd {texture}\n\n",
-            colour_name(*c),
-            c[0] as f64 / 255.0,
-            c[1] as f64 / 255.0,
-            c[2] as f64 / 255.0
-        ));
+            "newmtl {}\nKd 1.000000 1.000000 1.000000\nmap_Kd {texture}\n\n", colour_name(*c)));
     }
     // vt per (vertex, uv text), in order of first use
     let mut vt_lines: Vec<String> = Vec::new();
@@ -159,6 +172,9 @@ pub fn write_obj_textured(
             let mut line = String::from("f");
             for &v in &f.v {
                 let q = uv(m.verts[v as usize], n);
+                if !q[0].is_finite() || !q[1].is_finite() {
+                    return Err(format!("{stem}.obj: a texture coordinate is not finite"));
+                }
                 let text = format!("vt {:.6} {:.6}", q[0], q[1]);
                 let next = vt_lines.len() + 1;
                 let k = *vt_of.entry((v, text.clone())).or_insert_with(|| {
@@ -292,7 +308,7 @@ pub mod tests {
         let mtl = std::fs::read_to_string(dir.join("007.mtl")).unwrap();
         assert_eq!(
             mtl,
-            "# voximesh: texture nearest\nnewmtl c_1e28fa\nKd 0.117647 0.156863 0.980392\nmap_Kd 007.png\n\nnewmtl c_c80a14\nKd 0.784314 0.039216 0.078431\nmap_Kd 007.png\n\n"
+            "# voximesh: texture nearest\nnewmtl c_1e28fa\nKd 1.000000 1.000000 1.000000\nmap_Kd 007.png\n\nnewmtl c_c80a14\nKd 1.000000 1.000000 1.000000\nmap_Kd 007.png\n\n"
         );
         assert!(obj.starts_with("# hi\n# tex\nmtllib 007.mtl\no item_007\n"));
         // without vt and comments it is the flat OBJ: same usemtl c_RRGGBB groups, same faces, same order
@@ -329,6 +345,24 @@ pub mod tests {
                 assert_eq!(vt[b - 1], format!("vt {:.6} {:.6}", q[0], q[1]));
             }
         }
+    }
+
+    #[test]
+    fn refuses_what_a_reader_cannot_take() {
+        let dir = tmp("obj_refuse");
+        let uv = |p: [f64; 3], _: [f64; 3]| [p[0], p[2]];
+        let both = |m: &Mesh| (write_obj(&dir, "9", m, true, &[]).unwrap_err(), write_obj_textured(&dir, "9", m, false, &[], uv, "9.png").unwrap_err());
+        let mut m = plate_mesh();
+        let n = m.verts.len();
+        m.faces[2].v[1] = n as u32;
+        let want = format!("9.obj: face 2 uses vertex {n} of {n}");
+        assert_eq!(both(&m), (want.clone(), want));
+        let mut m = plate_mesh();
+        m.verts[1][2] = f64::INFINITY;
+        assert_eq!(both(&m).0, "9.obj: vertex 1 is not finite");
+        let nan = |_: [f64; 3], _: [f64; 3]| [0.0, f64::NAN];
+        assert_eq!(write_obj_textured(&dir, "9", &plate_mesh(), true, &[], nan, "9.png").unwrap_err(), "9.obj: a texture coordinate is not finite");
+        assert!(!dir.join("9.obj").exists() && !dir.join("9.mtl").exists());
     }
 
     #[test]
