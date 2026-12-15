@@ -648,9 +648,10 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         r.reason = fails.join("; ");
         return r;
     }
+    // uwr counts triangles; Blender counts the polygons written (after the quad merge), as the slab rows do
     let (n, what) = match target {
         Target::Uwr => (c.reached, "triangles"),
-        Target::Blender => (c.reached, "faces"),
+        Target::Blender => (r.faces, "faces"),
     };
     if n > limit {
         r.status = "over-budget".into();

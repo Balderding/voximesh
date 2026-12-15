@@ -722,6 +722,22 @@ fn converted_over_budget_row() {
 }
 
 #[test]
+fn blender_budget_counts_the_faces_written() {
+    let d = plank_dir("conv_blender_budget");
+    let out = d.join("out");
+    // the plank comes out as 6 quads (10 triangles before the quad merge)
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--target", "blender", "--budget", "6"]);
+    let r = &rows(&out)[0];
+    assert_eq!((json_field(r, "faces").as_str(), json_field(r, "status").as_str()), ("6", "ok"), "{r}");
+    assert_eq!(code, 0);
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out), "--target", "blender", "--budget", "5"]);
+    let r = &rows(&out)[0];
+    assert_eq!(code, 2);
+    assert_eq!(json_field(r, "status"), "over-budget", "{r}");
+    assert_eq!(json_field(r, "reason"), "6 faces > 5", "{r}");
+}
+
+#[test]
 fn blender_converted_row() {
     let d = plank_dir("conv_blender");
     let out = d.join("out");
