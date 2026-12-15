@@ -1,5 +1,7 @@
 //! A small std-only JSON reader (RFC 8259). Objects keep key order; a duplicate key is an error.
 
+use std::collections::BTreeSet;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
@@ -83,6 +85,8 @@ impl<'a> P<'a> {
             Some(b'{') => {
                 self.i += 1;
                 let mut v: Vec<(String, Json)> = Vec::new();
+                // the keys again, sorted, once an object has too many to compare one by one
+                let mut seen: Option<BTreeSet<String>> = None;
                 self.ws();
                 if self.peek() == Some(b'}') {
                     self.i += 1;
@@ -95,7 +99,14 @@ impl<'a> P<'a> {
                     }
                     let at = self.i;
                     let k = self.string()?;
-                    if v.iter().any(|(e, _)| *e == k) {
+                    if seen.is_none() && v.len() >= 32 {
+                        seen = Some(v.iter().map(|(e, _)| e.clone()).collect());
+                    }
+                    let duplicate = match &mut seen {
+                        Some(set) => !set.insert(k.clone()),
+                        None => v.iter().any(|(e, _)| *e == k),
+                    };
+                    if duplicate {
                         return self.err(at, &format!("duplicate key {k}"));
                     }
                     self.ws();
@@ -260,5 +271,77 @@ mod tests {
         assert!(parse("[1] x").unwrap_err().contains("trailing"));
         assert!(parse("\"\\ud83d\\ude00\"").is_ok());
         assert!(parse("01").is_err());
+    }
+
+    #[test]
+    fn json_hostile_input_is_an_error_not_a_panic() {
+        // deep nesting ends with an error instead of a stack overflow
+        for open in ["[", "{\"a\":"] {
+            let e = parse(&open.repeat(200_000)).unwrap_err();
+            assert!(e.contains("nested too deeply"), "{e}");
+        }
+        assert!(parse(&format!("{}1{}", "[".repeat(100), "]".repeat(100))).is_ok());
+        // every way a string can stop early
+        for (text, what) in [
+            ("\"abc", "unterminated string"),
+            ("\"abc\\", "invalid escape"),
+            ("\"\\x\"", "invalid escape"),
+            ("\"\\u12", "invalid \\u escape"),
+            ("\"\\u12g4\"", "invalid \\u escape"),
+            ("\"\\ud83d", "lone surrogate"),
+            ("\"\\ud83d\\u", "invalid \\u escape"),
+            ("\"\\ud83d\\u0041\"", "invalid surrogate pair"),
+            ("\"\\ude00\"", "lone surrogate"),
+            ("\"a\tb\"", "control character"),
+            ("", "unexpected end of input"),
+            ("[", "unexpected end of input"),
+            ("{\"a\"", "expected :"),
+            ("{\"a\":1", "expected , or }"),
+            ("{1:2}", "expected a string key"),
+            ("nul", "invalid literal"),
+            ("-", "invalid number"),
+            ("1.", "invalid number"),
+            ("1e", "invalid number"),
+            ("1e999", "invalid number"),
+            ("+1", "unexpected character"),
+            ("\u{feff}1", "unexpected character"),
+        ] {
+            let e = parse(text).expect_err(text);
+            assert!(e.contains(what), "{text:?}: {e}");
+        }
+        // a document cut at any character, and with any character replaced, never panics
+        let doc = "{\"parts\": [{\"shape\": \"blade\", \"n\": -1.5e2, \"ok\": [true, false, null]}], \"s\": \"q\\\"\\u00e9\\ud83d\\ude00 \u{e9}\u{1f600}\"}";
+        assert!(parse(doc).is_ok());
+        let chars: Vec<char> = doc.chars().collect();
+        for cut in 0..chars.len() {
+            let t: String = chars[..cut].iter().collect();
+            assert!(parse(&t).is_err(), "cut at {cut}");
+            for put in ['"', '\\', '{', '[', ']', '}', ',', ':', 'u', '0', '-', 'e', '.', '\u{0}', '\u{1f600}'] {
+                let mut c = chars.clone();
+                c[cut] = put;
+                let _ = parse(&c.iter().collect::<String>());
+            }
+        }
+        // errors give the line and the column in characters, not bytes
+        assert_eq!(parse("[\n  \"\u{e9}\u{e9}\", x]").unwrap_err(), "line 2 col 9: unexpected character");
+    }
+
+    #[test]
+    fn json_many_keys_stay_fast() {
+        // 200 000 distinct keys: the duplicate check must not compare every pair
+        let mut t = String::from("{");
+        for i in 0..200_000 {
+            t.push_str(&format!("\"k{i}\":{i},"));
+        }
+        let t0 = std::time::Instant::now();
+        let Json::Obj(o) = parse(&format!("{t}\"last\":0}}")).unwrap() else { panic!("object") };
+        assert_eq!(o.len(), 200_001);
+        assert_eq!(o[199_999], ("k199999".to_string(), Json::Num(199_999.0)));
+        assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+        // and a duplicate is still found, wherever it is
+        let e = parse(&format!("{t}\"k7\":0}}")).unwrap_err();
+        assert!(e.contains("duplicate key k7"), "{e}");
+        let e = parse(&format!("{t}\"k150000\":0}}")).unwrap_err();
+        assert!(e.contains("duplicate key k150000"), "{e}");
     }
 }
