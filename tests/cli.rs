@@ -1337,3 +1337,75 @@ fn help_names_every_option_and_the_exit_codes() {
     // every line fits a console
     assert!(out.lines().skip(3).all(|l| l.len() <= 110), "{out}");
 }
+
+// ---- batch robustness ----
+
+#[test]
+fn list_file_from_windows_tools() {
+    let d = plank_dir("list_bom");
+    let out = d.join("out");
+    // UTF-8 with a byte order mark, a quoted path (Explorer's "Copy as path") and CRLF
+    let list = d.join("list.txt");
+    std::fs::write(&list, format!("\u{feff}\"{}\"\r\n", s(&d.join("002-plank.png")))).unwrap();
+    let (code, e) = run(&["--batch", &s(&list), "-o", &s(&out)]);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(json_field(&rows(&out)[0], "status"), "ok");
+    // UTF-16 (PowerShell 5's `>`): said plainly, as a usage error
+    let mut b = vec![0xff, 0xfe];
+    for u in "002-plank.png\r\n".encode_utf16() {
+        b.extend(u.to_le_bytes());
+    }
+    std::fs::write(&list, b).unwrap();
+    let (code, e) = run(&["--batch", &s(&list), "-o", &s(&out)]);
+    assert_eq!(code, 1);
+    assert!(e.contains("list.txt is UTF-16: save the list as UTF-8"), "{e}");
+    // a picture given as the list
+    let (code, e) = run(&["--batch", &s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    assert_eq!(code, 1);
+    assert!(e.contains("002-plank.png is not a text list (one path per line): for one input leave out --batch"), "{e}");
+}
+
+#[test]
+fn failed_write_leaves_no_partial_files() {
+    let d = tmp("partial");
+    std::fs::write(d.join("002-plank.png"), plank_png()).unwrap();
+    std::fs::write(
+        d.join("002-plank.recipe.json"),
+        r#"{"voximesh_recipe":1,"texture":true,"parts":[{"name":"p","rest":true,"recipe":"slab","thickness":2}]}"#,
+    )
+    .unwrap();
+    let out = d.join("out");
+    // the texture cannot be written: a folder has its name
+    std::fs::create_dir_all(out.join("002.png")).unwrap();
+    let (code, _) = run(&[&s(&d.join("002-plank.png")), "-o", &s(&out)]);
+    assert_eq!(code, 2);
+    let r = &rows(&out)[0];
+    assert_eq!(json_field(r, "status"), "error", "{r}");
+    assert!(r.contains("write failed") && r.contains("\"outputs\": []"), "{r}");
+    assert!(!out.join("002.obj").exists() && !out.join("002.mtl").exists(), "an error row left its OBJ behind");
+    assert!(out.join("002.png").is_dir());
+}
+
+#[test]
+fn recipe_under_another_name_is_a_warning() {
+    let d = tmp("near_recipe");
+    let (inp, rec) = (d.join("in"), d.join("recipes"));
+    std::fs::create_dir_all(&inp).unwrap();
+    std::fs::create_dir_all(&rec).unwrap();
+    std::fs::write(inp.join("002-plank.png"), plank_png()).unwrap();
+    std::fs::write(inp.join("003-plate.png"), plate_png()).unwrap();
+    std::fs::write(rec.join("002-planks.recipe.json"), RECIPE).unwrap();
+    let out = d.join("out");
+    let (code, _) = run(&["--batch", &s(&inp), "--recipes", &s(&rec), "-o", &s(&out)]);
+    assert_eq!(code, 0);
+    let r = rows(&out);
+    assert_eq!(json_field(&r[0], "stage"), "slab (unconverted)", "{}", r[0]);
+    assert!(
+        r[0].contains("\"warnings\": [\"no recipe used: 002-planks.recipe.json has item number 002 but is not named 002-plank.recipe.json\"]"),
+        "{}",
+        r[0]
+    );
+    assert!(r[1].contains("\"warnings\": []"), "{}", r[1]);
+    let txt = std::fs::read_to_string(out.join("report.txt")).unwrap();
+    assert!(txt.contains("  warning: no recipe used: 002-planks.recipe.json"), "{txt}");
+}

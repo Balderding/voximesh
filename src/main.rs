@@ -263,9 +263,9 @@ fn main() {
             (v, job::resolve_jobs(jobs, avail))
         }
     };
-    // a panic inside a model becomes an `error` row; keep the console quiet
+    // a panic inside a model becomes an `error` row that says where; keep the console quiet
     let old_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    std::panic::set_hook(Box::new(|info| job::note_panic(info.location().map(|l| format!("{}:{}", l.file(), l.line())))));
     let results = job::run_batch(&inputs, &out, target, &budget, njobs, &cfg);
     std::panic::set_hook(old_hook);
     if let Err(e) = job::write_reports(&out, &results, njobs) {

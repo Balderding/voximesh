@@ -219,22 +219,57 @@ fn out_stem(p: &Path, target: Target) -> Result<String, String> {
     }
 }
 
+thread_local! {
+    /// Where the last panic of this thread happened (`file:line`), noted by the panic hook.
+    static PANIC_AT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// For the panic hook: remembers where this thread panicked, so the `error` row can say it.
+pub fn note_panic(at: Option<String>) {
+    PANIC_AT.with(|p| *p.borrow_mut() = at.map(|s| s.replace('\\', "/")));
+}
+
 fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
+    let at = PANIC_AT.with(|p| p.borrow_mut().take()).map(|a| format!(" at {a}")).unwrap_or_default();
     if let Some(s) = p.downcast_ref::<&str>() {
-        format!("panic: {s}")
+        format!("panic{at}: {s}")
     } else if let Some(s) = p.downcast_ref::<String>() {
-        format!("panic: {s}")
+        format!("panic{at}: {s}")
     } else {
-        "panic".to_string()
+        format!("panic{at}")
     }
 }
 
 /// Never panics: a panic becomes an `error` row.
 pub fn run_one(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg) -> JobResult {
-    match catch_unwind(AssertUnwindSafe(|| work(input, out_dir, target, budget, cfg))) {
+    guarded(input, || work(input, out_dir, target, budget, cfg))
+}
+
+fn guarded(input: &Path, f: impl FnOnce() -> JobResult) -> JobResult {
+    note_panic(None);
+    match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
         Err(p) => JobResult::new(input, "error", &panic_text(p)),
     }
+}
+
+/// A recipe file with the input's item number under another name (in the folder recipes are looked for in),
+/// as a warning for a row that found no recipe: a renamed or misspelt file would otherwise silently give a slab.
+fn near_recipe(input: &Path, cfg: &Cfg) -> Option<String> {
+    let id = item_number(input).ok()?;
+    let dir = match &cfg.recipes_dir {
+        Some(d) => d.clone(),
+        None => input.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+    };
+    let dir = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|n| n.to_lowercase().ends_with(".recipe.json") && item_number(Path::new(n)).ok().as_deref() == Some(id.as_str()))
+        .collect();
+    names.sort();
+    let n = names.first()?;
+    Some(format!("no recipe used: {n} has item number {id} but is not named {}.recipe.json", stem_of(input)))
 }
 
 fn is_vox(p: &Path) -> bool {
@@ -253,6 +288,7 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg
     if let Some(rp) = find_recipe(input, cfg) {
         return work_converted(input, &rp, out_dir, target, budget, cfg, r);
     }
+    let near = near_recipe(input, cfg);
     let g = if is_vox(input) {
         let model = match vox::read(input) {
             Ok(m) => m,
@@ -262,8 +298,10 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg
             }
         };
         r.warnings = model.warnings.clone();
+        r.warnings.extend(near);
         Grid::from_model(&model)
     } else {
+        r.warnings.extend(near);
         match Sprite::read(input).and_then(|s| flat_grid(&s)) {
             Ok(g) => g,
             Err(e) => {
@@ -336,6 +374,8 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg
     match written {
         Ok(o) => r.outputs = o,
         Err(e) => {
+            // an error row leaves no half-written model behind
+            let _ = clear_outputs(out_dir, &stem, target, input, false);
             r.status = "error".into();
             r.stage.clear();
             r.reason = format!("write failed: {e}");
@@ -583,6 +623,8 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         Some(t) => std::fs::write(out_dir.join(&png_name), png_encode_rgb(t.w, t.h, &t.px)).map_err(|e| format!("{png_name}: {e}")),
     });
     if let Err(e) = written {
+        // an error row leaves no half-written model behind
+        let _ = clear_outputs(out_dir, &stem, target, input, texture.is_some());
         fail_stage(&mut r, format!("write failed: {e}"));
         return r;
     }
@@ -594,6 +636,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         let name = stage0_vox_name(&stem);
         let w = stage0::to_vox(&so, &sprite).and_then(|v| vox::write(&out_dir.join(&name), &v));
         if let Err(e) = w {
+            let _ = clear_outputs(out_dir, &stem, target, input, texture.is_some());
             fail_stage(&mut r, format!("write failed: {e}"));
             return r;
         }
@@ -645,22 +688,32 @@ pub fn run_batch(inputs: &[PathBuf], out_dir: &Path, target: Target, budget: &Bu
     let next = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<JobResult>>> = Mutex::new(vec![None; inputs.len()]);
     let workers = jobs.clamp(1, MAX_JOBS).min(inputs.len().max(1));
+    let worker = || loop {
+        let i = next.fetch_add(1, Ordering::SeqCst);
+        if i >= inputs.len() {
+            break;
+        }
+        let r = match &dup[i] {
+            Some(d) => JobResult::new(&inputs[i], "error", d),
+            None => run_one(&inputs[i], out_dir, target, budget, cfg),
+        };
+        // a poisoned lock still holds every finished row
+        slots.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
+    };
     std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                if i >= inputs.len() {
-                    break;
-                }
-                let r = match &dup[i] {
-                    Some(d) => JobResult::new(&inputs[i], "error", d),
-                    None => run_one(&inputs[i], out_dir, target, budget, cfg),
-                };
-                slots.lock().unwrap()[i] = Some(r);
-            });
+        // a thread the system refuses is not fatal: the others (at worst this one) take its rows
+        let started = (0..workers).filter(|_| std::thread::Builder::new().spawn_scoped(s, worker).is_ok()).count();
+        if started == 0 {
+            worker();
         }
     });
-    slots.into_inner().unwrap().into_iter().map(|r| r.unwrap()).collect()
+    let slots = slots.into_inner().unwrap_or_else(|e| e.into_inner());
+    // every index is claimed by a worker; a row is missing only if its thread died outside `run_one`
+    slots
+        .into_iter()
+        .zip(inputs)
+        .map(|(r, p)| r.unwrap_or_else(|| JobResult::new(p, "error", "the worker thread died before the row finished")))
+        .collect()
 }
 
 fn json_str(s: &str) -> String {
@@ -771,10 +824,18 @@ pub fn collect_inputs(src: &Path) -> Result<Vec<PathBuf>, String> {
         v.sort_by_key(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()));
         Ok(v)
     } else {
-        let t = std::fs::read_to_string(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        let bytes = std::fs::read(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+            return Err(format!("{} is UTF-16: save the list as UTF-8", src.display()));
+        }
+        let t = String::from_utf8(bytes)
+            .map_err(|_| format!("{} is not a text list (one path per line): for one input leave out --batch", src.display()))?;
+        // a byte order mark is not part of the first path; neither are the quotes of a pasted path
+        let t = t.strip_prefix('\u{feff}').unwrap_or(&t);
         Ok(t.lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(l))
             .map(|l| {
                 // relative paths are relative to the list file's folder, not the working directory
                 let p = PathBuf::from(l);
@@ -807,6 +868,26 @@ mod tests {
         assert!(budget_may_fix(&CheckReport { nonmanifold_edges: 1, ..ok.clone() }));
         assert!(budget_may_fix(&CheckReport { triangles: MAX_TRIANGLES + 1, ..ok.clone() }));
         assert!(!budget_may_fix(&CheckReport { triangles: MAX_TRIANGLES, ..ok }));
+    }
+
+    #[test]
+    fn a_panic_becomes_an_error_row_with_its_place() {
+        let r = guarded(Path::new("a/003-x.png"), || {
+            note_panic(Some("src\\dc.rs:12".into()));
+            std::panic::resume_unwind(Box::new("boom".to_string()))
+        });
+        assert_eq!((r.status.as_str(), r.reason.as_str()), ("error", "panic at src/dc.rs:12: boom"));
+        // the place does not leak into the next row
+        let r = guarded(Path::new("a/004-x.png"), || std::panic::resume_unwind(Box::new("again")));
+        assert_eq!(r.reason, "panic: again");
+    }
+
+    #[test]
+    fn list_lines_lose_mark_and_quotes() {
+        let d = crate::testutil::tmp("job_list_bom");
+        std::fs::write(d.join("list.txt"), "\u{feff}\"sub dir/a.vox\"\r\n  b.png  \r\n").unwrap();
+        let v = collect_inputs(&d.join("list.txt")).unwrap();
+        assert_eq!(v, vec![d.join("sub dir/a.vox"), d.join("b.png")]);
     }
 
     #[test]
