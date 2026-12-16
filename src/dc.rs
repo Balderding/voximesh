@@ -786,72 +786,113 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
     // normals
     let mut normals: Vec<[f64; 3]> = Vec::with_capacity(crossings.len());
     crate::perf!("dc-normals", {
-    let mut stamp = vec![usize::MAX; crossings.len()];
-    let mut reached: Vec<usize> = Vec::new();
-    for f in 0..crossings.len() {
-        // breadth first; reached[frontier..] is the last ring found
-        reached.clear();
-        reached.push(f);
-        stamp[f] = f;
-        let mut frontier = 0;
-        // mixed tracks, during the flood, whether any reached crossing has a different dir: the
-        // same answer as the old post-flood scan of reached, without rescanning it afterwards
-        let dir_f = crossings[f].dir;
-        let mut mixed = false;
-        for _ in 0..sp.normal_radius {
-            let end = reached.len();
-            for i in frontier..end {
-                let x = reached[i];
-                for y in adj(x) {
-                    if stamp[y] != f && !crease(x, y) {
-                        stamp[y] = f;
-                        if crossings[y].dir != dir_f {
-                            mixed = true;
+        // One flood per crossing; each flood writes only its own slot and reads shared state, so
+        // the crossings split across worker threads and the normals are identical for any thread
+        // count. A flood can reach crossings outside the chunk it started from, so every worker
+        // keeps a full-size stamp buffer (marked with the global crossing index); the reached
+        // list is private to the worker. Workers are spawned only when there is enough flood to
+        // amortise the spawn; note the dc-eig timer sums across workers, so it over-counts here.
+        let body = |lo: usize, hi: usize, stamp: &mut Vec<usize>, reached: &mut Vec<usize>| -> Vec<[f64; 3]> {
+            let mut out = vec![[0.0; 3]; hi - lo];
+            for f in lo..hi {
+                // breadth first; reached[frontier..] is the last ring found
+                reached.clear();
+                reached.push(f);
+                stamp[f] = f;
+                let mut frontier = 0;
+                // mixed tracks, during the flood, whether any reached crossing has a different dir: the
+                // same answer as the old post-flood scan of reached, without rescanning it afterwards
+                let dir_f = crossings[f].dir;
+                let mut mixed = false;
+                for _ in 0..sp.normal_radius {
+                    let end = reached.len();
+                    for i in frontier..end {
+                        let x = reached[i];
+                        for y in adj(x) {
+                            if stamp[y] != f && !crease(x, y) {
+                                stamp[y] = f;
+                                if crossings[y].dir != dir_f {
+                                    mixed = true;
+                                }
+                                reached.push(y);
+                            }
                         }
-                        reached.push(y);
+                    }
+                    if reached.len() == end {
+                        break;
+                    }
+                    frontier = end;
+                }
+                let n0 = crossings[f].n0();
+                if !mixed {
+                    out[f - lo] = n0;
+                    continue;
+                }
+                crate::perf!("dc-eig", {
+                let cnt = reached.len() as f64;
+                let mut mean = [0.0; 3];
+                for &g in reached.iter() {
+                    let p = crossings[g].p();
+                    for k in 0..3 {
+                        mean[k] += p[k] / cnt;
                     }
                 }
-            }
-            if reached.len() == end {
-                break;
-            }
-            frontier = end;
-        }
-        let n0 = crossings[f].n0();
-        if !mixed {
-            normals.push(n0);
-            continue;
-        }
-        crate::perf!("dc-eig", {
-        let cnt = reached.len() as f64;
-        let mut mean = [0.0; 3];
-        for &g in &reached {
-            let p = crossings[g].p();
-            for k in 0..3 {
-                mean[k] += p[k] / cnt;
-            }
-        }
-        let mut cov = [[0.0; 3]; 3];
-        for &g in &reached {
-            let p = sub(crossings[g].p(), mean);
-            // symmetric outer product: six multiplies instead of nine, the same value
-            // accumulated in the same order per cell, so the bits are unchanged
-            for r in 0..3 {
-                cov[r][r] += p[r] * p[r];
-                for c in (r + 1)..3 {
-                    let x = p[r] * p[c];
-                    cov[r][c] += x;
-                    cov[c][r] += x;
+                let mut cov = [[0.0; 3]; 3];
+                for &g in reached.iter() {
+                    let p = sub(crossings[g].p(), mean);
+                    // symmetric outer product: six multiplies instead of nine, the same value
+                    // accumulated in the same order per cell, so the bits are unchanged
+                    for r in 0..3 {
+                        cov[r][r] += p[r] * p[r];
+                        for c in (r + 1)..3 {
+                            let x = p[r] * p[c];
+                            cov[r][c] += x;
+                            cov[c][r] += x;
+                        }
+                    }
                 }
+                let mut n = smallest_eigvec(cov);
+                if dot(n, n0) < 0.0 {
+                    n = [-n[0], -n[1], -n[2]];
+                }
+                out[f - lo] = if dot(n, n0) < 0.3 { n0 } else { n };
+                });
             }
+            out
+        };
+        let n_cross = crossings.len();
+        let workers = if n_cross >= 1024 { 3 } else { 1 };
+        if workers == 1 {
+            let mut stamp = vec![usize::MAX; n_cross];
+            let mut reached: Vec<usize> = Vec::new();
+            normals = body(0, n_cross, &mut stamp, &mut reached);
+        } else {
+            let chunk = (n_cross + workers - 1) / workers;
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for t in 1..workers {
+                    let (lo, hi) = (t * chunk, ((t + 1) * chunk).min(n_cross));
+                    let b = &body;
+                    handles.push(s.spawn(move || {
+                        let mut stamp = vec![usize::MAX; n_cross];
+                        let mut reached: Vec<usize> = Vec::new();
+                        b(lo, hi, &mut stamp, &mut reached)
+                    }));
+                }
+                let mut stamp = vec![usize::MAX; n_cross];
+                let mut reached: Vec<usize> = Vec::new();
+                let first = body(0, chunk.min(n_cross), &mut stamp, &mut reached);
+                let mut parts = vec![first];
+                for h in handles {
+                    parts.push(h.join().expect("dc normals worker panicked"));
+                }
+                let mut all = Vec::with_capacity(n_cross);
+                for p in parts {
+                    all.extend_from_slice(&p);
+                }
+                normals = all;
+            });
         }
-        let mut n = smallest_eigvec(cov);
-        if dot(n, n0) < 0.0 {
-            n = [-n[0], -n[1], -n[2]];
-        }
-        normals.push(if dot(n, n0) < 0.3 { n0 } else { n });
-        });
-    }
     });
 
     // vertices
