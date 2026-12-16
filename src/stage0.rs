@@ -461,7 +461,12 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
         });
         // colour evenness of the three drawn faces, and how well the six-sided fit covers the part
         let mut sum = [([0.0f64; 3], [0.0f64; 3], 0usize); 3];
+        // colour agreement: histogram of the colours inside each face's sector parallelogram
+        let mut hist: [std::collections::HashMap<[u8; 3], usize>; 3] = Default::default();
         let (mut both, mut either) = (0usize, 0usize);
+        let mut sect_px = 0usize;
+        let mut sect_bg = 0usize;
+        let mut sect_n = [0usize; 3];
         for py in 0..h {
             for px in 0..w {
                 let i = px + py * w;
@@ -469,6 +474,10 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
                 let in_fit = sj <= 1.0 && sk <= 1.0;
                 both += (in_fit && mask[i]) as usize;
                 either += (in_fit || mask[i]) as usize;
+                let in_sect = sj >= 0.0 && sj <= 1.0 && sk >= 0.0 && sk <= 1.0;
+                if in_sect && !mask[i] {
+                    sect_bg += 1;
+                }
                 if mask[i] && !skip[i] {
                     let e = &mut sum[a];
                     for k in 0..3 {
@@ -477,6 +486,11 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
                         e.1[k] += x * x;
                     }
                     e.2 += 1;
+                    if in_sect {
+                        sect_px += 1;
+                        sect_n[a] += 1;
+                        *hist[a].entry([s.px[i][0], s.px[i][1], s.px[i][2]]).or_insert(0) += 1;
+                    }
                 }
             }
         }
@@ -488,11 +502,24 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
         }
         let score: f64 = sum.iter().filter(|e| e.2 > 0).map(|e| (0..3).map(|k| e.1[k] - e.0[k] * e.0[k] / e.2 as f64).sum::<f64>()).sum();
         if dbg {
+            // colour-agreement diagnostics: share of each face's sector pixels that share its
+            // dominant colour. The right corner/pose lands every face sector on one drawn colour;
+            // measured on the harness worst cases this signal TIES or misfires (thin faces make
+            // sector boundaries cut pixels), so it is diagnostic only — see NOTES.md task A.
+            let mode_n: [usize; 3] = [0, 1, 2].map(|a| hist[a].values().max().copied().unwrap_or(0));
+            let pur = if sect_px > 0 { mode_n.iter().sum::<usize>() as f64 / sect_px as f64 } else { 0.0 };
+            let modes: Vec<[u8; 3]> = hist
+                .iter()
+                .map(|hh| hh.iter().max_by_key(|(_, c)| *c).map(|(c, _)| *c).unwrap_or([0, 0, 0]))
+                .collect();
+            let fpur = [0, 1, 2].map(|a| if sect_n[a] > 0 { mode_n[a] as f64 / sect_n[a] as f64 } else { 0.0 });
+            let drawn_px: usize = sum.iter().map(|e| e.2).sum();
             eprintln!(
-                "[VXDBG] crate {name}: cand near=({:.2},{:.2}) len=({:.2},{:.2},{:.2}) z=({:.2},{:.2},{:.2}) cov={both}/{either} var={score:.0}",
+                "[VXDBG] crate {name}: cand near=({:.2},{:.2}) len=({:.2},{:.2},{:.2}) z=({:.2},{:.2},{:.2}) cov={both}/{either} var={score:.0} wpur={pur:.3} fpur={fpur:.2?} modes={:?} sect={sect_px}/{drawn_px} bg={sect_bg}",
                 near.0, near.1,
                 len(d[0]), len(d[1]), len(d[2]),
-                z[0], z[1], z[2]
+                z[0], z[1], z[2],
+                modes
             );
         }
         if best.as_ref().is_none_or(|b| score < b.0) {
@@ -1937,9 +1964,13 @@ mod tests {
             }
             panic!("no case with dims {want:?} at {size} px");
         };
-        let cases: [(usize, u64, [i64; 3]); 2] = [
+        let cases: [(usize, u64, [i64; 3]); 6] = [
             (64, 0xC0FF_EE00_0000_0064, [8, 37, 10]),
             (128, 0xC0FF_EE00_0000_0128, [43, 8, 54]),
+            (64, 0xC0FF_EE00_0000_0064, [18, 63, 13]),
+            (128, 0xC0FF_EE00_0000_0128, [57, 36, 12]),
+            (32, 0xC0FF_EE00_0000_0032, [21, 13, 22]),
+            (64, 0xC0FF_EE00_0000_0064, [54, 9, 22]),
         ];
         for (size, seed, want) in cases {
             let (dims, yaw, pitch, near) = find(size, seed, want);
