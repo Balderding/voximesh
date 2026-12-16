@@ -28,7 +28,7 @@ use job::Budget;
 use out_obj::Target;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels] [--texture] [--texture-square N]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels] [--texture] [--texture-square N]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] [--merge N]";
+const USAGE: &str = "usage: voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels] [--texture] [--texture-square N] [--crate-texture]\n       voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels] [--texture] [--texture-square N] [--crate-texture]\n       voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] [--merge N]";
 
 /// `--help`: the usage lines, then what each option means.
 const HELP: &str = "
@@ -50,8 +50,11 @@ part by part; without one a flat input becomes a slab. The meshes, report.json a
                         the folder in the variable VOXIMESH_GATE_PICS, else the original sprite
   --voxels              recipe rows also write <name>.stage0.vox (the voxel solid before meshing)
   --texture             recipe rows also write <name>.png (the sprite's pixels) and an OBJ with UVs
-  --texture-square N    like --texture, but the texture is a square of N x N pixels (N a power of two,
-                        16 to 4096): the sprite's atlas is scaled by a whole factor and placed in it
+  --texture-square N    the texture is a square N x N picture (power of two, 16 to 4096): the atlas
+                        enlarged by the largest whole factor that fits; implies --texture
+  --crate-texture       turns --texture on and textures each face of a crate part from the sprite
+                        region drawn for it (its sector of the drawn hexagon); the hidden faces reuse
+                        their visible face's sector, mirrored
   --regions <input>     print the region map of a sprite (the ids a recipe names) and stop
   --outline drop|keep   with --regions: black outline pixels are left out (drop, default) or are regions
   --outline-dark N      with --regions: outline pixels may be as bright as N, 0 to 255 (default 0)
@@ -64,8 +67,9 @@ row status: ok, over-budget, gate-fail, needs-approach-a, empty, error (report.t
 gate-fail and over-budget rows still write their files)";
 
 /// Every option the parser knows (a value that is one of these is a forgotten value).
-const OPTIONS: [&str; 18] = [
-    "-o", "--batch", "--recipe", "--recipes", "--target", "--budget", "--jobs", "--gate-pics", "--voxels", "--texture", "--regions",
+const OPTIONS: [&str; 20] = [
+    "-o", "--batch", "--recipe", "--recipes", "--target", "--budget", "--jobs", "--gate-pics", "--voxels", "--texture",
+    "--texture-square", "--crate-texture", "--regions",
     "--outline", "--outline-dark", "--merge", "--help", "-h", "--version", "-V",
 ];
 
@@ -145,6 +149,7 @@ fn main() {
             }
             "--voxels" => cfg.voxels = true,
             "--texture" => cfg.texture = true,
+            "--crate-texture" => cfg.crate_texture = true,
             "--texture-square" => {
                 cfg.texture_square = Some(match val("--texture-square").parse::<usize>() {
                     Ok(n) if n.is_power_of_two() && (16..=4096).contains(&n) => n,

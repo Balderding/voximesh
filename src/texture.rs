@@ -3,6 +3,7 @@
 //! the sprite camera can streak edge pixels down the sides without streaking the black outline.
 
 use crate::sprite::{outline_mask_dark, Sprite};
+use crate::stage0::{Crate, Solid};
 
 pub struct Texture {
     pub w: usize,
@@ -227,6 +228,148 @@ pub fn planar_uv(p: [f64; 3], w: f64, h: f64) -> [f64; 2] {
     [(p[0] / w).clamp(0.0, 1.0), (p[2] / h).clamp(0.0, 1.0)]
 }
 
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// A crate's six faces as a texture source (`--crate-texture`, recipe `"crate_texture": true`):
+/// each face takes its texture from the sprite region drawn for it -- the sector of the drawn
+/// hexagon that face covers, per-pixel shading included -- instead of the planar projection from
+/// the sprite camera, so a textured crate shows its own drawing on all six faces.
+///
+/// One frame is built per crate in voxel units (the space `convert` works in, after the
+/// `stand_up` turn when it was applied): the crate's drawn near corner and its three drawn edges
+/// are mapped through the same chain the mesh went through (`add_crate`'s to_vox, then the turn),
+/// giving a written near corner and written edges. A corner's face pair is the edge its normal is
+/// most parallel to (a cuboid face's normal is exactly +- its edge), and the corner's edge
+/// coordinates are its projections on the written edges -- the drawn edges are mutually
+/// orthogonal, so each projection is that one coordinate. The drawn pixel of a corner is then the
+/// drawn near corner's pixel plus those coordinates times the drawn edges, the same basis
+/// `stage0`'s `crate_sector` splits the hexagon with.
+///
+/// The three hidden faces (far side of a pair, edge coordinate near 1) reuse their visible face's
+/// drawn sector with the lower of the pair's two other edge coordinates mirrored (1 - s[j]): seen
+/// from outside, a pair's two faces are mirror images of each other, so mirroring makes the
+/// drawing read the same way from either side. Which of the two edges is mirrored is arbitrary
+/// but deterministic. Crate faces always take the atlas's front (left) half (`is_side` is not
+/// consulted): a face sampling its own compact sector has no streaking, and the drawn edge
+/// definition is kept.
+pub struct CrateUV {
+    /// One entry per crate of the solid, in `Solid::crates` order.
+    crates: Vec<CrateFace>,
+}
+
+struct CrateFace {
+    /// Voxel-space near corner (edge coordinates 0, 0, 0) and the voxel images of the three drawn
+    /// edges, after the `stand_up` turn when one was applied.
+    near: [f64; 3],
+    edge: [[f64; 3]; 3],
+    /// Drawn-space near corner (u, v) and drawn (2D) edges, in sprite pixels from the bottom left.
+    near2: [f64; 2],
+    d2: [[f64; 2]; 3],
+    /// Picture size the drawn coordinates are fractions of (the sprite's w and h).
+    w: f64,
+    h: f64,
+}
+
+impl CrateUV {
+    /// One frame per crate of `so`. `turn` is `convert::stand_up_turn`'s result: the rotation and
+    /// shift the mesh was turned by (None when it was not). Positions handed to `uv` must be in
+    /// the same voxel space, i.e. after the turn when one was applied.
+    pub fn new(so: &Solid, turn: Option<([[f64; 3]; 3], [f64; 3])>) -> CrateUV {
+        // drawn (u, v, t) -> voxel units, as add_crate's to_vox
+        let scale = so.scale as f64;
+        let to_vox = |p: [f64; 3]| [p[0] * scale, p[2] * scale + so.y_mid, p[1] * scale];
+        let turn_pt = |p: [f64; 3]| match &turn {
+            Some((r, shift)) => [0, 1, 2].map(|a| (0..3).map(|c| r[a][c] * p[c]).sum::<f64>() + shift[a]),
+            None => p,
+        };
+        let mut crates = Vec::new();
+        for cr in &so.crates {
+            let near = turn_pt(to_vox(cr.near));
+            let mut edge = [[0.0; 3]; 3];
+            for a in 0..3 {
+                // the voxel image of the drawn edge, turned by the same rotation the mesh was
+                // turned by (the shift cancels in the difference)
+                let p0 = to_vox(cr.near);
+                let p1 = to_vox([cr.near[0] + cr.edge[a][0], cr.near[1] + cr.edge[a][1], cr.near[2] + cr.edge[a][2]]);
+                let v = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                edge[a] = match &turn {
+                    Some((r, _)) => [0, 1, 2].map(|i| dot3([r[i][0], r[i][1], r[i][2]], v)),
+                    None => v,
+                };
+            }
+            crates.push(CrateFace {
+                near,
+                edge,
+                near2: [cr.near[0], cr.near[1]],
+                d2: [
+                    [cr.edge[0][0], cr.edge[0][1]],
+                    [cr.edge[1][0], cr.edge[1][1]],
+                    [cr.edge[2][0], cr.edge[2][1]],
+                ],
+                w: so.w as f64,
+                h: so.h as f64,
+            });
+        }
+        CrateUV { crates }
+    }
+
+    /// The UV (u right, v up, fractions of the picture) of the corner `p` (voxel units, after the
+    /// turn when one was applied) on the face with normal `n` (same space, any length), or None
+    /// when it is not on a face of any crate -- the caller then falls back to its own projection.
+    pub fn uv(&self, p: [f64; 3], n: [f64; 3]) -> Option<[f64; 2]> {
+        let nl = dot3(n, n).sqrt();
+        if nl == 0.0 {
+            return None;
+        }
+        for f in &self.crates {
+            // face pair a: the edge the normal is most parallel to. A cuboid face's normal is
+            // exactly +- its edge, so the largest |cos| decides without ambiguity.
+            let mut a = 0;
+            let mut best = 0.0;
+            for i in 0..3 {
+                let el = dot3(f.edge[i], f.edge[i]).sqrt();
+                if el == 0.0 {
+                    continue;
+                }
+                let c = dot3(n, f.edge[i]) / (el * nl);
+                if c.abs() > best {
+                    best = c.abs();
+                    a = i;
+                }
+            }
+            if best < 0.7 {
+                continue;
+            }
+            // edge coordinates of the corner from the near corner; the edges are mutually
+            // orthogonal, so each projection is that one coordinate
+            let s: [f64; 3] = [0, 1, 2].map(|i| dot3(sub3(p, f.near), f.edge[i]) / dot3(f.edge[i], f.edge[i]));
+            let (j, k) = Crate::others(a);
+            // on a face of the pair: the pair coordinate is 0 (visible) or 1 (hidden), the other
+            // two span the face
+            let hidden = (s[a] - 1.0).abs() < 1e-6;
+            if !(s[a].abs() < 1e-6 || hidden) || !(0.0 - 1e-6..=1.0 + 1e-6).contains(&s[j]) || !(0.0 - 1e-6..=1.0 + 1e-6).contains(&s[k]) {
+                continue;
+            }
+            // the hidden face of the pair mirrors the lower of the two other edges, so the drawn
+            // picture reads the same way from outside either face of the pair
+            let sj = if hidden { 1.0 - s[j] } else { s[j] };
+            let sk = s[k];
+            let uv = [
+                f.near2[0] + sj * f.d2[j][0] + sk * f.d2[k][0],
+                f.near2[1] + sj * f.d2[j][1] + sk * f.d2[k][1],
+            ];
+            return Some([(uv[0] / f.w).clamp(0.0, 1.0), (uv[1] / f.h).clamp(0.0, 1.0)]);
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +572,74 @@ mod tests {
         assert_eq!(planar_uv([64.0, -3.0, 32.0], 64.0, 32.0), [1.0, 1.0]);
         assert_eq!(planar_uv([16.0, 0.0, 8.0], 64.0, 32.0), [0.25, 0.25]);
         assert_eq!(planar_uv([-0.01, 0.0, 32.5], 64.0, 32.0), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn crate_uv_maps_each_face_to_its_drawn_sector() {
+        let (s, _, _) = crate::stage0::test_crate_sprite();
+        let r = crate::recipe::parse_recipe(
+            r#"{"voximesh_recipe":1,"scale":1,"parts":[{"name":"p","rest":true,"recipe":"crate"}]}"#,
+        )
+        .unwrap();
+        let so = crate::stage0::build(&s, &r).unwrap();
+        let cu = CrateUV::new(&so, None);
+        let cr = &so.crates[0];
+        // the mesh-space image of a drawn edge (to_vox: x right, y depth, z up)
+        let ve = |a: usize| [cr.edge[a][0], cr.edge[a][2], cr.edge[a][1]];
+        // a point at edge coordinates s, in the space uv() expects (scale 1)
+        let pt = |s: [f64; 3]| {
+            let p = cr.point(s);
+            [p[0], p[2] + so.y_mid, p[1]]
+        };
+        // the drawn corner a face corner at edge coordinates (sj, sk) on pair a maps to, as
+        // fractions of the picture: the drawn near corner plus those times the drawn edges
+        let expect = |a: usize, sj: f64, sk: f64, mirror: bool| {
+            let (j, k) = Crate::others(a);
+            let sj = if mirror { 1.0 - sj } else { sj };
+            let (u, v) = (
+                cr.near[0] + sj * cr.edge[j][0] + sk * cr.edge[k][0],
+                cr.near[1] + sj * cr.edge[j][1] + sk * cr.edge[k][1],
+            );
+            [(u / so.w as f64).clamp(0.0, 1.0), (v / so.h as f64).clamp(0.0, 1.0)]
+        };
+        let close = |a: Option<[f64; 2]>, b: [f64; 2]| {
+            a.map_or(false, |q| (q[0] - b[0]).abs() < 1e-9 && (q[1] - b[1]).abs() < 1e-9)
+        };
+        // the corner of the face of pair a: coordinate 0 on a (1 when hidden), 0.3 and 0.7 on
+        // the pair's two other edges
+        let corner = |a: usize, hi: bool| {
+            let (j, k) = Crate::others(a);
+            let mut s = [0.0; 3];
+            s[a] = if hi { 1.0 } else { 0.0 };
+            s[j] = 0.3;
+            s[k] = 0.7;
+            s
+        };
+        for a in 0..3 {
+            // visible face: pair coordinate 0, normal -edge; the drawn sector as it is
+            assert!(close(cu.uv(pt(corner(a, false)), ve(a).map(|x| -x)), expect(a, 0.3, 0.7, false)));
+            // hidden face: pair coordinate 1, normal +edge; the lower other edge mirrored
+            assert!(close(cu.uv(pt(corner(a, true)), ve(a)), expect(a, 0.3, 0.7, true)));
+            // a corner off the sector is not on the face: the caller falls back
+            let mut off = corner(a, false);
+            let (j, _) = Crate::others(a);
+            off[j] = -0.2;
+            assert_eq!(cu.uv(pt(off), ve(a).map(|x| -x)), None);
+        }
+        // the stand-up turn: the frame follows the mesh, so a posed corner gives the same UV
+        let turn = crate::convert::stand_up_turn(&so).expect("a lone crate turns");
+        let cu2 = CrateUV::new(&so, Some(turn));
+        let (rot, shift) = &turn;
+        let pose = |p: [f64; 3]| {
+            let q = [0, 1, 2].map(|i| (0..3).map(|c| rot[i][c] * p[c]).sum::<f64>());
+            [q[0] + shift[0], q[1] + shift[1], q[2] + shift[2]]
+        };
+        let spin = |v: [f64; 3]| [0, 1, 2].map(|i| (0..3).map(|c| rot[i][c] * v[c]).sum::<f64>());
+        for a in 0..3 {
+            let n = ve(a).map(|x| -x);
+            let s = corner(a, false);
+            let uv = cu.uv(pt(s), n);
+            assert!(close(cu2.uv(pose(pt(s)), spin(n)), uv.expect("the same corner")));
+        }
     }
 }
