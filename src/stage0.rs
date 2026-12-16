@@ -179,6 +179,7 @@ const CRATE_FIT_MIN: f64 = 0.9;
 /// edges being at right angles in space: d_i . d_j + z_i z_j = 0.
 fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<CrateFit, String> {
     let (w, h) = (s.w, s.h);
+    let dbg = std::env::var_os("VXDBG").is_some();
     let err = |why: &str| format!("part {name}: crate needs a box drawn in 3/4 view ({why})");
     let mut pts: BTreeSet<(i64, i64)> = BTreeSet::new();
     for py in 0..h {
@@ -190,6 +191,9 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
         }
     }
     let mut hull = convex_hull(&pts);
+    if dbg {
+        eprintln!("[VXDBG] crate {name}: hull has {} corners", hull.len());
+    }
     if hull.len() < 6 {
         return Err(err("its outline has fewer than six corners"));
     }
@@ -425,6 +429,12 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
     if c.len() != 6 {
         return Err(err("its outline has fewer than six corners"));
     }
+    if dbg {
+        eprintln!(
+            "[VXDBG] crate {name}: outline {:?}",
+            c.iter().map(|(a, b)| format!("({a:.2},{b:.2})")).collect::<Vec<_>>()
+        );
+    }
     let sub = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0, a.1 - b.1);
     let add = |a: (f64, f64), b: (f64, f64)| (a.0 + b.0, a.1 + b.1);
     let neg = |a: (f64, f64)| (-a.0, -a.1);
@@ -440,6 +450,9 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
             dot(d[i], d[j]) < -0.02 * len(d[i]) * len(d[j])
         });
         if !obtuse {
+            if dbg {
+                eprintln!("[VXDBG] crate {name}: cand near=({:.2},{:.2}) rejected: corner not obtuse", near.0, near.1);
+            }
             continue;
         }
         let z = [0, 1, 2].map(|i| {
@@ -468,11 +481,27 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
             }
         }
         if (both as f64) < CRATE_FIT_MIN * either as f64 {
+            if dbg {
+                eprintln!("[VXDBG] crate {name}: cand near=({:.2},{:.2}) rejected: coverage {both}/{either} below {CRATE_FIT_MIN}", near.0, near.1);
+            }
             continue;
         }
         let score: f64 = sum.iter().filter(|e| e.2 > 0).map(|e| (0..3).map(|k| e.1[k] - e.0[k] * e.0[k] / e.2 as f64).sum::<f64>()).sum();
+        if dbg {
+            eprintln!(
+                "[VXDBG] crate {name}: cand near=({:.2},{:.2}) len=({:.2},{:.2},{:.2}) z=({:.2},{:.2},{:.2}) cov={both}/{either} var={score:.0}",
+                near.0, near.1,
+                len(d[0]), len(d[1]), len(d[2]),
+                z[0], z[1], z[2]
+            );
+        }
         if best.as_ref().is_none_or(|b| score < b.0) {
             best = Some((score, CrateFit { near, d, z }));
+        }
+    }
+    if dbg {
+        if let Some((score, f)) = &best {
+            eprintln!("[VXDBG] crate {name}: chose near=({:.2},{:.2}) var={score:.0}", f.near.0, f.near.1);
         }
     }
     best.map(|b| b.1).ok_or_else(|| err("no six-sided outline with three faces meeting at a corner fits it"))
@@ -1828,6 +1857,111 @@ mod tests {
         let parts = r#"{"name":"a","colours":["640000"],"recipe":"slab","thickness":1},{"name":"p","rest":true,"recipe":"crate"}"#;
         let e = build(&s, &rc(1, "", parts)).err().unwrap();
         assert!(e.contains("the only part of its body"), "{e}");
+    }
+
+    /// VXDBG-gated diagnostics: replays the property harness's documented worst cases through
+    /// `crate_fit` (the VXPROP run prints them). Prints per-candidate detail; asserts nothing.
+    /// The cases are re-generated with the harness's own splitmix64 sequence (the harness only
+    /// prints near rounded to 2 decimals, which shifts the drawing enough to change the fit).
+    #[test]
+    fn crate_fit_dbg_worst_cases() {
+        if std::env::var_os("VXDBG").is_none() {
+            return;
+        }
+        struct Drng(u64);
+        impl Drng {
+            fn new(seed: u64) -> Drng {
+                Drng(seed ^ 0xA555_5555_5555_5555)
+            }
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn int(&mut self, lo: i64, hi: i64) -> i64 {
+                lo + (self.next() % (hi - lo + 1) as u64) as i64
+            }
+            fn float(&mut self, lo: f64, hi: f64) -> f64 {
+                lo + (hi - lo) * (self.next() as f64 / (u64::MAX as f64))
+            }
+        }
+        // the harness's case generation, verbatim (tests/crate_props.rs)
+        let edges2d = |dims: [f64; 3], yaw: f64, pitch: f64| -> [[f64; 2]; 3] {
+            let (th, ph) = (yaw.to_radians(), pitch.to_radians());
+            [
+                [dims[0] * th.cos(), dims[0] * th.sin() * ph.sin()],
+                [-dims[1] * th.sin(), dims[1] * th.cos() * ph.sin()],
+                [0.0, -dims[2] * ph.cos()],
+            ]
+        };
+        let extent = |dims: [f64; 3], yaw: f64, pitch: f64| -> ([f64; 2], [f64; 2]) {
+            let e = edges2d(dims, yaw, pitch);
+            let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for a in 0..2 {
+                for b in 0..2 {
+                    for c in 0..2 {
+                        let p = [
+                            a as f64 * e[0][0] + b as f64 * e[1][0] + c as f64 * e[2][0],
+                            a as f64 * e[0][1] + b as f64 * e[1][1] + c as f64 * e[2][1],
+                        ];
+                        for k in 0..2 {
+                            lo[k] = lo[k].min(p[k]);
+                            hi[k] = hi[k].max(p[k]);
+                        }
+                    }
+                }
+            }
+            (lo, hi)
+        };
+        // find the case with the wanted dims in one size's generation sequence
+        let find = |size: usize, seed: u64, want: [i64; 3]| -> ([f64; 3], f64, f64, [f64; 2]) {
+            let mut rng = Drng::new(seed);
+            let room = size as f64 - 2.0;
+            for _ in 0..20000 {
+                let dims = [rng.int(8, 64) as f64, rng.int(8, 64) as f64, rng.int(8, 64) as f64];
+                let yaw = rng.float(10.0, 80.0);
+                let pitch = rng.float(10.0, 80.0);
+                let (lo, hi) = extent(dims, yaw, pitch);
+                if hi[0] - lo[0] > room || hi[1] - lo[1] > room {
+                    continue;
+                }
+                let near = [
+                    rng.float(1.0 - lo[0], size as f64 - 1.0 - hi[0]),
+                    rng.float(1.0 - lo[1], size as f64 - 1.0 - hi[1]),
+                ];
+                if [dims[0] as i64, dims[1] as i64, dims[2] as i64] == want {
+                    return (dims, yaw, pitch, near);
+                }
+            }
+            panic!("no case with dims {want:?} at {size} px");
+        };
+        let cases: [(usize, u64, [i64; 3]); 2] = [
+            (64, 0xC0FF_EE00_0000_0064, [8, 37, 10]),
+            (128, 0xC0FF_EE00_0000_0128, [43, 8, 54]),
+        ];
+        for (size, seed, want) in cases {
+            let (dims, yaw, pitch, near) = find(size, seed, want);
+            let (s, true_near, true_e) = test_crate_drawing(size, dims, yaw, pitch, (near[0], near[1]));
+            eprintln!(
+                "[VXDBG] === case {size}px dims={dims:?} yaw={yaw:.6} pitch={pitch:.6} near={:.6},{:.6}",
+                near[0], near[1]
+            );
+            let mask: Vec<bool> = s.px.iter().map(|p| p[3] > 0).collect();
+            let skip = vec![false; s.w * s.h];
+            match crate_fit(&s, &mask, &skip, "p") {
+                Ok(f) => {
+                    let err_near = ((f.near.0 - true_near.0).powi(2) + (f.near.1 - true_near.1).powi(2)).sqrt();
+                    let fl = [0, 1, 2].map(|i| (f.d[i].0.powi(2) + f.d[i].1.powi(2)).sqrt());
+                    let tl = true_e.map(|e| (e[0].powi(2) + e[1].powi(2) + e[2].powi(2)).sqrt());
+                    eprintln!("[VXDBG]   fit near=({:.3},{:.3}) near_err={err_near:.3}", f.near.0, f.near.1);
+                    eprintln!("[VXDBG]   fit lens={fl:.3?} z={:?}  true lens={tl:.3?} true z={:?}", f.z, true_e.map(|e| e[2]));
+                    eprintln!("[VXDBG]   true edges 2d={:?}", true_e.map(|e| (e[0], e[1])));
+                }
+                Err(e) => eprintln!("[VXDBG]   fit refused: {e}"),
+            }
+        }
     }
 
     #[test]
