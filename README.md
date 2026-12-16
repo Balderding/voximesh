@@ -153,8 +153,8 @@ recipe can leave them out with `"drop"`. Bodies that would touch only at a corne
 ## Command line
 
 ```
-voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels] [--texture]
-voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels] [--texture]
+voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels] [--texture] [--texture-square N]
+voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels] [--texture] [--texture-square N]
 voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] [--merge N]
 ```
 
@@ -171,6 +171,7 @@ voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] 
 | `--gate-pics <dir>` | single, batch | folder of uwr's in-game 32x32 item pictures `<id>.png` for the sprite gate (see Gates); the env var `VOXIMESH_GATE_PICS` does the same and the flag wins. A folder that does not exist (or an empty value) is a usage error |
 | `--voxels` | single, batch | converted rows also write `<name>.stage0.vox`, the stage 0 voxels (every voxel in the exact colour of the sprite pixel in front of it), for looking at in a voxel editor or with `tools/compare.py --voxels` |
 | `--texture` | single, batch | converted rows also write `<name>.png`, the sprite's own pixels as a texture, and UVs (see Textures); same as the recipe key `"texture": true` |
+| `--texture-square N` | single, batch | like `--texture`, but the texture is a square of N x N pixels (N a power of two from 16 to 4096): the sprite's atlas is scaled by a whole factor and placed in it |
 | `--regions <sprite.png\|in.vox>` | alone | prints the region map of a sprite to stdout and exits 0; an unreadable input exits 1 with the reason. Takes only `--outline`, `--outline-dark` and `--merge` beside it |
 | `--outline drop\|keep` | `--regions` | outline rule of the map, default `drop` (the recipe key `outline`) |
 | `--outline-dark N` | `--regions` | 0 to 255, as the recipe key `outline_dark` |

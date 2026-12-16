@@ -50,6 +50,8 @@ part by part; without one a flat input becomes a slab. The meshes, report.json a
                         the folder in the variable VOXIMESH_GATE_PICS, else the original sprite
   --voxels              recipe rows also write <name>.stage0.vox (the voxel solid before meshing)
   --texture             recipe rows also write <name>.png (the sprite's pixels) and an OBJ with UVs
+  --texture-square N    like --texture, but the texture is a square of N x N pixels (N a power of two,
+                        16 to 4096): the sprite's atlas is scaled by a whole factor and placed in it
   --regions <input>     print the region map of a sprite (the ids a recipe names) and stop
   --outline drop|keep   with --regions: black outline pixels are left out (drop, default) or are regions
   --outline-dark N      with --regions: outline pixels may be as bright as N, 0 to 255 (default 0)

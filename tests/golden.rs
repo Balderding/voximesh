@@ -24,7 +24,7 @@ const GOLDEN: [Row; 5] = [
     ("010-dagger", "ok", "converted", 1216, 1, 1, 7, "1.000", "59.458", 0xeda1a5d924578bfd),
     ("020-shield", "ok", "converted", 86, 1, 1, 1, "0.966", "14.400", 0xd9c91108fd82a9f9),
     ("030-coins", "ok", "converted", 30, 3, 3, 1, "1.000", "9.167", 0xd536edfcc7fd8b5a),
-    ("040-crate", "ok", "converted", 426, 1, 1, 1, "1.000", "1.750", 0xb99de2c2e07f86ea),
+    ("040-crate", "ok", "converted", 426, 1, 1, 1, "1.000", "1.750", 0xa769172e33580b89),
     ("050-plate", "ok", "slab (unconverted)", 84, 1, 0, 1, "null", "null", 0x4c6c149404fb7e1a),
 ];
 

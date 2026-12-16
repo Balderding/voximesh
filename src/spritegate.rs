@@ -45,14 +45,13 @@ pub fn sprite_match_textured(m: &Mesh, s: &Sprite, t: &Textured) -> SpriteScore 
     score(m, s, Some(t))
 }
 
-fn score(m: &Mesh, s: &Sprite, tex: Option<&Textured>) -> SpriteScore {
-    if s.w == 0 || s.h == 0 {
-        return SpriteScore { silhouette: 0.0, colour: 999.0 };
-    }
+/// The gate's reference grid over the picture (32 rows over the sprite): per picture cell, whether
+/// the sprite is body there, whether the cell is cared about, and the mean colour of its body
+/// pixels (the rules in the module docs). The crate fit polishes its outline on these very cells.
+pub fn cells(s: &Sprite) -> (usize, usize, Vec<bool>, Vec<bool>, Vec<[f64; 3]>) {
     let sx = 32.0 / s.h as f64;
     let cols = ((sx * s.w as f64).round() as usize).max(1);
     let rows = 32usize;
-    // reference: body and care per picture pixel, sprite colour of body pixels
     let mut body = vec![false; cols * rows];
     let mut care = vec![true; cols * rows];
     let mut sprite_rgb = vec![[0.0f64; 3]; cols * rows];
@@ -113,6 +112,14 @@ fn score(m: &Mesh, s: &Sprite, tex: Option<&Textured>) -> SpriteScore {
             }
         }
     }
+    (cols, rows, body, care, sprite_rgb)
+}
+
+fn score(m: &Mesh, s: &Sprite, tex: Option<&Textured>) -> SpriteScore {
+    if s.w == 0 || s.h == 0 {
+        return SpriteScore { silhouette: 0.0, colour: 999.0 };
+    }
+    let (cols, rows, body, care, sprite_rgb) = cells(s);
     // model: nearest (smallest y) triangle per sub-sample, both facings
     let (nx, nz) = (cols * SUB, rows * SUB);
     let mut depth = vec![f64::MAX; nx * nz];

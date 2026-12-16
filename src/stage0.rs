@@ -288,35 +288,38 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
     };
     // moves: the centre, one edge in or out (its slab half as wide again, the centre after it), and an
     // edge turned about the centre so its ends move about a step
+    let moves_at = |p: &[f64; 8], step: f64| -> Vec<[f64; 8]> {
+        let c = slab_corners(p);
+        let mut moves: Vec<[f64; 8]> = Vec::new();
+        for k in 0..2 {
+            for sg in [1.0, -1.0] {
+                let mut d = [0.0; 8];
+                d[k] = sg * step;
+                moves.push(d);
+            }
+        }
+        for i in 0..3 {
+            let (nx, ny) = (p[2 + i].cos(), p[2 + i].sin());
+            for (side, sg) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                let mut d = [0.0; 8];
+                d[5 + i] = sg * step / 2.0;
+                (d[0], d[1]) = (side * sg * step / 2.0 * nx, side * sg * step / 2.0 * ny);
+                moves.push(d);
+            }
+            let len = if c.len() == 6 { ((c[i + 1].0 - c[i].0).powi(2) + (c[i + 1].1 - c[i].1).powi(2)).sqrt().max(1.0) } else { 1.0 };
+            for sg in [1.0, -1.0] {
+                let mut d = [0.0; 8];
+                d[2 + i] = sg * step / len;
+                moves.push(d);
+            }
+        }
+        moves
+    };
     let mut best_wrong = wrong(&slab_corners(&p));
     for step in [1.0, 0.5, 0.25, 0.125] {
         loop {
             let mut moved = false;
-            let mut moves: Vec<[f64; 8]> = Vec::new();
-            for k in 0..2 {
-                for sg in [1.0, -1.0] {
-                    let mut d = [0.0; 8];
-                    d[k] = sg * step;
-                    moves.push(d);
-                }
-            }
-            let c = slab_corners(&p);
-            for i in 0..3 {
-                let (nx, ny) = (p[2 + i].cos(), p[2 + i].sin());
-                for (side, sg) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
-                    let mut d = [0.0; 8];
-                    d[5 + i] = sg * step / 2.0;
-                    (d[0], d[1]) = (side * sg * step / 2.0 * nx, side * sg * step / 2.0 * ny);
-                    moves.push(d);
-                }
-                let len = if c.len() == 6 { ((c[i + 1].0 - c[i].0).powi(2) + (c[i + 1].1 - c[i].1).powi(2)).sqrt().max(1.0) } else { 1.0 };
-                for sg in [1.0, -1.0] {
-                    let mut d = [0.0; 8];
-                    d[2 + i] = sg * step / len;
-                    moves.push(d);
-                }
-            }
-            for d in moves {
+            for d in moves_at(&p, step) {
                 let t: [f64; 8] = std::array::from_fn(|k| p[k] + d[k]);
                 let n = wrong(&slab_corners(&t));
                 if n < best_wrong {
@@ -325,6 +328,96 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
             }
             if !moved {
                 break;
+            }
+        }
+    }
+    // The area objective still leaves an edge wherever the gate's cells change their verdict: the polish
+    // moves the outline while the gate's own cell mismatches on the cells the part is drawn on go down (the
+    // gate's 4 x 4 sub-sample rule, model coverage against the sprite's body cells; a cell counts when at
+    // least one sprite pixel under its sub-samples is a pixel of this part, so other parts' cells are left
+    // alone). Only sprites larger than the picture are polished: at 32 px the gate judges pixels one to one
+    // and the area objective already reads them.
+    if h > 32 {
+        let (cols, rows, body, care, _) = crate::spritegate::cells(s);
+        let sx = 32.0 / h as f64;
+        let at = |c: usize, k: usize, n: usize| (((c as f64 + (k as f64 + 0.5) / 4.0) / sx).floor() as usize).min(n - 1);
+        let mut idx: Vec<usize> = Vec::new();
+        let mut subs: Vec<(f64, f64)> = Vec::new();
+        for r in 0..rows {
+            for x in 0..cols {
+                let (px0, px1) = (at(x, 0, w), at(x, 3, w));
+                let (py0, py1) = (at(r, 0, h), at(r, 3, h));
+                if !(py0..=py1).any(|py| (px0..=px1).any(|px| mask[px + py * w])) {
+                    continue;
+                }
+                idx.push(x + r * cols);
+                for j in 0..4 {
+                    for i in 0..4 {
+                        // the gate's sub-sample of the cell, in sprite pixels (v up)
+                        subs.push(((x as f64 + (i as f64 + 0.5) / 4.0) / sx, h as f64 - (r as f64 + (j as f64 + 0.5) / 4.0) / sx));
+                    }
+                }
+            }
+        }
+        // the gate's silhouette loss (mismatches over everything it cares about) for the outline
+        let loss = |c: &[(f64, f64)]| -> f64 {
+            if c.len() != 6 {
+                return f64::INFINITY;
+            }
+            let lines: Vec<(f64, f64, f64)> = (0..6)
+                .map(|i| {
+                    let (a, b) = (c[i], c[(i + 1) % 6]);
+                    let (nx, ny) = (b.1 - a.1, -(b.0 - a.0));
+                    let l = (nx * nx + ny * ny).sqrt().max(1e-12);
+                    (nx / l, ny / l, -(nx * a.0 + ny * a.1) / l)
+                })
+                .collect();
+            let (mut mm, mut inter) = (0usize, 0usize);
+            for (n, &k) in idx.iter().enumerate() {
+                if !care[k] {
+                    continue;
+                }
+                let mut hit = 0usize;
+                for &(u, v) in &subs[n * 16..n * 16 + 16] {
+                    hit += lines.iter().all(|&(x, y, b)| x * u + y * v + b <= 0.0) as usize;
+                }
+                let cov = hit * 2 >= 16;
+                if cov == body[k] {
+                    inter += cov as usize;
+                } else {
+                    mm += 1;
+                }
+            }
+            mm as f64 / (inter + mm).max(1) as f64
+        };
+        let mut best_loss = loss(&slab_corners(&p));
+        let base_p = p;
+        if std::env::var_os("VXDBG").is_some() {
+            eprintln!("[VXDBG] crate fit polish: pre-loss {best_loss:.4} over {} cells", idx.len());
+        }
+        // The polish trades colour for silhouette: the sector rays run through the outline's corners,
+        // so moving them can flip a boundary pixel between two flat-coloured faces and move the face
+        // mean. Only polish a fit that misses the crate gate's 0.97 silhouette target (loss 0.03):
+        // below it the outline already reads well and the colour risk is not worth it.
+        if best_loss > 0.03 {
+            for step in [0.125, 0.0625] {
+                loop {
+                    let mut moved = false;
+                    for d in moves_at(&p, step) {
+                        let t: [f64; 8] = std::array::from_fn(|k| p[k] + d[k]);
+                        let n = loss(&slab_corners(&t));
+                        if n < best_loss {
+                            (p, best_loss, moved) = (t, n, true);
+                        }
+                    }
+                    if !moved {
+                        break;
+                    }
+                }
+            }
+            if std::env::var_os("VXDBG").is_some() {
+                let drift = (0..8).map(|k| (p[k] - base_p[k]).abs()).fold(0.0f64, f64::max);
+                eprintln!("[VXDBG] crate fit polish: post-loss {best_loss:.4} drift {drift:.3}");
             }
         }
     }
