@@ -470,6 +470,7 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
         // colour evenness of the three drawn faces, and how well the six-sided fit covers the part
         let mut sum = [([0.0f64; 3], [0.0f64; 3], 0usize); 3];
         // colour agreement: histogram of the colours inside each face's sector parallelogram
+        // (diagnostic only: the sector test and the histogram stay behind `dbg`, out of the hot loop)
         let mut hist: [std::collections::HashMap<[u8; 3], usize>; 3] = Default::default();
         let (mut both, mut either) = (0usize, 0usize);
         let mut sect_px = 0usize;
@@ -482,7 +483,7 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
                 let in_fit = sj <= 1.0 && sk <= 1.0;
                 both += (in_fit && mask[i]) as usize;
                 either += (in_fit || mask[i]) as usize;
-                let in_sect = sj >= 0.0 && sj <= 1.0 && sk >= 0.0 && sk <= 1.0;
+                let in_sect = dbg && sj >= 0.0 && sj <= 1.0 && sk >= 0.0 && sk <= 1.0;
                 if in_sect && !mask[i] {
                     sect_bg += 1;
                 }
