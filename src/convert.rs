@@ -655,7 +655,6 @@ mod tests {
             assert!(in_band(&o, *v, band), "{v:?} out of band");
         }
         assert_eq!(colours(&c.mesh), BTreeSet::from([[255, 0, 0]]));
-        println!("PLANK {} -> {} triangles", c.triangles_before, c.reached);
         let u = uwr_mesh(&c, &so);
         assert_eq!(u.verts.len(), c.mesh.verts.len());
         assert!(u.verts.iter().all(|p| p[2] >= -1e-9 && p[2] <= 32.0 + 1e-9));
@@ -1029,7 +1028,6 @@ mod tests {
         let prep = prepare(&so, &r, &ladder);
         let key = |c: &Converted| (c.mesh.verts.clone(), c.mesh.faces.iter().map(|f| (f.v.clone(), f.colour)).collect::<Vec<_>>(), c.reached);
         let single: Vec<_> = ladder.iter().map(|&b| key(&convert(&so, &r, b))).collect();
-        println!("DIAMOND {:?}", single.iter().map(|s| s.2).collect::<Vec<_>>());
         for (i, &b) in ladder.iter().enumerate() {
             assert!(key(&prep.convert(&so, &r, b)) == single[i], "budget {b}");
             // final: no bigger budget changes the mesh, and it is within the budget
