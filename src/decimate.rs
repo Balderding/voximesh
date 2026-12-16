@@ -4,7 +4,7 @@
 
 use crate::mesh::LabeledMesh;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 /// Phase 1 collapses everything at or below this cost, whatever the budget.
 const FREE_COST: f64 = 1e-9;
@@ -126,6 +126,38 @@ fn mid(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5]
 }
 
+/// Fast accumulation for the small integer cell coordinates of the coincidence index. The
+/// index is only looked up by key and never iterated, so the map's iteration order is free.
+#[derive(Default)]
+struct CellHasher(u64);
+
+impl std::hash::Hasher for CellHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // splitmix64-style final mix so the low bits (the bucket index) are well spread
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1e0e_079a);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(20) ^ i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.0 = (self.0.rotate_left(20) ^ i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type CellMap = HashMap<[i64; 3], Vec<u32>, std::hash::BuildHasherDefault<CellHasher>>;
+
 /// The triangle across one edge of a fan triangle after the collapse.
 #[derive(Clone, Copy)]
 enum Across {
@@ -157,7 +189,7 @@ struct Scratch {
     edges: Vec<((u32, u32), usize)>,
 }
 
-struct State<'a> {
+struct State<'a, FI, FO> {
     verts: Vec<[f64; 3]>,
     alive_v: Vec<bool>,
     version: Vec<u32>,
@@ -168,10 +200,10 @@ struct State<'a> {
     vtris: Vec<Vec<u32>>,
     tri_piece: Vec<usize>,
     piece_tris: Vec<usize>,
-    /// Vertices by cell of side CELL (coincidence lookups only).
-    cells: BTreeMap<[i64; 3], Vec<u32>>,
-    in_band: &'a dyn Fn([f64; 3]) -> bool,
-    outward: &'a dyn Fn([f64; 3]) -> Option<[f64; 3]>,
+    /// Vertices by cell of side CELL (coincidence lookups only; never iterated).
+    cells: CellMap,
+    in_band: &'a FI,
+    outward: &'a FO,
     /// Per vertex: the other ends of its edges whose last pop found the cheapest target invalid
     /// (dropped or queued at a higher cost); they are queued again at their plain cost when the
     /// vertex's surroundings change.
@@ -179,7 +211,11 @@ struct State<'a> {
     scratch: Scratch,
 }
 
-impl State<'_> {
+impl<FI, FO> State<'_, FI, FO>
+where
+    FI: Fn([f64; 3]) -> bool,
+    FO: Fn([f64; 3]) -> Option<[f64; 3]>,
+{
     /// Sorted neighbours of v, into `n`.
     fn neighbours_into(&self, v: u32, n: &mut Vec<u32>) {
         n.clear();
@@ -192,13 +228,6 @@ impl State<'_> {
         }
         n.sort_unstable();
         n.dedup();
-    }
-
-    /// Sorted neighbours of v.
-    fn neighbours(&self, v: u32) -> Vec<u32> {
-        let mut n = Vec::new();
-        self.neighbours_into(v, &mut n);
-        n
     }
 
     /// The four candidate targets of edge (a, b) in the brief's order (the quadric's own minimum
@@ -243,9 +272,15 @@ impl State<'_> {
     /// as folded). The triangle across an edge is the lowest other one in the fan, else the
     /// lowest one outside it.
     fn fan_folded(&self, sc: &Scratch) -> bool {
-        let n_of = |t: [u32; 3]| self.unit_normal(t);
+        // old_n holds the unit normal prepare measured for every surviving triangle before any
+        // vertex moved, and nothing moves until after this check, so surviving triangles need no
+        // new normal here; only the non-surviving ones (old_n is None for them) and triangles
+        // found outside the fan are measured fresh.
+        let normal = |i: usize, t: [u32; 3]| {
+            if sc.keep[i] { sc.old_n[i] } else { self.unit_normal(t) }
+        };
         for (i, &t) in sc.tri.iter().enumerate() {
-            let Some(n) = n_of(t) else { return true };
+            let Some(n) = normal(i, t) else { return true };
             for k in 0..3 {
                 let (u, w) = (t[k], t[(k + 1) % 3]);
                 let other = sc
@@ -253,10 +288,10 @@ impl State<'_> {
                     .iter()
                     .enumerate()
                     .find(|&(j, o)| j != i && o.contains(&u) && o.contains(&w))
-                    .map(|(_, &o)| o)
-                    .or_else(|| self.outside_tri(&sc.fan, u, w));
-                if let Some(o) = other {
-                    if n_of(o).map_or(-1.0, |m| dot(n, m)) < FOLD_DOT {
+                    .map(|(j, _)| normal(j, sc.tri[j]))
+                    .or_else(|| self.outside_tri(&sc.fan, u, w).map(|o| self.unit_normal(o)));
+                if let Some(m) = other {
+                    if m.map_or(-1.0, |m| dot(n, m)) < FOLD_DOT {
                         return true;
                     }
                 }
@@ -269,12 +304,16 @@ impl State<'_> {
     /// an outward direction do not count, one without a normal counts as -1).
     fn fan_lowest_outward(&self, sc: &Scratch) -> f64 {
         let mut lowest = f64::INFINITY;
-        for &t in &sc.tri {
-            let p = |i: u32| self.verts[i as usize];
+        for (i, &t) in sc.tri.iter().enumerate() {
+            let p = |v: u32| self.verts[v as usize];
             let (p0, p1, p2) = (p(t[0]), p(t[1]), p(t[2]));
             let c = [0, 1, 2].map(|k| (p0[k] + p1[k] + p2[k]) / 3.0);
             if let Some(o) = (self.outward)(c) {
-                lowest = lowest.min(unit(cross(sub(p1, p0), sub(p2, p0))).map_or(-1.0, |n| dot(n, o)));
+                // prepare already measured every surviving triangle's normal from these same
+                // vertex positions (nothing has moved yet), so only the non-surviving ones are
+                // measured fresh here.
+                let n = if sc.keep[i] { sc.old_n[i] } else { unit(cross(sub(p1, p0), sub(p2, p0))) };
+                lowest = lowest.min(n.map_or(-1.0, |n| dot(n, o)));
             }
         }
         lowest
@@ -311,27 +350,30 @@ impl State<'_> {
     }
 
     fn best_valid_with(&self, a: u32, b: u32, sc: &mut Scratch) -> Option<([f64; 3], f64)> {
-        let (list, n) = self.candidates(a, b);
-        let mut best: Option<([f64; 3], f64)> = None;
+        if crate::perf::on() { crate::perf::add("dec-best-n", 1_000_000); }
+        let (mut list, n) = crate::perf!("dec-cand", self.candidates(a, b));
+        // Cheapest first, ties in the brief's order (the sort is stable): the first valid target
+        // met is then exactly the one the old scan's strict `<` kept, with far fewer `valid` calls.
+        list[..n].sort_by(|x, y| x.1.total_cmp(&y.1));
         // what does not depend on the target is worked out once, when the first target needs it
         let mut ready = false;
         let mut folded: Option<bool> = None;
         let mut lowest: Option<f64> = None;
         for &(to, c) in &list[..n] {
-            if !best.map_or(true, |(_, bc)| c < bc) || !(self.in_band)(to) {
+            if !(self.in_band)(to) {
                 continue;
             }
             if !ready {
-                if !self.prepare(a, b, sc) {
+                if !crate::perf!("dec-prep", self.prepare(a, b, sc)) {
                     return None;
                 }
                 ready = true;
             }
-            if self.valid(a, b, to, sc, &mut folded, &mut lowest) {
-                best = Some((to, c));
+            if crate::perf!("dec-valid", self.valid(a, b, to, sc, &mut folded, &mut lowest)) {
+                return Some((to, c));
             }
         }
-        best
+        None
     }
 
     /// The target-independent part of `best_valid`: false when no collapse of (a, b) keeps the
@@ -386,21 +428,45 @@ impl State<'_> {
             }
         }
         sc.edges.sort_unstable();
-        for i in (0..sc.tri.len()).filter(|&i| sc.keep[i]) {
-            let t = renamed(sc.tri[i]);
-            for k in 0..3 {
-                let (u, w) = (t[k], t[(k + 1) % 3]);
-                let key = (u.min(w), u.max(w));
-                let from = sc.edges.partition_point(|e| e.0 < key);
-                match sc.edges[from..].iter().take_while(|e| e.0 == key).find(|e| e.1 != i) {
-                    Some(e) => sc.across.push((i, Across::Fan(e.1))),
+        // One walk over the sorted list instead of a binary search per edge: entries sharing a
+        // key are consecutive and ascending by triangle index, so a member's partner is the
+        // first member that is not itself and a lone member falls back to outside the fan.
+        // Only the fold check's `.any` reads sc.across, and its verdict does not depend on the
+        // order the entries are pushed in, so the edge-major order below is equivalent.
+        let mut from = 0;
+        while from < sc.edges.len() {
+            let key = sc.edges[from].0;
+            let mut to = from + 1;
+            while to < sc.edges.len() && sc.edges[to].0 == key {
+                to += 1;
+            }
+            let lone = to - from == 1;
+            for &(_, ix) in &sc.edges[from..to] {
+                let partner = if lone {
+                    None
+                } else if sc.edges[from].1 != ix {
+                    Some(sc.edges[from].1)
+                } else {
+                    Some(sc.edges[from + 1].1)
+                };
+                match partner {
+                    Some(j) => sc.across.push((ix, Across::Fan(j))),
                     None => {
-                        if let Some(o) = self.outside_tri(&sc.fan, u, w) {
-                            sc.across.push((i, Across::Outside(self.unit_normal(o))));
+                        // outside_tri cares about the raw (u, w) order, so recover it from the
+                        // member's own triangle
+                        let t = renamed(sc.tri[ix]);
+                        if let Some((u, w)) = (0..3)
+                            .map(|k| (t[k], t[(k + 1) % 3]))
+                            .find(|&(u, w)| (u == key.0 && w == key.1) || (u == key.1 && w == key.0))
+                        {
+                            if let Some(o) = self.outside_tri(&sc.fan, u, w) {
+                                sc.across.push((ix, Across::Outside(self.unit_normal(o))));
+                            }
                         }
                     }
                 }
             }
+            from = to;
         }
         sc.across_ready = true;
     }
@@ -408,9 +474,10 @@ impl State<'_> {
     /// Whether the collapse of (a, b) onto the in-band `to` is valid (see `best_valid`), after
     /// `prepare` passed. `folded` and `lowest` cache `fan_folded` and `fan_lowest_outward`.
     fn valid(&self, a: u32, b: u32, to: [f64; 3], sc: &mut Scratch, folded: &mut Option<bool>, lowest: &mut Option<f64>) -> bool {
+        if crate::perf::on() { crate::perf::add("dec-valid-n", 1_000_000); }
         // no other vertex within MIN_SEP on every axis
         let (lo, hi) = (cell_of(to.map(|x| x - MIN_SEP)), cell_of(to.map(|x| x + MIN_SEP)));
-        for z in lo[2]..=hi[2] {
+        crate::perf!("dec-sep", for z in lo[2]..=hi[2] {
             for y in lo[1]..=hi[1] {
                 for x in lo[0]..=hi[0] {
                     if let Some(list) = self.cells.get(&[x, y, z]) {
@@ -426,9 +493,12 @@ impl State<'_> {
                     }
                 }
             }
-        }
-        // surviving triangles keep area and orientation
-        for i in 0..sc.tri.len() {
+        });
+        // surviving triangles keep area, orientation and the band: one pass, because both
+        // checks rebuild the same three vertices. The checks are pure predicates of the
+        // target, so testing them here in this order gives the same verdict as testing the
+        // band after the fold check below.
+        crate::perf!("dec-fan", for i in 0..sc.tri.len() {
             if !sc.keep[i] {
                 continue;
             }
@@ -436,43 +506,44 @@ impl State<'_> {
             let p = |v: u32| if v == a || v == b { to } else { self.verts[v as usize] };
             let (p0, p1, p2) = (p(tri[0]), p(tri[1]), p(tri[2]));
             let new = cross(sub(p1, p0), sub(p2, p0));
-            if 0.5 * dot(new, new).sqrt() < MIN_AREA {
+            let l = dot(new, new).sqrt();
+            if 0.5 * l < MIN_AREA {
                 return false;
             }
-            match (sc.old_n[i], unit(new)) {
+            // unit(new) would recompute this very sqrt from the very same bits, so dividing by
+            // l once gives bit-identical normals.
+            let n = if l > 0.0 { Some([new[0] / l, new[1] / l, new[2] / l]) } else { None };
+            match (sc.old_n[i], n) {
                 (Some(o), Some(n)) if dot(o, n) >= MIN_COS => sc.new_n[i] = n,
                 _ => return false,
             }
             sc.centroid[i] = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
-        }
+            // && in the same order as the old array scan, so the verdict is unchanged, but the
+            // edge midpoints are only rebuilt while the points before them still pass.
+            if !((self.in_band)(sc.centroid[i])
+                && (self.in_band)(mid(p0, p1))
+                && (self.in_band)(mid(p1, p2))
+                && (self.in_band)(mid(p2, p0)))
+            {
+                return false;
+            }
+        });
         // no new fold
         if !sc.across_ready {
-            self.find_across(a, b, sc);
+            crate::perf!("dec-across", self.find_across(a, b, sc));
         }
-        let new_fold = sc.across.iter().any(|&(i, other)| {
+        let new_fold = crate::perf!("dec-fold", sc.across.iter().any(|&(i, other)| {
             let d = match other {
                 Across::Fan(j) => dot(sc.new_n[i], sc.new_n[j]),
                 Across::Outside(m) => m.map_or(-1.0, |m| dot(sc.new_n[i], m)),
             };
             d < FOLD_DOT
-        });
+        }));
         if new_fold && !*folded.get_or_insert_with(|| self.fan_folded(sc)) {
             return false;
         }
-        // the band holds on the faces
-        for i in 0..sc.tri.len() {
-            if !sc.keep[i] {
-                continue;
-            }
-            let tri = sc.tri[i];
-            let p = |v: u32| if v == a || v == b { to } else { self.verts[v as usize] };
-            let (p0, p1, p2) = (p(tri[0]), p(tri[1]), p(tri[2]));
-            if ![sc.centroid[i], mid(p0, p1), mid(p1, p2), mid(p2, p0)].iter().all(|&q| (self.in_band)(q)) {
-                return false;
-            }
-        }
         // the triangles stay outward
-        for i in 0..sc.tri.len() {
+        crate::perf!("dec-out", for i in 0..sc.tri.len() {
             if !sc.keep[i] {
                 continue;
             }
@@ -482,7 +553,7 @@ impl State<'_> {
                     return false;
                 }
             }
-        }
+        });
         true
     }
 
@@ -536,13 +607,17 @@ impl State<'_> {
 /// growing one fan over a flat face), then to the smaller (a, b).
 type Entry = Reverse<(u64, u64, u32, u32, u32, u32)>;
 
-fn entry(s: &State, cost: f64, a: u32, b: u32) -> Entry {
+fn entry<FI, FO>(s: &State<FI, FO>, cost: f64, a: u32, b: u32) -> Entry {
     let d = sub(s.verts[a as usize], s.verts[b as usize]);
     Reverse((cost.to_bits(), dot(d, d).to_bits(), a, b, s.version[a as usize], s.version[b as usize]))
 }
 
-fn push_edges(s: &State, heap: &mut BinaryHeap<Entry>, v: u32) {
-    for u in s.neighbours(v) {
+fn push_edges<FI, FO>(s: &State<FI, FO>, heap: &mut BinaryHeap<Entry>, v: u32, ring: &[u32])
+where
+    FI: Fn([f64; 3]) -> bool,
+    FO: Fn([f64; 3]) -> Option<[f64; 3]>,
+{
+    for &u in ring {
         let (a, b) = (v.min(u), v.max(u));
         if let Some(c) = s.cost(a, b) {
             heap.push(entry(s, c, a, b));
@@ -555,12 +630,16 @@ fn push_edges(s: &State, heap: &mut BinaryHeap<Entry>, v: u32) {
 /// `outward` gives the voxels' outward direction near a point (`dc::outward`), None where it is
 /// undefined.
 #[cfg(test)]
-pub fn decimate(
+pub fn decimate<FI, FO>(
     m: &mut LabeledMesh,
     budget: usize,
-    in_band: &dyn Fn([f64; 3]) -> bool,
-    outward: &dyn Fn([f64; 3]) -> Option<[f64; 3]>,
-) -> usize {
+    in_band: &FI,
+    outward: &FO,
+) -> usize
+where
+    FI: Fn([f64; 3]) -> bool,
+    FO: Fn([f64; 3]) -> Option<[f64; 3]>,
+{
     let (lm, _) = decimate_each(m, &[budget], in_band, outward).pop().expect("one budget");
     *m = lm;
     m.tris.len()
@@ -570,12 +649,16 @@ pub fn decimate(
 /// stops at an earlier point of the same collapse sequence, so its mesh is taken there. Per
 /// budget: the mesh, exactly as `decimate` gives it, and the number of collapses before it
 /// (equal counts: equal meshes).
-pub fn decimate_each(
+pub fn decimate_each<FI, FO>(
     m: &LabeledMesh,
     budgets: &[usize],
-    in_band: &dyn Fn([f64; 3]) -> bool,
-    outward: &dyn Fn([f64; 3]) -> Option<[f64; 3]>,
-) -> Vec<(LabeledMesh, usize)> {
+    in_band: &FI,
+    outward: &FO,
+) -> Vec<(LabeledMesh, usize)>
+where
+    FI: Fn([f64; 3]) -> bool,
+    FO: Fn([f64; 3]) -> Option<[f64; 3]>,
+{
     let nv = m.verts.len();
     let nt = m.tris.len();
     let mut vtris: Vec<Vec<u32>> = vec![Vec::new(); nv];
@@ -647,7 +730,7 @@ pub fn decimate_each(
         piece_tris[p] += 1;
     }
 
-    let mut cells: BTreeMap<[i64; 3], Vec<u32>> = BTreeMap::new();
+    let mut cells: CellMap = CellMap::default();
     for (v, p) in m.verts.iter().enumerate() {
         if !vtris[v].is_empty() {
             cells.entry(cell_of(*p)).or_default().push(v as u32);
@@ -682,11 +765,13 @@ pub fn decimate_each(
     let mut steps = 0;
     let mut out: Vec<Option<(LabeledMesh, usize)>> = vec![None; budgets.len()];
     let lowest = budgets.iter().copied().min().unwrap_or(0);
+    // a's ring, reused for every collapse (see the dec-loop tail)
+    let mut ring: Vec<u32> = Vec::new();
     crate::perf!("dec-loop", while let Some(Reverse((bits, len_bits, a, b, va, vb))) = heap.pop() {
         if !s.alive_v[a as usize] || !s.alive_v[b as usize] || s.version[a as usize] != va || s.version[b as usize] != vb {
             continue;
         }
-        let Some((to, cost)) = s.best_valid(a, b) else {
+        let Some((to, cost)) = crate::perf!("dec-best", s.best_valid(a, b)) else {
             s.demoted[a as usize].push(b);
             s.demoted[b as usize].push(a);
             continue;
@@ -709,7 +794,7 @@ pub fn decimate_each(
                 break;
             }
         }
-        tris -= s.collapse(a, b, to);
+        tris -= crate::perf!("dec-collapse", s.collapse(a, b, to));
         steps += 1;
         // Only a moved and only a's quadric changed, so only a's edges get new costs. The ring
         // vertices' triangles changed too, which only matters for validity (checked on pop):
@@ -717,8 +802,10 @@ pub fn decimate_each(
         s.version[a as usize] += 1;
         s.demoted[a as usize].clear();
         s.demoted[b as usize].clear();
-        push_edges(&s, &mut heap, a);
-        for u in s.neighbours(a) {
+        // a's ring is needed twice (edge costs, then the demote re-queue): scan it once
+        crate::perf!("dec-ring", s.neighbours_into(a, &mut ring));
+        crate::perf!("dec-push", push_edges(&s, &mut heap, a, &ring));
+        crate::perf!("dec-requeue", for &u in &ring {
             for w in std::mem::take(&mut s.demoted[u as usize]) {
                 s.demoted[w as usize].retain(|&x| x != u);
                 let exists = s.vtris[u as usize].iter().any(|&t| s.tris[t as usize].contains(&w));
@@ -730,7 +817,7 @@ pub fn decimate_each(
                     heap.push(entry(&s, c, e0, e1));
                 }
             }
-        }
+        })
     });
 
     for o in &mut out {
@@ -743,7 +830,7 @@ pub fn decimate_each(
 
 /// The alive part of `s`: surviving triangles in order (labels from `label`), used vertices in
 /// ascending old order.
-fn compact(s: &State, label: &[u16]) -> LabeledMesh {
+fn compact<FI, FO>(s: &State<FI, FO>, label: &[u16]) -> LabeledMesh {
     let (nv, nt) = (s.verts.len(), s.tris.len());
     let mut remap = vec![u32::MAX; nv];
     let mut verts = Vec::new();
