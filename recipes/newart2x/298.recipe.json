@@ -1,0 +1,12 @@
+{
+  "voximesh_recipe": 1,
+  "item": "campfire, 32 px picture (stone ring as rolls, flames as a slab; newart-2x palette: flame oranges/reds as slab, stone greys + dark logs as rolls; black outline kept)",
+  "scale": 2,
+  "colour": "gradient",
+  "pieces": "separate",
+  "outline": "keep",
+  "parts": [
+    {"name": "flames", "colours": ["e27e1e", "c73917", "bf101a", "df6d1f", "d08839", "b2522f", "ce4f1c", "cf6922", "ae7027", "b02a1a"], "recipe": "slab", "thickness": 4},
+    {"name": "stones", "rest": true, "recipe": "roll", "axis": "auto"}
+  ]
+}

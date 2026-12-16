@@ -1,0 +1,8 @@
+{
+  "voximesh_recipe": 1,
+  "item": "box, 32 px picture (drawn in 3/4 view: rebuilt as a true cuboid, gated as drawn, written standing level)",
+  "scale": 2,
+  "parts": [
+    {"name": "box", "rest": true, "recipe": "crate", "cells": 6}
+  ]
+}

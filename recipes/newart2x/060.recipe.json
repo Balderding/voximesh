@@ -1,0 +1,22 @@
+{
+  "voximesh_recipe": 1,
+  "item": "wooden shield, 32 px picture (domed boards, metal rim band); newart-2x palette: rim greys 808299/53556b/6b6c83/434559/282830, wood rest",
+  "scale": 2,
+  "parts": [
+    {
+      "name": "band",
+      "colours": ["808299", "53556b", "6b6c83", "434559", "282830"],
+      "recipe": "rim",
+      "width": 2,
+      "rim": 2,
+      "inner": 2
+    },
+    {
+      "name": "boards",
+      "rest": true,
+      "recipe": "dome",
+      "centre": 6,
+      "rim": 1.5
+    }
+  ]
+}

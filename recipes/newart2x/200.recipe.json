@@ -1,0 +1,10 @@
+{
+  "voximesh_recipe": 1,
+  "item": "a broken axe, 32 px picture (the axe, and the chip broken off it)",
+  "scale": 2,
+  "pieces": "separate",
+  "parts": [
+    {"name": "axe", "regions": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], "recipe": "box", "depth": 2.0},
+    {"name": "chip", "rest": true, "recipe": "box", "depth": 1.5}
+  ]
+}

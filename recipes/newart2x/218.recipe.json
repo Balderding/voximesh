@@ -1,0 +1,8 @@
+{
+  "voximesh_recipe": 1,
+  "item": "some rubble, 76x32 picture (one low pile)",
+  "scale": 2,
+  "parts": [
+    {"name": "pile", "rest": true, "recipe": "puff", "depth": 3}
+  ]
+}

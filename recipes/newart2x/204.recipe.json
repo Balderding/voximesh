@@ -1,0 +1,8 @@
+{
+  "voximesh_recipe": 1,
+  "item": "piece of wood, 32 px picture (plank, 2x4 thickness)",
+  "scale": 2,
+  "parts": [
+    {"name": "plank", "rest": true, "recipe": "box", "depth": 2.5}
+  ]
+}

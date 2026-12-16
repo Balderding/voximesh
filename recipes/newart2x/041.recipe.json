@@ -1,0 +1,10 @@
+{
+  "voximesh_recipe": 1,
+  "item": "pairs of leather boots, 32 px picture (a pair: each boot its own body)",
+  "scale": 2,
+  "pieces": "separate",
+  "parts": [
+    {"name": "left boot", "regions": [1, 2, 5, 6, 7, 12, 14, 19, 22, 23, 25, 26], "recipe": "box", "depth": 2.4},
+    {"name": "right boot", "rest": true, "recipe": "box", "depth": 2.4}
+  ]
+}
