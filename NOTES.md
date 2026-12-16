@@ -315,3 +315,46 @@ Zero regressions at any size; floors 95/125/150 hold. Full suite green
    cases at 32/64 px): not started.
 3. Real-art verification (the 16-row `recipes/uwr` batch) was blocked at the approval
    gate overnight — see the morning checklist in `HANDOFF-2026-12-15-resume.md`.
+
+## 10. imp-tex report (session 3/4, merged as `773d436`)
+
+Full agent report: `X:\voximesh-wt\imp-tex\NOTES.md` (untracked). Condensed:
+
+Feature (`fc9b2d7`, parent `f45274b`): opt-in crate textures — `--crate-texture` (CLI) /
+`"crate_texture": true` (recipe, TOP_KEYS 16). Without it, every output is byte-identical.
+`CrateUV` (`src/texture.rs`) maps a written position + face normal back to the crate's
+drawn frame (near corner + 3 edges, imaged through `to_vox` and the `stand_up` turn):
+face pair from the normal (max |dot|), position from the orthogonal edge projections.
+A visible face samples its own sector of the drawn hexagon; a hidden face reuses the
+visible face's sector with sj mirrored (reads the same from outside either face of the
+pair; mirror edge j = min(others(a)), deterministic). Crate faces always take the
+atlas's front (left) half. `convert::stand_up_turn` recomputes the turn from the crate
+alone — `stand_up` itself untouched (byte-identical guarantee). Also: `--texture-square`
+added to OPTIONS (missing since imp-e; a forgotten value after it went uncaught).
+
+Design decisions worth keeping: the 6-face mapping inverts the pipeline by orthogonal
+edge projections; the hidden-face mirror choice is argued in the worktree report and
+pinned by a unit test; the stand_up-turn duplication is deliberate (agrees to ~1e-15,
+not bit-exact — the bounds it centres on are the eight corners' vs the mesh's).
+
+Bugs found and fixed while implementing: (1) `CrateUV::new` turned `near` but left
+`edge[a]` un-turned; (2) the mapping unit test used a probe point valid only for pair 0;
+(3) the CLI recipe-key test put `crate_texture` inside the part object (it is a
+top-level key; the parser rejects unknown part keys).
+
+Test status on `fc9b2d7`: bin 211 ok + the then-known pre-polish crate failure (fixed
+on the imp-g line since); cli 74 (new `crate_texture_flag`: gate ok, UVs all in the
+front atlas half, geometry identical to flat, byte-identical re-run, recipe-key run
+produces identical UVs + PNG bytes); docs 2; golden `040-crate` failed identically on
+clean `f45274b` (stale table — re-pinned on the imp-g line in `cde3976`).
+
+Merge into imp-g (`773d436`): conflicts in README + main.rs usage/options docs (both
+branches had documented `--texture-square`); took imp-tex's wording + the new
+`--crate-texture` lines. Suite on the merge: 214 unit + 74 cli + 191 crate_props-target
++ 2 docs + 3 golden, 0 failures; harness unchanged (feature off by default).
+
+Open items from the agent's report, dispositioned: golden staleness — resolved (`cde3976`);
+PLANK/DIAMOND debug prints — removed (`5940f1f`). Still open: nobody has eyeballed a
+textured crate (no viewer overnight) — worth a look at 040-crate with `--crate-texture`
+and a texture sheet; mixed/odd cases untested (several crates in one solid — first match
+wins; `--crate-texture` + `--texture-square` combined; crate row with other parts).
