@@ -358,3 +358,48 @@ PLANK/DIAMOND debug prints — removed (`5940f1f`). Still open: nobody has eyeba
 textured crate (no viewer overnight) — worth a look at 040-crate with `--crate-texture`
 and a texture sheet; mixed/odd cases untested (several crates in one solid — first match
 wins; `--crate-texture` + `--texture-square` combined; crate row with other parts).
+
+## 11. imp-perf report (session 4, merged as `d556216`)
+
+Goal: ~20% faster. Agent ran in `X:/voximesh-wt/imp-perf` off `f45274b`; six commits,
+all output-identical by construction and by measurement:
+
+- `6379b02` VXPERF instrumentation (`src/perf.rs`, env-gated, zero cost when off).
+- `2390cae` decimate: six output-identical optimisations (collapse-loop restructuring;
+  counters identical after each change: dec-best-n 144,256 / dec-valid-n 269,608).
+- `3f5da94` dc: mixed-flag flood + symmetric covariance eigen-solve.
+- `60be9ee` stage0: bbox pre-filter + sorted claim buckets.
+- `d568674` dc normal flood in parallel (chunked, disjoint output slots; spawn gate keeps
+  small items serial; workers = 2 spawns + main = 3 per item — brief's "max 3 threads"
+  read per-item; `--jobs` default unchanged).
+- `9ae6ef1` stage0 smooth-owner column loop in parallel (same pattern).
+
+Measured on the agent's branch vs a fresh `f45274b` base (interleaved medians of 15,
+`--jobs 2`): A32 −22.4%, B128 −23.4%, C32tex −21.1%, D128tex −21.3%; serial B128 −18.1%.
+All six workloads byte-identical; deterministic across `--jobs` 1/4/16.
+
+Merge into imp-g (`d556216`): one conflict, `src/job.rs` stand-up block — imp-perf wrapped
+it in a `perf!` timer, HEAD had added the crate-texture `crate_uv` block after it; kept
+both (timer first). Follow-up `6cf36a0`: the crate_props harness `#[path]`-includes the
+src modules, so `crate::perf!` needed the test crate's own `perf` module declared —
+added. Post-merge suite: 214 unit + 74 cli + 191 crate_props + 2 docs + 3 golden, all
+green; harness identical (bar 107/142/172, gate 184/183/194, built 191/191/198).
+
+Parent re-verification on the merged binary (interleaved medians of 5, `--jobs 2`,
+recipes confirmed identical between worktrees):
+- A32 (p4 `in`, uwr32): output byte-identical; 959 → 781 ms median = −18.6%.
+- B128 (p4 `in128`, uwr128): only 132-box differs, and it improved (sil 1.000 both,
+  colour 7 → 6) — the imp-g crate-fit changes doing their intended work on real art;
+  2019 → 1648 ms median = −18.4%.
+So the merged build keeps ≈ −18–19% wall-clock while additionally running the improved
+crate fit; the pure-perf round measured −21 to −23% with crate fit held constant.
+
+Scaling curve for the controller (agent, B128-class): jobs=1 2106 / 2 1769 / 4 1041 /
+8 779 / 16 727 ms (2.90× at 16). The largest remaining lever is the `--jobs` default,
+left unchanged per the brief's thread cap — morning decision for the user.
+
+Open items: VXPERF instrumentation merged (zero-cost when off; keep or strip before the
+final merge to main is a morning call, same bucket as the VXDBG eprintln cleanup);
+sliver-case refusals (pos==1 dots) still need sign-flip reconstruction; Task C single-
+crate depth false positives untouched; the 16-row real-art batch remains approval-
+blocked.
