@@ -111,6 +111,7 @@ All but `voximesh_recipe` and `parts` are optional. An unknown key is an error r
 | `band` | 0.5 | how far the smooth surface may move from the voxel surface, in sprite pixels (above 0 up to 0.5); smaller stays closer to the voxels |
 | `colour` | `part` | `part`: one flat colour per part, the part's representative tone (of the part's own colours, the one closest in sum to the part's mean colour in each 8 x 8 cell block of the sprite gate, so shading does not pull it to the darkest tone; black and dark-outline pixels left out); `gradient`: a 16-step gradient of the part's own tones |
 | `texture` | false | true: write the sprite's pixels as a texture, as `--texture` (either one turns it on) |
+| `crate_texture` | false | true: each face of a crate part is textured from the sprite region drawn for it, as `--crate-texture` (either one turns texture on) |
 | `soften` | 0 | 0 to 16. Above 0: outline stair steps up to N pixels long are straightened (for big pictures whose outlines step by several pixels; real corners stay) |
 
 ### Part keys
@@ -153,8 +154,8 @@ recipe can leave them out with `"drop"`. Bodies that would touch only at a corne
 ## Command line
 
 ```
-voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels] [--texture]
-voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels] [--texture]
+voximesh <sprite.png|in.vox> -o <outdir> [--recipe <file.json>] [--recipes <dir>] [--target uwr|blender] [--budget low|high|N] [--gate-pics <dir>] [--voxels] [--texture] [--texture-square N] [--crate-texture]
+voximesh --batch <folder|list.txt> -o <outdir> [--recipes <dir>] [--target ...] [--budget ...] [--jobs N] [--gate-pics <dir>] [--voxels] [--texture] [--texture-square N] [--crate-texture]
 voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] [--merge N]
 ```
 
@@ -171,6 +172,8 @@ voximesh --regions <sprite.png|in.vox> [--outline drop|keep] [--outline-dark N] 
 | `--gate-pics <dir>` | single, batch | folder of uwr's in-game 32x32 item pictures `<id>.png` for the sprite gate (see Gates); the env var `VOXIMESH_GATE_PICS` does the same and the flag wins. A folder that does not exist (or an empty value) is a usage error |
 | `--voxels` | single, batch | converted rows also write `<name>.stage0.vox`, the stage 0 voxels (every voxel in the exact colour of the sprite pixel in front of it), for looking at in a voxel editor or with `tools/compare.py --voxels` |
 | `--texture` | single, batch | converted rows also write `<name>.png`, the sprite's own pixels as a texture, and UVs (see Textures); same as the recipe key `"texture": true` |
+| `--texture-square N` | single, batch | the texture is a square `N x N` picture (N a power of two from 16 to 4096): the atlas enlarged by the largest whole factor that fits, the rest edge-extended; implies `--texture` |
+| `--crate-texture` | single, batch | recipe rows also texture each face of a crate part from the sprite region drawn for it (see Textures); implies `--texture`; same as the recipe key `"crate_texture": true` |
 | `--regions <sprite.png\|in.vox>` | alone | prints the region map of a sprite to stdout and exits 0; an unreadable input exits 1 with the reason. Takes only `--outline`, `--outline-dark` and `--merge` beside it |
 | `--outline drop\|keep` | `--regions` | outline rule of the map, default `drop` (the recipe key `outline`) |
 | `--outline-dark N` | `--regions` | 0 to 255, as the recipe key `outline_dark` |
@@ -236,6 +239,13 @@ With `--texture` (or the recipe key `"texture": true`) a converted row also writ
   take the nearest body colour. The right half also refills every near-black pixel
   (max(r, g, b) <= max(`outline_dark`, 40), lines drawn inside the picture too), so sides streak body colours,
   never black lines.
+- **Crates** (`--crate-texture` or the recipe key `"crate_texture": true`): each face of a crate part takes its
+  texture from the sprite region drawn for it. The near corner splits the drawn hexagon into three sectors, one
+  per visible face; the face's UVs map its corners onto its sector, so the drawing's own pixels (shading
+  included) show on the face. The three hidden faces sit opposite the visible ones: each reuses its visible
+  face's sector, mirrored along the sector's lower other edge, so the picture reads the same way from outside
+  either face of a pair. Crate faces always sample the front (left) half; every other face keeps the planar
+  projection above.
 - Slab rows (no recipe) are not textured. Without the option every output is byte-identical to a run of a
   version without textures. A row whose texture would overwrite its own input is an error.
 

@@ -741,6 +741,116 @@ fn texture_square_flag() {
     assert!(e.contains("--texture-square needs a power of two from 16 to 4096"), "{e}");
 }
 
+/// The 48 px crate drawing the unit tests gate on (the first case of
+/// crates_at_other_sizes_and_angles_pass_the_gate), redrawn here as a PNG: the hexagon
+/// silhouette split into the three visible faces' sectors, each face flat green/blue/red.
+fn crate_png(size: usize, dims: [f64; 3], yaw: f64, pitch: f64, near: (f64, f64)) -> Vec<u8> {
+    let (th, ph) = (yaw.to_radians(), pitch.to_radians());
+    let e = [
+        [dims[0] * th.cos(), dims[0] * th.sin() * ph.sin(), dims[0] * th.sin() * ph.cos()],
+        [-dims[1] * th.sin(), dims[1] * th.cos() * ph.sin(), dims[1] * th.cos() * ph.cos()],
+        [0.0, -dims[2] * ph.cos(), dims[2] * ph.sin()],
+    ];
+    let d = [(e[0][0], e[0][1]), (e[1][0], e[1][1]), (e[2][0], e[2][1])];
+    let cols = [[0u8, 255, 0, 255], [0, 0, 255, 255], [255, 0, 0, 255]];
+    let mut px = vec![[0u8, 0, 0, 0]; size * size];
+    for py in 0..size {
+        for x in 0..size {
+            let (xx, yy) = (x as f64 + 0.5 - near.0, (size - py) as f64 - 0.5 - near.1);
+            let mut best = (3usize, 0.0, 0.0, f64::NEG_INFINITY);
+            for a in 0..3 {
+                let (j, k) = [(1, 2), (0, 2), (0, 1)][a];
+                let det = d[j].0 * d[k].1 - d[j].1 * d[k].0;
+                if det.abs() < 1e-12 {
+                    continue;
+                }
+                let sj = (xx * d[k].1 - yy * d[k].0) / det;
+                let sk = (d[j].0 * yy - d[j].1 * xx) / det;
+                if sj.min(sk) > best.3 {
+                    best = (a, sj, sk, sj.min(sk));
+                }
+            }
+            if best.0 < 3 && best.1 <= 1.0 && best.2 <= 1.0 {
+                px[x + py * size] = cols[best.0];
+            }
+        }
+    }
+    rgba_png(size, size, &px)
+}
+
+#[test]
+fn crate_texture_flag() {
+    let d = tmp("crate_tex");
+    let recipe = r#"{"voximesh_recipe":1,"scale":1,"parts":[{"name":"p","rest":true,"recipe":"crate"}]}"#;
+    std::fs::write(
+        d.join("003-crate.png"),
+        crate_png(48, [18.0, 12.0, 10.0], 25.0, 30.0, (22.0, 26.0)),
+    )
+    .unwrap();
+    std::fs::write(d.join("003-crate.recipe.json"), recipe).unwrap();
+    let out = d.join("out");
+    let (code, e) = run(&[&s(&d.join("003-crate.png")), "-o", &s(&out), "--crate-texture"]);
+    assert_eq!(code, 0, "{e}");
+    let row = &rows(&out)[0];
+    // the crate passes the gate as before, and the textured model is scored too
+    assert_eq!(json_field(row, "status"), "ok", "{row}");
+    assert!(row.contains(r#""outputs": ["003.obj", "003.mtl", "003.png"]"#), "{row}");
+    assert!(row.contains("colour_textured"), "{row}");
+    let obj = std::fs::read_to_string(out.join("003.obj")).unwrap();
+    let mtl = std::fs::read_to_string(out.join("003.mtl")).unwrap();
+    assert_eq!(mtl.matches("newmtl ").count(), mtl.matches("map_Kd 003.png\n").count());
+    // every face carries UVs, and a crate face samples the atlas's front (left) half: the
+    // planar projection would put side faces in the right half
+    let (b, (nv, nvt)) = uv_bounds(&obj);
+    assert!(nvt >= nv && nvt >= 12);
+    assert!(b[1] <= 0.5 + 1e-9, "{b:?}");
+    // the geometry is the flat crate's: same vertices and faces, only UVs added
+    let flat = d.join("flat");
+    run(&[&s(&d.join("003-crate.png")), "-o", &s(&flat)]);
+    let fobj = std::fs::read_to_string(flat.join("003.obj")).unwrap();
+    assert!(!fobj.contains("vt ") && !flat.join("003.png").exists());
+    assert!(!rows(&flat)[0].contains("colour_textured"));
+    let strip = |o: &str| -> Vec<String> {
+        o.lines()
+            .filter(|l| !l.starts_with("vt ") && !l.starts_with('#'))
+            .map(|l| l.split(' ').map(|p| p.split('/').next().unwrap()).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    assert_eq!(strip(&obj), strip(&fobj));
+    // the gate scores the flat colours: the same numbers with and without the flag
+    let frow = &rows(&flat)[0];
+    for k in ["silhouette", "colour"] {
+        assert_eq!(json_field(row, k), json_field(frow, k), "{k}");
+    }
+    // two runs give the same bytes
+    let again = d.join("again");
+    run(&[&s(&d.join("003-crate.png")), "-o", &s(&again), "--crate-texture"]);
+    for f in ["003.obj", "003.mtl", "003.png"] {
+        assert_eq!(std::fs::read(out.join(f)).unwrap(), std::fs::read(again.join(f)).unwrap(), "{f}");
+    }
+    // the recipe key does the same as the flag
+    let d2 = tmp("crate_tex_key");
+    std::fs::write(
+        d2.join("004-crate.png"),
+        crate_png(48, [18.0, 12.0, 10.0], 25.0, 30.0, (22.0, 26.0)),
+    )
+    .unwrap();
+    std::fs::write(
+        d2.join("004-crate.recipe.json"),
+        r#"{"voximesh_recipe":1,"scale":1,"crate_texture":true,"parts":[{"name":"p","rest":true,"recipe":"crate"}]}"#,
+    )
+    .unwrap();
+    let out2 = d2.join("out");
+    let (code, e) = run(&[&s(&d2.join("004-crate.png")), "-o", &s(&out2)]);
+    assert_eq!(code, 0, "{e}");
+    assert!(rows(&out2)[0].contains("colour_textured"), "{}", &rows(&out2)[0]);
+    let vt = |o: &str| -> Vec<String> {
+        o.lines().filter(|l| l.starts_with("vt ")).map(|l| l.to_string()).collect()
+    };
+    assert_eq!(vt(&obj), vt(&std::fs::read_to_string(out2.join("004.obj")).unwrap()));
+    assert_eq!(std::fs::read(out.join("003.png")).unwrap(), std::fs::read(out2.join("004.png")).unwrap());
+}
+
 #[test]
 fn converted_gate_fail_row() {
     let d = tmp("conv_gatefail");

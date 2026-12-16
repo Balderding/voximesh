@@ -509,6 +509,59 @@ pub fn stand_up(mut c: Converted, so: &Solid) -> Converted {
     c
 }
 
+/// The rigid turn `stand_up` applies to a solid that is exactly one crate and nothing else, as
+/// (rotation rows, shift): a posed point q becomes R q + shift. None when `stand_up` would leave
+/// the mesh alone (any other solid). Recomputes the turn from the crate itself: for that solid
+/// the mesh vertices are the cuboid's corners and the cell vertices on their faces (all within
+/// the corners' bounds), so the bounds `stand_up` centres on are the corners' bounds, and the
+/// rotation is built from the crate's edges exactly as `stand_up` does. The crate texture maps
+/// written positions back through it; keep it in step with `stand_up`.
+pub fn stand_up_turn(so: &Solid) -> Option<([[f64; 3]; 3], [f64; 3])> {
+    let [cr] = so.crates.as_slice() else { return None };
+    if so.parts.len() != 3 { return None; }
+    // edges in voxel axes (x, y = depth, z = up), unit length
+    let unit = |e: [f64; 3]| { let v = [e[0], e[2], e[1]]; let l = dot3(v, v).sqrt(); v.map(|x| x / l) };
+    let (j, k) = Crate::others(cr.lid);
+    // the side face more turned to the camera: its near face's outward normal is -edge, t toward +
+    let tilt = |a: usize| cr.edge[a][2] / dot3(cr.edge[a], cr.edge[a]).sqrt();
+    let (front, third) = if tilt(j) >= tilt(k) { (j, k) } else { (k, j) };
+    let b = [unit(cr.edge[front]), unit(cr.edge[cr.lid]), unit(cr.edge[third])];
+    // targets: front edge leads away from the camera (+y), the lid's edge down (-z), the third
+    // edge along +-x, whichever keeps the turn a rotation (no mirror)
+    let det = |m: [[f64; 3]; 3]| dot3(m[0], [m[1][1]*m[2][2] - m[1][2]*m[2][1], m[1][2]*m[2][0] - m[1][0]*m[2][2], m[1][0]*m[2][1] - m[1][1]*m[2][0]]);
+    let sx = if det(b) > 0.0 { 1.0 } else { -1.0 };
+    let t = [[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [sx * det([[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]]), 0.0, 0.0]];
+    // R = sum_i t_i b_i^T, kept as rows so a caller can apply it to a point
+    let mut r = [[0.0; 3]; 3];
+    for (row, rv) in r.iter_mut().enumerate() {
+        for (col, v) in rv.iter_mut().enumerate() {
+            *v = (0..3).map(|i| t[i][row] * b[i][col]).sum();
+        }
+    }
+    // the cuboid's corners in voxel units, as add_crate builds them (x = u * scale,
+    // y = t * scale + y_mid, z = v * scale); stand_up's bounds are these corners' bounds
+    let scale = so.scale as f64;
+    let to_vox = |p: [f64; 3]| [p[0] * scale, p[2] * scale + so.y_mid, p[1] * scale];
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    let mut tlo = [f64::MAX; 3];
+    let mut thi = [f64::MIN; 3];
+    for i in 0..2 { for j2 in 0..2 { for k2 in 0..2 {
+        let q = to_vox(cr.point([i as f64, j2 as f64, k2 as f64]));
+        for a in 0..3 {
+            lo[a] = lo[a].min(q[a]);
+            hi[a] = hi[a].max(q[a]);
+        }
+        let p = [0, 1, 2].map(|a| (0..3).map(|c| r[a][c] * q[c]).sum::<f64>());
+        for a in 0..3 {
+            tlo[a] = tlo[a].min(p[a]);
+            thi[a] = thi[a].max(p[a]);
+        }
+    } } }
+    let shift = [(lo[0] + hi[0] - tlo[0] - thi[0]) / 2.0, (lo[1] + hi[1] - tlo[1] - thi[1]) / 2.0, lo[2] - tlo[2]];
+    Some((r, shift))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +753,37 @@ mod tests {
         let a = convert(&so2, &r2, 4096);
         let before = a.mesh.verts.clone();
         assert_eq!(stand_up(a, &so2).mesh.verts, before);
+    }
+
+    #[test]
+    fn stand_up_turn_matches_stand_up() {
+        let (s, _, _) = crate::stage0::test_crate_sprite();
+        let part = |extra: &str| format!(r#"{{"name":"p","rest":true,"recipe":"crate"{extra}}}"#);
+        // plain and with colour cells: the turn must be the same rigid turn stand_up applies
+        for extra in ["", r#","cells":4"#] {
+            let r = rc(1, "", &part(extra));
+            let so = build(&s, &r).unwrap();
+            let (rot, shift) = stand_up_turn(&so).expect("a lone crate turns");
+            let a = convert(&so, &r, 4096);
+            let before = a.mesh.verts.clone();
+            let stood = stand_up(a, &so);
+            let hand: Vec<[f64; 3]> = before
+                .iter()
+                .map(|p| {
+                    let q = [0, 1, 2].map(|i| (0..3).map(|c| rot[i][c] * p[c]).sum::<f64>());
+                    [q[0] + shift[0], q[1] + shift[1], q[2] + shift[2]]
+                })
+                .collect();
+            assert_eq!(stood.mesh.verts.len(), hand.len(), "{extra}");
+            for (i, (want, got)) in hand.iter().zip(stood.mesh.verts.iter()).enumerate() {
+                for c in 0..3 {
+                    assert!(
+                        (want[c] - got[c]).abs() < 1e-9,
+                        "vertex {i} axis {c}: stand_up {got:?} turn {want:?} ({extra})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -14,6 +14,17 @@ Everything since 0.2.0.
   copy with every near-black pixel refilled, so sides do not streak black lines. The Blender `.glb` embeds the
   PNG (NEAREST, clamp to edge). std-only PNG encoder (stored zlib blocks). Default off: every output
   byte-identical to before.
+- Crate textures: `--crate-texture` (CLI) or recipe key `"crate_texture": true` textures each face of a crate
+  part from the sprite region drawn for it. The near corner splits the drawn hexagon into three sectors, one
+  per visible face, and the face's UVs map its corners onto its sector's drawn pixels, so the drawing's own
+  shading shows on the face. The three hidden faces sit opposite the visible ones: each reuses its visible
+  face's sector, mirrored, so the picture reads the same from outside either face of a pair; crate faces
+  sample the atlas's front (left) half. Faces are matched from the face normal against the crate's drawn
+  edges, so a solid with crates and other parts textures every face to its own crate. Default off: every
+  output byte-identical.
+- `--texture-square N` (merged with imp-e, undocumented until now): the texture is a square `N x N` picture
+  (N a power of two from 16 to 4096), the atlas enlarged by the largest whole factor that fits; implies
+  `--texture`.
 - Dark outlines: recipe key `outline_dark` (and `--outline-dark` for `--regions`). Pixels with max(r, g, b) <= N
   that are 8-connected through such pixels to the background are the outline: dropped with `outline: drop`,
   ignored by the sprite gate like black, left out of part colours. Default 0 keeps the old pure-black rule.

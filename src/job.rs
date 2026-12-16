@@ -11,7 +11,7 @@ use crate::recipe::{self, Recipe};
 use crate::sprite::{flat_grid, Sprite};
 use crate::spritegate::{gate, ignore_scaled, ingame_reference, sprite_match, sprite_match_textured, with_ignored, Textured};
 use crate::stage0;
-use crate::texture::{atlas_of, is_side, planar_uv, Layout};
+use crate::texture::{atlas_of, is_side, planar_uv, CrateUV, Layout};
 use crate::vox;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -38,6 +38,9 @@ pub struct Cfg {
     pub texture: bool,
     /// `--texture-square N`: the texture is an N x N RGBA picture (turns `texture` on).
     pub texture_square: Option<usize>,
+    /// `--crate-texture`: each face of a crate part takes its texture from the sprite region drawn
+    /// for it instead of the planar projection (turns `texture` on).
+    pub crate_texture: bool,
 }
 
 /// The recipe of an input: `--recipe`; else `<recipes dir>/<stem>.recipe.json` when that file exists;
@@ -552,6 +555,14 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     let (limit, c, um, rep, sc, sc_orig, fails, tries) = chosen.expect("ladder has at least one budget");
     // a crate was gated as drawn; it is written standing level (a rigid turn of the gated mesh)
     let (c, um) = if so.crates.is_empty() { (c, um) } else { let c = crate::convert::stand_up(c, &so); let um = uwr_mesh(&c, &so); (c, um) };
+    // crate texture (opt-in): each face of a crate takes its texture from the sprite region drawn
+    // for it. The frames are built in the space the mesh was written in: voxel units after the
+    // turn above when it was applied; each writer undoes its own space map before asking.
+    let crate_uv = if (cfg.crate_texture || recipe.crate_texture) && !so.crates.is_empty() && !um.verts.is_empty() {
+        Some(CrateUV::new(&so, crate::convert::stand_up_turn(&so)))
+    } else {
+        None
+    };
     r.tries = tries;
     r.silhouette = Some(sc.silhouette);
     r.colour = Some(sc.colour);
@@ -586,7 +597,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     // front/back faces or for side faces (normals are kept by both space transforms).
     let png_name = texture_name(&stem);
     let mut layout = Layout::atlas(sprite.w, sprite.h);
-    let texture = if cfg.texture || recipe.texture || cfg.texture_square.is_some() {
+    let texture = if cfg.texture || recipe.texture || cfg.texture_square.is_some() || cfg.crate_texture || recipe.crate_texture {
         if let Some(side) = cfg.texture_square {
             layout = match Layout::square(sprite.w, sprite.h, side) {
                 Ok(l) => l,
@@ -608,7 +619,17 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     if let Some(t) = &texture {
         // the textured model as a reader shows it (uwr space, the texture file's own pixels and UVs)
         let s = 32.0 / sh;
-        let uv = |p: [f64; 3], n: [f64; 3]| layout.uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n));
+        let uv = |p: [f64; 3], n: [f64; 3]| {
+            // a crate face takes its UV from the drawn sector of its face; everything else the
+            // planar projection from the sprite camera. Undo the uwr space map first:
+            // x' = s*x - 16, y' = s*(y - y_mid), z' = s*z.
+            if let Some(cu) = &crate_uv {
+                if let Some(uv) = cu.uv([(p[0] + 16.0) / s, p[1] / s + so.y_mid, p[2] / s], n) {
+                    return layout.uv(uv, false);
+                }
+            }
+            layout.uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n))
+        };
         let px = layout.pixels(t);
         let tex = Textured { uv: &uv, w: layout.tex_w, h: layout.tex_h, px: &px };
         r.colour_textured = Some(sprite_match_textured(&um, ingame.as_ref().unwrap_or(&orig), &tex).colour);
@@ -623,6 +644,13 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
                     header.push(layout.describe(&png_name));
                     let s = 32.0 / sh;
                     let uv = |p: [f64; 3], n: [f64; 3]| {
+                        // a crate face takes its UV from the drawn sector of its face; everything
+                        // else the planar projection. Undo the uwr space map first.
+                        if let Some(cu) = &crate_uv {
+                            if let Some(uv) = cu.uv([(p[0] + 16.0) / s, p[1] / s + so.y_mid, p[2] / s], n) {
+                                return layout.uv(uv, false);
+                            }
+                        }
                         layout.uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n))
                     };
                     write_obj_textured(out_dir, &stem, &um, true, &header, uv, &png_name)
@@ -634,10 +662,19 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             match &texture {
                 None => write_obj(out_dir, &stem, &m, false, &[]).and_then(|_| write_glb(&out_dir.join(format!("{stem}.glb")), &m)),
                 Some(t) => {
-                    // to_blender_space moved x by -cx and z by -lo_z
+                    // to_blender_space moved x by -cx, y by -cy and z by -lo_z
                     let (lo, hi) = bounds(&out_mesh);
-                    let (cx, lz) = ((lo[0] + hi[0]) / 2.0, lo[2]);
-                    let uv = |p: [f64; 3], n: [f64; 3]| layout.uv(planar_uv([p[0] + cx, 0.0, p[2] + lz], sw, sh), is_side(n));
+                    let (cx, cy, lz) = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2]);
+                    let uv = |p: [f64; 3], n: [f64; 3]| {
+                        // a crate face takes its UV from the drawn sector of its face; everything
+                        // else the planar projection. Undo the translation first.
+                        if let Some(cu) = &crate_uv {
+                            if let Some(uv) = cu.uv([p[0] + cx, p[1] + cy, p[2] + lz], n) {
+                                return layout.uv(uv, false);
+                            }
+                        }
+                        layout.uv(planar_uv([p[0] + cx, 0.0, p[2] + lz], sw, sh), is_side(n))
+                    };
                     let png = layout.png(t);
                     write_obj_textured(out_dir, &stem, &m, false, &[], uv, &png_name)
                         .and_then(|_| write_glb_textured(&out_dir.join(format!("{stem}.glb")), &m, uv, &png))

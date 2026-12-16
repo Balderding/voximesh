@@ -71,14 +71,18 @@ pub struct Recipe {
     pub merge: u32,
     /// Also write the sprite's pixels as a texture (`<stem>.png`, OBJ with UVs); like `--texture`.
     pub texture: bool,
+    /// Like `"texture"`, but each face of a crate part takes its texture from the sprite region
+    /// drawn for it (its sector of the drawn hexagon) instead of the planar projection; the three
+    /// hidden faces reuse their visible face's sector, mirrored. Implies `"texture"`.
+    pub crate_texture: bool,
     /// Above 0: outlines are straightened over stair steps up to this many pixels long (for big
     /// pictures whose outlines step by several pixels); see `outline2d::soften_loops`.
     pub soften: f64,
 }
 
-const TOP_KEYS: [&str; 15] = [
+const TOP_KEYS: [&str; 16] = [
     "voximesh_recipe", "item", "scale", "outline", "pieces", "colour", "band", "floor_deg", "smooth", "parts", "drop",
-    "outline_dark", "merge", "texture", "soften",
+    "outline_dark", "merge", "texture", "soften", "crate_texture",
 ];
 const PART_KEYS: [&str; 6] = ["name", "regions", "colours", "rest", "recipe", "shift"];
 /// Every key some shape takes, and every shape name with its aliases (for guesses at a misspelt word).
@@ -419,8 +423,9 @@ pub fn parse_recipe(text_in: &str) -> Result<Recipe, String> {
         }
     };
     let texture = get("texture").map(|v| boolean("texture", v)).unwrap_or(Ok(false))?;
+    let crate_texture = get("crate_texture").map(|v| boolean("crate_texture", v)).unwrap_or(Ok(false))?;
     let soften = get("soften").map(|v| range("soften", v, 0.0, 16.0, false)).unwrap_or(Ok(0.0))?;
-    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, smooth, parts, drop, outline_dark, merge, texture, soften })
+    Ok(Recipe { scale, outline, pieces, colour, band, floor_deg, smooth, parts, drop, outline_dark, merge, texture, soften, crate_texture })
 }
 
 /// The region map the recipe sees (its outline rule, dark threshold and merge distance).
