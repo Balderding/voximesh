@@ -2,7 +2,6 @@
 //! one-voxel stairs become smooth slopes. Voxel v spans [v, v+1] on each axis.
 
 use crate::mesh::LabeledMesh;
-use std::collections::BTreeMap;
 
 /// Labelled occupancy, index `x + w*(y + d*z)`; label 0 = empty.
 pub struct Occ {
@@ -355,13 +354,18 @@ fn cell_components(filled: [bool; 8]) -> [u8; 8] {
             continue;
         }
         comp[c] = c as u8;
-        let mut stack = vec![c];
-        while let Some(x) = stack.pop() {
+        // every corner is pushed at most once
+        let mut stack = [c; 8];
+        let mut n = 1;
+        while n > 0 {
+            n -= 1;
+            let x = stack[n];
             for bit in [1usize, 2, 4] {
                 let y = x ^ bit;
                 if filled[y] && comp[y] == 255 {
                     comp[y] = c as u8;
-                    stack.push(y);
+                    stack[n] = y;
+                    n += 1;
                 }
             }
         }
@@ -377,6 +381,14 @@ fn cell_filled(o: &Occ, cell: [i32; 3]) -> [bool; 8] {
         *f = o.get(cell[0] + off[0], cell[1] + off[1], cell[2] + off[2]) != 0;
     }
     filled
+}
+
+/// A used cell: its surface patches (`cell_patches`) and the vertex of each patch met so far.
+struct CellVerts {
+    patches: [u8; 64],
+    count: usize,
+    patch: [u8; 4],
+    vert: [u32; 4],
 }
 
 fn uf_find(p: &mut [u8; 64], mut x: u8) -> u8 {
@@ -412,8 +424,15 @@ fn cell_patches(o: &Occ, cell: [i32; 3]) -> [u8; 64] {
             let base = t << k;
             let cyc = [base, base | 1 << u, base | 1 << u | 1 << v, base | 1 << v];
             let edge = |i: usize| key(cyc[i % 4], cyc[(i + 1) % 4]);
-            let cut: Vec<usize> = (0..4).filter(|&i| filled[cyc[i]] != filled[cyc[(i + 1) % 4]]).collect();
-            match cut.len() {
+            let mut cut = [0usize; 4];
+            let mut cuts = 0;
+            for i in 0..4 {
+                if filled[cyc[i]] != filled[cyc[(i + 1) % 4]] {
+                    cut[cuts] = i;
+                    cuts += 1;
+                }
+            }
+            match cuts {
                 2 => {
                     let (a, b) = (uf_find(&mut parent, edge(cut[0])), uf_find(&mut parent, edge(cut[1])));
                     parent[a.max(b) as usize] = a.min(b);
@@ -597,7 +616,8 @@ struct Dc {
 fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
     // crossings, in voxel order (z, y, x) then direction
     let mut crossings: Vec<Crossing> = Vec::new();
-    let mut cross_at: BTreeMap<([i32; 3], usize), usize> = BTreeMap::new();
+    // per voxel: index of its first crossing (its crossings follow in direction order)
+    let mut first_cross: Vec<u32> = vec![0; o.label.len()];
     for z in 0..o.h as i32 {
         for y in 0..o.d as i32 {
             for x in 0..o.w as i32 {
@@ -605,9 +625,9 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
                 if l == 0 {
                     continue;
                 }
+                first_cross[x as usize + o.w * (y as usize + o.d * z as usize)] = crossings.len() as u32;
                 for (dir, d) in DIRS.iter().enumerate() {
                     if o.get(x + d[0], y + d[1], z + d[2]) == 0 {
-                        cross_at.insert(([x, y, z], dir), crossings.len());
                         crossings.push(Crossing { a: [x, y, z], dir, label: l });
                     }
                 }
@@ -615,12 +635,30 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
         }
     }
 
-    // quads: one vertex per (cell, surface patch holding the crossing)
-    let mut vert_of: BTreeMap<([i32; 3], u8), u32> = BTreeMap::new();
+    assert!(crossings.len() < u32::MAX as usize / 4, "grid surface too large");
+    let is_crossing = |a: [i32; 3], dir: usize| -> bool {
+        let d = DIRS[dir];
+        o.get(a[0], a[1], a[2]) != 0 && o.get(a[0] + d[0], a[1] + d[1], a[2] + d[2]) == 0
+    };
+    // index of the crossing of voxel a in direction dir
+    let cross_at = |a: [i32; 3], dir: usize| -> Option<usize> {
+        if !is_crossing(a, dir) {
+            return None;
+        }
+        let before = (0..dir).filter(|&e| is_crossing(a, e)).count();
+        Some(first_cross[a[0] as usize + o.w * (a[1] as usize + o.d * a[2] as usize)] as usize + before)
+    };
+
+    // quads: one vertex per (cell, surface patch holding the crossing). Cells run from -1 to
+    // the grid size - 1 on every axis; `cell_slot` gives a used cell's index in `cells`.
+    let cell_dims = [o.w + 1, o.d + 1, o.h + 1];
+    let cell_at = |c: [i32; 3]| (c[0] + 1) as usize + cell_dims[0] * ((c[1] + 1) as usize + cell_dims[1] * (c[2] + 1) as usize);
+    let mut cell_slot: Vec<u32> = vec![u32::MAX; cell_dims[0] * cell_dims[1] * cell_dims[2]];
+    let mut cells: Vec<CellVerts> = Vec::new();
     let mut vert_cell: Vec<[i32; 3]> = Vec::new();
+    let mut vert_slot: Vec<u32> = Vec::new();
     let mut vert_cross: Vec<Vec<usize>> = Vec::new();
     let mut quads: Vec<[u32; 4]> = Vec::with_capacity(crossings.len());
-    let mut patch_cache: BTreeMap<[i32; 3], [u8; 64]> = BTreeMap::new();
     for (ci, c) in crossings.iter().enumerate() {
         let k = c.axis();
         let (u, v) = ((k + 1) % 3, (k + 2) % 3);
@@ -636,16 +674,26 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
             cell[v] = c.a[v] + dv;
             let ac = ((c.a[0] - cell[0]) + 2 * (c.a[1] - cell[1]) + 4 * (c.a[2] - cell[2])) as usize;
             let bc = ac ^ (1 << k);
-            let patches = patch_cache.entry(cell).or_insert_with(|| cell_patches(o, cell));
-            let patch = patches[ac.min(bc) * 8 + ac.max(bc)];
+            let at = cell_at(cell);
+            if cell_slot[at] == u32::MAX {
+                cell_slot[at] = cells.len() as u32;
+                cells.push(CellVerts { patches: cell_patches(o, cell), count: 0, patch: [0; 4], vert: [0; 4] });
+            }
+            let slot = cell_slot[at];
+            let cv = &mut cells[slot as usize];
+            let patch = cv.patches[ac.min(bc) * 8 + ac.max(bc)];
             debug_assert!(patch != 255);
-            let key = (cell, patch);
-            let vi = match vert_of.get(&key) {
-                Some(&i) => i,
+            let vi = match (0..cv.count).find(|&i| cv.patch[i] == patch) {
+                Some(i) => cv.vert[i],
                 None => {
                     let i = vert_cell.len() as u32;
-                    vert_of.insert(key, i);
+                    // a patch is a loop of 3 or more of the cell's 12 edges
+                    assert!(cv.count < 4, "more than 4 surface patches in a cell");
+                    cv.patch[cv.count] = patch;
+                    cv.vert[cv.count] = i;
+                    cv.count += 1;
                     vert_cell.push(cell);
+                    vert_slot.push(slot);
                     vert_cross.push(Vec::new());
                     i
                 }
@@ -660,31 +708,45 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
     }
 
     // adjacency: crossings whose quads share an edge
-    let mut edge_quads: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    let mut edge_quads: Vec<((u32, u32), u32)> = Vec::with_capacity(4 * quads.len());
     for (ci, q) in quads.iter().enumerate() {
         for n in 0..4 {
             let (a, b) = (q[n], q[(n + 1) % 4]);
-            edge_quads.entry((a.min(b), a.max(b))).or_default().push(ci);
+            edge_quads.push(((a.min(b), a.max(b)), ci as u32));
         }
     }
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); crossings.len()];
-    for list in edge_quads.values() {
-        for i in 0..list.len() {
-            for j in 0..list.len() {
-                if list[i] != list[j] {
-                    adj[list[i]].push(list[j]);
+    edge_quads.sort_unstable();
+    // (crossing, neighbour) pairs, sorted; adj_from[f]..adj_from[f + 1] are f's neighbours
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(edge_quads.len());
+    let mut from = 0;
+    while from < edge_quads.len() {
+        let to = from + edge_quads[from..].iter().take_while(|e| e.0 == edge_quads[from].0).count();
+        let list = &edge_quads[from..to];
+        for x in list {
+            for y in list {
+                if x.1 != y.1 {
+                    pairs.push((x.1, y.1));
                 }
             }
         }
+        from = to;
     }
-    for a in adj.iter_mut() {
-        a.sort_unstable();
-        a.dedup();
+    drop(edge_quads);
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut adj_from: Vec<usize> = vec![0; crossings.len() + 1];
+    for &(f, _) in &pairs {
+        adj_from[f as usize + 1] += 1;
     }
+    for f in 0..crossings.len() {
+        adj_from[f + 1] += adj_from[f];
+    }
+    let adj = |f: usize| pairs[adj_from[f]..adj_from[f + 1]].iter().map(|p| p.1 as usize);
 
     // runs and creases; runs[f][t] = length of the line of same-direction crossings through f
     // along axis t, found once per line from its first crossing
     let mut runs: Vec<[usize; 3]> = vec![[0; 3]; crossings.len()];
+    let mut line: Vec<usize> = Vec::new();
     for t in 0..3 {
         for f in 0..crossings.len() {
             let c = crossings[f];
@@ -693,15 +755,16 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
             }
             let mut prev = c.a;
             prev[t] -= 1;
-            if cross_at.contains_key(&(prev, c.dir)) {
+            if is_crossing(prev, c.dir) {
                 continue;
             }
-            let mut line = vec![f];
+            line.clear();
+            line.push(f);
             let mut a = c.a;
             loop {
                 a[t] += 1;
-                match cross_at.get(&(a, c.dir)) {
-                    Some(&g) => line.push(g),
+                match cross_at(a, c.dir) {
+                    Some(g) => line.push(g),
                     None => break,
                 }
             }
@@ -718,25 +781,28 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
     // normals
     let mut normals: Vec<[f64; 3]> = Vec::with_capacity(crossings.len());
     let mut stamp = vec![usize::MAX; crossings.len()];
+    let mut reached: Vec<usize> = Vec::new();
     for f in 0..crossings.len() {
-        let mut reached = vec![f];
+        // breadth first; reached[frontier..] is the last ring found
+        reached.clear();
+        reached.push(f);
         stamp[f] = f;
-        let mut frontier = vec![f];
+        let mut frontier = 0;
         for _ in 0..sp.normal_radius {
-            let mut next = Vec::new();
-            for &x in &frontier {
-                for &y in &adj[x] {
+            let end = reached.len();
+            for i in frontier..end {
+                let x = reached[i];
+                for y in adj(x) {
                     if stamp[y] != f && !crease(x, y) {
                         stamp[y] = f;
                         reached.push(y);
-                        next.push(y);
                     }
                 }
             }
-            if next.is_empty() {
+            if reached.len() == end {
                 break;
             }
-            frontier = next;
+            frontier = end;
         }
         let n0 = crossings[f].n0();
         if reached.iter().all(|&g| crossings[g].dir == crossings[f].dir) {
@@ -769,11 +835,7 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
 
     // vertices
     // Cells holding more than one vertex (pinch splits, flipped faces).
-    let mut per_cell: BTreeMap<[i32; 3], usize> = BTreeMap::new();
-    for cell in &vert_cell {
-        *per_cell.entry(*cell).or_insert(0) += 1;
-    }
-    let shared: Vec<bool> = vert_cell.iter().map(|c| per_cell[c] > 1).collect();
+    let shared: Vec<bool> = vert_slot.iter().map(|&s| cells[s as usize].count > 1).collect();
     // Separation direction of a vertex in a multi-vertex cell: its patch mean (mean of its
     // crossings' face centres) minus the mean of all that cell's patch means. The vertices of
     // one cell are pushed apart along these, so even symmetric pinches separate (two patches
@@ -791,21 +853,21 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
             c
         })
         .collect();
-    let mut cell_sum: BTreeMap<[i32; 3], [f64; 3]> = BTreeMap::new();
-    for (vi, cell) in vert_cell.iter().enumerate() {
-        let e = cell_sum.entry(*cell).or_insert([0.0; 3]);
+    let mut cell_sum: Vec<[f64; 3]> = vec![[0.0; 3]; cells.len()];
+    for (vi, &slot) in vert_slot.iter().enumerate() {
+        let e = &mut cell_sum[slot as usize];
         for k in 0..3 {
             e[k] += patch_mean[vi][k];
         }
     }
     let sep_dir: Vec<[f64; 3]> = (0..vert_cell.len())
         .map(|vi| {
-            let cell = vert_cell[vi];
             if !shared[vi] {
                 return [0.0; 3];
             }
-            let n = per_cell[&cell] as f64;
-            let cm = cell_sum[&cell];
+            let slot = vert_slot[vi] as usize;
+            let n = cells[slot].count as f64;
+            let cm = cell_sum[slot];
             let mut d = [0.0; 3];
             for k in 0..3 {
                 d[k] = patch_mean[vi][k] - cm[k] / n;

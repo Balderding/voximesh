@@ -859,12 +859,16 @@ fn ladder_stops() {
     let r = &rows(&out)[0];
     assert_eq!(code, 2, "{r}");
     assert_eq!(json_field(r, "status"), "gate-fail", "{r}");
-    // the surface is small, so L is the floor of 12; the ladder doubles up to 4096
+    // the surface is small, so L is the floor of 12; the ladder doubles toward 4096 but stops at
+    // the first budget that holds the mesh the decimator's free phase leaves (no bigger budget
+    // changes it)
+    let tris: usize = json_field(r, "triangles").parse().unwrap();
     let (mut n, mut b) = (1, 12usize);
-    while b < 4096 {
+    while b < tris {
         b = (b * 2).min(4096);
         n += 1;
     }
+    assert!(b < 4096, "{r}");
     assert_eq!(json_field(r, "tries"), n.to_string(), "{r}");
     assert!(out.join("206.obj").exists());
 }

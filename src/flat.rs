@@ -228,7 +228,7 @@ mod tests {
         let f = detect(&g).expect("flat");
         assert_eq!((f.y0, f.y1), (1, 1));
         let m = slab(&g, &f);
-        assert_eq!(meshcheck(&m), CheckReport { open_edges: 0, nonmanifold_edges: 0, triangles: 12, pieces: 1 });
+        assert_eq!(meshcheck(&m), CheckReport { open_edges: 0, nonmanifold_edges: 0, flipped_edges: 0, malformed: 0, triangles: 12, pieces: 1 });
         assert!(outward(&m));
         assert!(winding_consistent(&m));
         let mut lo = [f64::MAX; 3];

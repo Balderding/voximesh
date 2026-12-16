@@ -7,6 +7,11 @@ use std::collections::BTreeMap;
 pub struct CheckReport {
     pub open_edges: usize,
     pub nonmanifold_edges: usize,
+    /// Edges with two triangles that run it the same way (one of them is flipped).
+    pub flipped_edges: usize,
+    /// Faces with fewer than 3 vertices, a repeated vertex or a vertex the mesh does not have,
+    /// plus vertices with a non-finite coordinate.
+    pub malformed: usize,
     pub triangles: usize,
     pub pieces: usize,
 }
@@ -21,11 +26,24 @@ fn find(p: &mut [usize], mut x: usize) -> usize {
     x
 }
 
-/// Checks the triangulated mesh. Edges are counted by vertex index pairs.
+/// Checks the triangulated mesh. Edges are counted by vertex index pairs. Malformed faces are
+/// counted and left out of the rest of the check.
 pub fn meshcheck(m: &Mesh) -> CheckReport {
-    let t = m.triangulated();
+    let bad_face = |v: &[u32]| {
+        v.len() < 3 || v.iter().any(|&i| i as usize >= m.verts.len()) || (1..v.len()).any(|k| v[..k].contains(&v[k]))
+    };
+    let bad_faces = m.faces.iter().filter(|f| bad_face(&f.v)).count();
+    let malformed = bad_faces + m.verts.iter().filter(|p| !p.iter().all(|c| c.is_finite())).count();
+    let t = if bad_faces == 0 {
+        m.triangulated()
+    } else {
+        let mut good = m.clone();
+        good.faces.retain(|f| !bad_face(&f.v));
+        good.triangulated()
+    };
     let tris = t.faces.len();
-    let mut edges: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    // per edge: triangles on it, and how many of them run it from the lower index
+    let mut edges: BTreeMap<(u32, u32), (usize, usize)> = BTreeMap::new();
     let mut parent: Vec<usize> = (0..tris).collect();
     let mut first: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     for (ti, f) in t.faces.iter().enumerate() {
@@ -33,7 +51,9 @@ pub fn meshcheck(m: &Mesh) -> CheckReport {
             let a = f.v[k];
             let b = f.v[(k + 1) % 3];
             let key = if a < b { (a, b) } else { (b, a) };
-            *edges.entry(key).or_insert(0) += 1;
+            let e = edges.entry(key).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += (a < b) as usize;
             match first.get(&key) {
                 Some(&o) => {
                     let (ra, rb) = (find(&mut parent, o), find(&mut parent, ti));
@@ -49,15 +69,18 @@ pub fn meshcheck(m: &Mesh) -> CheckReport {
     }
     let pieces = (0..tris).filter(|&i| find(&mut parent, i) == i).count();
     CheckReport {
-        open_edges: edges.values().filter(|&&c| c == 1).count(),
-        nonmanifold_edges: edges.values().filter(|&&c| c > 2).count(),
+        open_edges: edges.values().filter(|e| e.0 == 1).count(),
+        nonmanifold_edges: edges.values().filter(|e| e.0 > 2).count(),
+        flipped_edges: edges.values().filter(|e| e.0 == 2 && e.1 != 1).count(),
+        malformed,
         triangles: tris,
         pieces,
     }
 }
 
 impl CheckReport {
-    /// uwr gates: 0 open edges, 0 non-manifold edges, <= 4096 triangles, one connected piece.
+    /// uwr gates: 0 open, non-manifold or flipped edges, nothing malformed, <= 4096 triangles,
+    /// one connected piece.
     pub fn uwr_ok(&self) -> Result<(), String> {
         self.uwr_ok_pieces(1)
     }
@@ -70,6 +93,12 @@ impl CheckReport {
         }
         if self.nonmanifold_edges != 0 {
             bad.push(format!("non-manifold edges {}", self.nonmanifold_edges));
+        }
+        if self.flipped_edges != 0 {
+            bad.push(format!("flipped edges {}", self.flipped_edges));
+        }
+        if self.malformed != 0 {
+            bad.push(format!("malformed faces or vertices {}", self.malformed));
         }
         if self.triangles > MAX_TRIANGLES {
             bad.push(format!("{} triangles > {}", self.triangles, MAX_TRIANGLES));
@@ -147,7 +176,7 @@ mod tests {
     #[test]
     fn cube_passes() {
         let r = meshcheck(&cube(0.0));
-        assert_eq!(r, CheckReport { open_edges: 0, nonmanifold_edges: 0, triangles: 12, pieces: 1 });
+        assert_eq!(r, CheckReport { open_edges: 0, nonmanifold_edges: 0, flipped_edges: 0, malformed: 0, triangles: 12, pieces: 1 });
         assert!(r.uwr_ok().is_ok());
     }
 
@@ -169,14 +198,49 @@ mod tests {
     }
 
     #[test]
+    fn flipped_face_is_caught() {
+        // every edge has two faces, but the flipped quad runs its four edges the same way as
+        // its neighbours: not an oriented surface (half the faces' outsides point in)
+        let mut m = cube(0.0);
+        m.faces[0].v.reverse();
+        let r = meshcheck(&m);
+        assert_eq!((r.open_edges, r.nonmanifold_edges, r.flipped_edges), (0, 0, 4), "{r:?}");
+        assert!(r.uwr_ok().is_err());
+    }
+
+    #[test]
+    fn malformed_faces_are_caught() {
+        // a face that repeats a vertex, and one that names a vertex the mesh does not have
+        for v in [vec![0, 0, 1], vec![0, 1, 1_000_000]] {
+            let mut m = cube(0.0);
+            let colour = m.faces[0].colour;
+            m.faces.push(crate::mesh::Face { v, colour });
+            let r = meshcheck(&m);
+            assert!(r.uwr_ok().is_err(), "{r:?}");
+        }
+        // a face with fewer than 3 vertices is not dropped silently
+        let mut m = cube(0.0);
+        let colour = m.faces[0].colour;
+        m.faces.push(crate::mesh::Face { v: vec![0, 1], colour });
+        assert!(meshcheck(&m).uwr_ok().is_err());
+    }
+
+    #[test]
+    fn non_finite_vertex_is_caught() {
+        let mut m = cube(0.0);
+        m.verts[0][1] = f64::NAN;
+        assert!(meshcheck(&m).uwr_ok().is_err());
+    }
+
+    #[test]
     fn over_budget() {
-        let r = CheckReport { open_edges: 0, nonmanifold_edges: 0, triangles: 4097, pieces: 1 };
+        let r = CheckReport { open_edges: 0, nonmanifold_edges: 0, flipped_edges: 0, malformed: 0, triangles: 4097, pieces: 1 };
         assert!(r.uwr_ok().unwrap_err().contains("4097 triangles > 4096"));
     }
 
     #[test]
     fn pieces_gate() {
-        let r = CheckReport { open_edges: 0, nonmanifold_edges: 0, triangles: 12, pieces: 3 };
+        let r = CheckReport { open_edges: 0, nonmanifold_edges: 0, flipped_edges: 0, malformed: 0, triangles: 12, pieces: 3 };
         assert!(r.uwr_ok_pieces(3).is_ok());
         assert!(r.uwr_ok().unwrap_err().contains("3 pieces (need 1)"));
     }
