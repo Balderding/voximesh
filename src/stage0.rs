@@ -786,31 +786,66 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[boo
         let strict: Vec<u16> = hit.iter().copied().filter(|&p| edge_dist(&part_loops[&(b, p)], u, v) > 1e-9).collect();
         Some(if strict.len() == 1 { strict[0] } else { hit[0] })
     };
-    let mut col_px = vec![u32::MAX; cw * ch];
-    for z in 0..ch {
-        for x in 0..cw {
-            let (u, v) = col_at(x, z, sc);
-            let i = x / scale + (h - 1 - z / scale) * w;
-            if dropped[i] {
-                continue;
-            }
-            let c = lab[i];
-            let b = if c != 0 && in_box((c - 1) as usize, u, v) && inside(&unions[c as usize - 1], u, v) {
-                c
-            } else if let Some(b) = (1..=nb as u32).find(|&b| b != c && in_box((b - 1) as usize, u, v) && inside(&unions[b as usize - 1], u, v)) {
-                b
-            } else {
-                continue;
-            };
-            let base = if b == c { Some(i) } else { nearest(b, i, u, v, None) };
-            let own = match (claim(b, i, u, v), base) {
-                (Some(p), Some(j)) if px_part[j] != p => nearest(b, i, u, v, Some(p)).or(base),
-                _ => base,
-            };
-            if let Some(j) = own {
-                col_px[x + cw * z] = j as u32;
+    // Columns are independent: every captured state is read-only and each column writes one
+    // slot, so the column range splits across worker threads and the owner map is identical
+    // for any thread count. Each worker returns its own rows (merged back in order below);
+    // workers are spawned only when the grid is big enough to amortise the spawn.
+    let body = |zlo: usize, zhi: usize| -> Vec<u32> {
+        if zhi <= zlo {
+            return Vec::new();
+        }
+        let mut out = vec![u32::MAX; cw * (zhi - zlo)];
+        for z in zlo..zhi {
+            for x in 0..cw {
+                let (u, v) = col_at(x, z, sc);
+                let i = x / scale + (h - 1 - z / scale) * w;
+                if dropped[i] {
+                    continue;
+                }
+                let c = lab[i];
+                let b = if c != 0 && in_box((c - 1) as usize, u, v) && inside(&unions[c as usize - 1], u, v) {
+                    c
+                } else if let Some(b) = (1..=nb as u32).find(|&b| b != c && in_box((b - 1) as usize, u, v) && inside(&unions[b as usize - 1], u, v)) {
+                    b
+                } else {
+                    continue;
+                };
+                let base = if b == c { Some(i) } else { nearest(b, i, u, v, None) };
+                let own = match (claim(b, i, u, v), base) {
+                    (Some(p), Some(j)) if px_part[j] != p => nearest(b, i, u, v, Some(p)).or(base),
+                    _ => base,
+                };
+                if let Some(j) = own {
+                    out[x + cw * (z - zlo)] = j as u32;
+                }
             }
         }
+        out
+    };
+    let col_px;
+    let workers = if cw * ch >= 4096 { 3 } else { 1 };
+    if workers == 1 {
+        col_px = body(0, ch);
+    } else {
+        let merged = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for t in 1..workers {
+                let zlo = (t * ch) / workers;
+                let zhi = ((t + 1) * ch) / workers;
+                let b = &body;
+                handles.push(s.spawn(move || b(zlo, zhi)));
+            }
+            let mut parts = vec![body(0, ch / workers)];
+            for jh in handles {
+                parts.push(jh.join().expect("colpx worker panicked"));
+            }
+            let mut all = Vec::with_capacity(cw * ch);
+            for p in parts {
+                all.extend_from_slice(&p);
+            }
+            all
+        });
+        col_px = merged;
     }
     col_px
 }
