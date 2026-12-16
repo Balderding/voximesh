@@ -378,11 +378,12 @@ fn crate_props_128_px() {
     props(128, 0xC0FF_EE00_0000_0128, FLOOR_128);
 }
 
-// Calibrated on the pre-polish fit (f45274b, 200 cases/size, seeds above). Observed bar passes
-// (silhouette >= 0.97 and colour <= 20): 32 px = 106, 64 px = 132, 128 px = 165. The floors sit
-// at roughly two-thirds of those counts so the suite is a loose regression guard: it passes now,
-// stays green as the parent's polish improves the fit, and still trips if a change regresses a
-// whole batch. See NOTES.md for the full distribution and the worst cases behind these numbers.
-const FLOOR_32: usize = 70;
-const FLOOR_64: usize = 88;
-const FLOOR_128: usize = 110;
+// Calibrated on the polished fit (cde3976 + merge, 200 cases/size, seeds above). Observed bar
+// passes (silhouette >= 0.97 and colour <= 20): 32 px = 106, 64 px = 139, 128 px = 169. The
+// pre-polish fit (f45274b) gave 106 / 132 / 165: the gate-cell polish lifts 64 and 128 px and
+// leaves 32 px alone (sprites up to 32 px skip it). The floors sit at roughly nine-tenths of the
+// observed counts: a loose regression guard that locks in the polish and still trips if a change
+// regresses a whole batch. See NOTES.md for the full distribution and the worst cases.
+const FLOOR_32: usize = 95;
+const FLOOR_64: usize = 125;
+const FLOOR_128: usize = 150;
