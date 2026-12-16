@@ -41,18 +41,20 @@ pub fn prepare(so: &Solid, r: &Recipe, budgets: &[usize]) -> Prepared {
     // bounds per body: lo, hi (inclusive) voxel coordinates
     let mut bounds: BTreeMap<u16, ([usize; 3], [usize; 3])> = BTreeMap::new();
     let mut pair_set: BTreeMap<(u16, u16), u16> = BTreeMap::new();
-    for (i, (&b, &pt)) in so.body.iter().zip(&so.part).enumerate() {
-        if b == 0 || pt == 0 {
-            continue;
+    crate::perf!("bounds", {
+        for (i, (&b, &pt)) in so.body.iter().zip(&so.part).enumerate() {
+            if b == 0 || pt == 0 {
+                continue;
+            }
+            let c = [i % w, (i / w) % d, i / (w * d)];
+            let e = bounds.entry(b).or_insert((c, c));
+            for k in 0..3 {
+                e.0[k] = e.0[k].min(c[k]);
+                e.1[k] = e.1[k].max(c[k]);
+            }
+            pair_set.insert((b, pt), 0);
         }
-        let c = [i % w, (i / w) % d, i / (w * d)];
-        let e = bounds.entry(b).or_insert((c, c));
-        for k in 0..3 {
-            e.0[k] = e.0[k].min(c[k]);
-            e.1[k] = e.1[k].max(c[k]);
-        }
-        pair_set.insert((b, pt), 0);
-    }
+    });
     // a crate body is written as its exact cuboid (below), not contoured from its voxels
     for c in &so.crates {
         bounds.remove(&c.body);
@@ -67,7 +69,7 @@ pub fn prepare(so: &Solid, r: &Recipe, budgets: &[usize]) -> Prepared {
     }
 
     let mut lm = LabeledMesh::default();
-    for (&b, &(lo, hi)) in &bounds {
+    crate::perf!("dc", for (&b, &(lo, hi)) in &bounds {
         // origin = lo - 1, size = extent + 2 (one empty voxel on every side)
         let dims = [hi[0] - lo[0] + 3, hi[1] - lo[1] + 3, hi[2] - lo[2] + 3];
         let mut label = vec![0u16; dims[0] * dims[1] * dims[2]];
@@ -88,7 +90,7 @@ pub fn prepare(so: &Solid, r: &Recipe, budgets: &[usize]) -> Prepared {
         lm.verts.extend(m.verts.iter().map(|v| [v[0] + off[0], v[1] + off[1], v[2] + off[2]]));
         lm.tris.extend(m.tris.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
         lm.label.extend(m.label.iter().map(|&l| l - 1));
-    }
+    });
     #[cfg(test)]
     let triangles_before = lm.tris.len();
 
@@ -101,19 +103,19 @@ pub fn prepare(so: &Solid, r: &Recipe, budgets: &[usize]) -> Prepared {
     let each = if lm.tris.is_empty() {
         budgets.iter().map(|_| (lm.clone(), 0)).collect()
     } else {
-        let band = BandField::new(&all, p.band);
-        let out = OutwardField::new(&all, r.scale);
+        let band = crate::perf!("fields", BandField::new(&all, p.band));
+        let out = crate::perf!("fields", OutwardField::new(&all, r.scale));
         drop(all);
         let left: Vec<usize> = budgets.iter().map(|b| b.saturating_sub(crate_tris)).collect();
-        decimate_each(&lm, &left, &|v| band.get(v), &|v| out.get(v))
+        crate::perf!("decimate", decimate_each(&lm, &left, &|v| band.get(v), &|v| out.get(v)))
     };
     let meshes = budgets
         .iter()
         .zip(each)
         .map(|(&b, (mut m, steps))| {
-            for c in &so.crates {
+            crate::perf!("crates", for c in &so.crates {
                 add_crate(&mut m, c, so.scale as f64, so.y_mid, [0, 1, 2].map(|a| pair_set[&(c.body, c.parts[a])]));
-            }
+            });
             (b, m, steps)
         })
         .collect();

@@ -672,17 +672,17 @@ pub fn decimate_each(
     };
 
     let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
-    for &(a, b) in edge_tris.keys() {
+    crate::perf!("dec-heap-init", for &(a, b) in edge_tris.keys() {
         if let Some(c) = s.cost(a, b) {
             heap.push(entry(&s, c, a, b));
         }
-    }
+    });
 
     let mut tris = nt;
     let mut steps = 0;
     let mut out: Vec<Option<(LabeledMesh, usize)>> = vec![None; budgets.len()];
     let lowest = budgets.iter().copied().min().unwrap_or(0);
-    while let Some(Reverse((bits, len_bits, a, b, va, vb))) = heap.pop() {
+    crate::perf!("dec-loop", while let Some(Reverse((bits, len_bits, a, b, va, vb))) = heap.pop() {
         if !s.alive_v[a as usize] || !s.alive_v[b as usize] || s.version[a as usize] != va || s.version[b as usize] != vb {
             continue;
         }
@@ -702,7 +702,7 @@ pub fn decimate_each(
             // every budget not yet served that this count meets stops here
             for (k, &budget) in budgets.iter().enumerate() {
                 if out[k].is_none() && tris <= budget {
-                    out[k] = Some((compact(&s, &m.label), steps));
+                    out[k] = Some((crate::perf!("dec-compact", compact(&s, &m.label)), steps));
                 }
             }
             if tris <= lowest {
@@ -731,11 +731,11 @@ pub fn decimate_each(
                 }
             }
         }
-    }
+    });
 
     for o in &mut out {
         if o.is_none() {
-            *o = Some((compact(&s, &m.label), steps));
+            *o = Some((crate::perf!("dec-compact", compact(&s, &m.label)), steps));
         }
     }
     out.into_iter().map(|o| o.expect("every budget served")).collect()

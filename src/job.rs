@@ -283,6 +283,7 @@ fn is_vox(p: &Path) -> bool {
 
 fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg) -> JobResult {
     let mut r = JobResult::new(input, "error", "");
+    crate::perf::set_item(&stem_of(input));
     // stale results of an earlier run go first, whatever this run ends up writing
     if let Ok(stem) = out_stem(input, target) {
         if let Err(e) = clear_outputs(out_dir, &stem, target, input, cfg.texture || cfg.texture_square.is_some()) {
@@ -295,7 +296,7 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg
     }
     let near = near_recipe(input, cfg);
     let g = if is_vox(input) {
-        let model = match vox::read(input) {
+        let model = match crate::perf!("read", vox::read(input)) {
             Ok(m) => m,
             Err(e) => {
                 r.reason = e;
@@ -307,7 +308,7 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg
         Grid::from_model(&model)
     } else {
         r.warnings.extend(near);
-        match Sprite::read(input).and_then(|s| flat_grid(&s)) {
+        match crate::perf!("read", Sprite::read(input).and_then(|s| flat_grid(&s))) {
             Ok(g) => g,
             Err(e) => {
                 r.reason = e;
@@ -321,7 +322,7 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg
         r.reason = "model has no voxels".into();
         return r;
     }
-    let f = match detect(&g) {
+    let f = match crate::perf!("detect", detect(&g)) {
         Some(f) => f,
         None => {
             r.status = "needs-approach-a".into();
@@ -336,7 +337,7 @@ fn work(input: &Path, out_dir: &Path, target: Target, budget: &Budget, cfg: &Cfg
             return r;
         }
     };
-    let mesh = slab(&g, &f);
+    let mesh = crate::perf!("slab", slab(&g, &f));
     let rep_vox = meshcheck(&mesh);
     if mesh.faces.is_empty() {
         r.status = "empty".into();
@@ -443,39 +444,39 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             return r;
         }
     };
-    let sprite = match Sprite::read(input) {
+    let sprite = match crate::perf!("read", Sprite::read(input)) {
         Ok(s) => s,
         Err(e) => {
             r.reason = e;
             return r;
         }
     };
-    let recipe: Recipe = match recipe::load(rp) {
+    let recipe: Recipe = match crate::perf!("recipe", recipe::load(rp)) {
         Ok(x) => x,
         Err(e) => {
             r.reason = name_recipe(e, &r.recipe);
             return r;
         }
     };
-    let so = match stage0::build(&sprite, &recipe) {
+    let so = match crate::perf!("stage0", stage0::build(&sprite, &recipe)) {
         Ok(s) => s,
         Err(e) => {
             r.reason = name_recipe(e, &r.recipe);
             return r;
         }
     };
-    let rmap = match recipe::regions_of(&sprite, &recipe) {
+    let rmap = match crate::perf!("regions", recipe::regions_of(&sprite, &recipe)) {
         Ok(m) => m,
         Err(e) => {
             r.reason = name_recipe(e, &r.recipe);
             return r;
         }
     };
-    if let Err(e) = stage0::front_ok(&so, &sprite, &rmap) {
+    if let Err(e) = crate::perf!("front", stage0::front_ok(&so, &sprite, &rmap)) {
         r.reason = format!("stage 0 front: {e}");
         return r;
     }
-    let surf = solid_surface_cells(&so) / (so.scale * so.scale);
+    let surf = crate::perf!("surface-cells", solid_surface_cells(&so)) / (so.scale * so.scale);
     let first = match target {
         Target::Uwr => budget_limit(budget, target, surf).min(4096),
         Target::Blender => budget_limit(budget, target, surf),
@@ -513,20 +514,20 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         }
     });
     let mut chosen = None;
-    let prep = prepare(&so, &recipe, &ladder);
+    let prep = crate::perf!("prepare", prepare(&so, &recipe, &ladder));
     for (i, &limit) in ladder.iter().enumerate() {
-        let c = prep.convert(&so, &recipe, limit);
+        let c = crate::perf!("try-convert", prep.convert(&so, &recipe, limit));
         if c.mesh.faces.is_empty() {
             r.status = "empty".into();
             r.reason = "mesh has no faces".into();
             r.tries = i + 1;
             return r;
         }
-        let um = uwr_mesh(&c, &so);
-        let rep = meshcheck(&um);
-        let sc_orig = sprite_match(&um, &orig);
+        let um = crate::perf!("try-uwr-mesh", uwr_mesh(&c, &so));
+        let rep = crate::perf!("try-meshcheck", meshcheck(&um));
+        let sc_orig = crate::perf!("try-gate", sprite_match(&um, &orig));
         let sc = match &ingame {
-            Some(p) => sprite_match(&um, p),
+            Some(p) => crate::perf!("try-gate2", sprite_match(&um, p)),
             None => sc_orig,
         };
         let mut fails: Vec<String> = Vec::new();
@@ -551,7 +552,16 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
     }
     let (limit, c, um, rep, sc, sc_orig, fails, tries) = chosen.expect("ladder has at least one budget");
     // a crate was gated as drawn; it is written standing level (a rigid turn of the gated mesh)
-    let (c, um) = if so.crates.is_empty() { (c, um) } else { let c = crate::convert::stand_up(c, &so); let um = uwr_mesh(&c, &so); (c, um) };
+    let (c, um) = if so.crates.is_empty() {
+        (c, um)
+    } else {
+        let (c, um) = crate::perf!("stand-up", {
+            let c = crate::convert::stand_up(c, &so);
+            let um = uwr_mesh(&c, &so);
+            (c, um)
+        });
+        (c, um)
+    };
     r.tries = tries;
     r.silhouette = Some(sc.silhouette);
     r.colour = Some(sc.colour);
@@ -600,7 +610,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             fail_stage(&mut r, format!("texture {png_name} would overwrite the input"));
             return r;
         }
-        Some(atlas_of(&sprite, recipe.outline_dark))
+        Some(crate::perf!("texture", atlas_of(&sprite, recipe.outline_dark)))
     } else {
         None
     };
@@ -611,9 +621,9 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         let uv = |p: [f64; 3], n: [f64; 3]| layout.uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n));
         let px = layout.pixels(t);
         let tex = Textured { uv: &uv, w: layout.tex_w, h: layout.tex_h, px: &px };
-        r.colour_textured = Some(sprite_match_textured(&um, ingame.as_ref().unwrap_or(&orig), &tex).colour);
+        r.colour_textured = Some(crate::perf!("tex-gate", sprite_match_textured(&um, ingame.as_ref().unwrap_or(&orig), &tex)).colour);
     }
-    let written: Result<(), String> = match target {
+    let written: Result<(), String> = crate::perf!("write", match target {
         Target::Uwr => {
             let mut header = uwr_header(&stem, &um, rep.open_edges);
             header.push(format!("converted: recipe {}, parts {}, bodies {}", r.recipe, recipe.parts.len(), c.bodies));
@@ -644,7 +654,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
                 }
             }
         }
-    };
+    });
     let written = written.and_then(|_| match &texture {
         None => Ok(()),
         Some(t) => std::fs::write(out_dir.join(&png_name), layout.png(t)).map_err(|e| format!("{png_name}: {e}")),

@@ -11,6 +11,7 @@ mod mesh;
 mod out_glb;
 mod out_obj;
 mod outline2d;
+mod perf;
 mod png;
 mod quads;
 mod recipe;
@@ -274,6 +275,7 @@ fn main() {
     std::panic::set_hook(Box::new(|info| job::note_panic(info.location().map(|l| format!("{}:{}", l.file(), l.line())))));
     let results = job::run_batch(&inputs, &out, target, &budget, njobs, &cfg);
     std::panic::set_hook(old_hook);
+    perf::dump();
     if let Err(e) = job::write_reports(&out, &results, njobs) {
         eprintln!("voximesh: {e}");
         std::process::exit(1);
