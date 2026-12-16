@@ -247,3 +247,71 @@ files; README out of scope), so both are reported here instead.
   forbidden. The duplicate-test side effect is documented in the file header and here.
 - **Analysis scratch** (captures + python) lives in `L:/tmp/voximesh/imp-prop/` per the brief
   (scratch off C:, off-repo); the repo gains exactly two files: `tests/crate_props.rs`, `NOTES.md`.
+
+## 9. imp-fit report (session 4, 2026-12-16)
+
+The agent ran out of context (131051/131072 tokens) after task A and the task-B diagnosis;
+the parent took over and finished task B. Commits: `f464af8` scan test, `cd07b5b` task-A
+revert (diagnostics kept), `ad56c91` corner fix, `81a9779` hot-loop gate.
+
+### Task A — face-colour/purity tie-break: measured negative result, reverted
+
+Implemented a purity tie-break (share of each face's sector pixels carrying its dominant
+colour) and measured it on the harness's six replayed worst cases, then reverted:
+
+- On the 64 px (8,37,10) worst case purity TIED exactly (both candidates all-red,
+  wpur=0.817 — no signal to break the tie with).
+- It inverted two already-correct variance decisions:
+  32 px (21,13,22): near_err 9.28 -> 19.51; 64 px (54,9,22): near_err 7.16 -> 48.75.
+
+Conclusion: keep the colour-variance ranking. Corner ambiguity is not resolvable by colour
+purity because the worst-case candidates are mono-coloured. The purity fields (wpur/fpur/
+modes/sect_px/sect_bg) stay as VXDBG-only diagnostics; `81a9779` keeps the sector test and
+histogram out of the hot loop (they ran unconditionally, only the printing was gated).
+
+Brief corrections found along the way: the brief said "rank by drawn area" but the source
+ranks by colour variance (source authoritative); the brief said 41 refusals, measured 42
+at HEAD (39 six-corner + 3 depth).
+
+### Task B — thin-face corner refusals: diagnosed and fixed
+
+Diagnosis (scan test `crate_fit_dbg_refusals`, `f464af8`; reproduces the harness case
+generation verbatim, MARGIN = 1.0, VXDBG-gated):
+
+- All 39 six-corner refusals are candidate-loop rejections: BOTH candidates fail the
+  "corner not obtuse" test (156 lines over 78 candidate evaluations; zero coverage-gate
+  rejections, zero "fewer than six corners").
+- Dot bands: 88 lines in the margin band [-0.02, 0), 68 lines acute (0, +0.089].
+- Root cause: the depth equation d_i.d_j + z_i z_j = 0 keeps a real solution with all
+  z > 0 when the three pairwise dots are all negative OR two positive and one negative
+  (an extreme pose or thin face turns one projected angle sharp while the drawing is
+  still a true box). The old all-obtuse test with its -0.02 margin refused both kinds.
+
+Fix (`ad56c91`): sign-pattern criterion — accept pos == 0 or pos == 2 positive dots,
+with no dot within 1e-9 of zero (degenerate: the depth equation has no solution).
+
+Measured (VXPROP=1, 200 cases/size, vs baseline `0835375`):
+
+| metric | 32 px | 64 px | 128 px |
+|---|---|---|---|
+| bar passes | 106 -> 107 | 139 -> 142 | 169 -> 172 |
+| gate passes | 175 -> 184 | 177 -> 183 | 190 -> 194 |
+| built | 182 -> 191 | 183 -> 191 | 193 -> 198 |
+| crate_fit refusals (scan, total 39 -> 16) | 16 -> 7 | 16 -> 7 | 7 -> 2 |
+
+Every one of the 26 newly built cases passes the game gate; 7 pass the stricter bar.
+Zero regressions at any size; floors 95/125/150 hold. Full suite green
+(212 unit + 73 cli + 190 crate_props-target + 2 docs + 3 golden).
+
+### Remaining work (morning)
+
+1. 13 sliver-case corner refusals left: pos == 1 patterns with a positive dot up to
+   +0.089 (median +0.015, min +0.001). Recovering them needs sign-flip reconstruction
+   (solve the sixth corner from the box constraint instead of the noisy fit) — a deeper
+   change than tonight's sign criterion. Tolerance analysis: tol=0.02 covers 32/52,
+   tol=0.05 covers 40/52 candidate lines (scripts in
+   `O:/appsnotonc/hermes/cache/scratch/parse_refusals*.py`).
+2. Task C — depth false positives ("parts do not touch in depth (check shift)", a few
+   cases at 32/64 px): not started.
+3. Real-art verification (the 16-row `recipes/uwr` batch) was blocked at the approval
+   gate overnight — see the morning checklist in `HANDOFF-2026-12-15-resume.md`.
