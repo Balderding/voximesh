@@ -4,9 +4,9 @@
 //! mean (`care = ~blk`, `body = body & care`: outline, interior and separator lines alike), while the
 //! model's colour mean takes every covered pixel, also those over black sprite pixels
 //! (sprite_match.py averages `rgb[block][m1]` with `m1 = cov`).
-//! A sprite taller than 32 px is scored on the same 32-row grid by area: a cell is body when at least half of its
-//! pixels are body pixels (the rule the model's coverage uses), not cared about when it reaches half only with
-//! black (outline, ignored) pixels, else empty; its colour is the mean of its body pixels.
+//! A sprite taller than 32 px is scored on the same 32-row grid with the model's coverage rule: a cell is body when
+//! at least half of its 4 x 4 sub-samples (the model's own points) fall on body pixels, not cared about when it
+//! reaches half only with black (outline, ignored) pixels, else empty; its colour is the mean of its body samples.
 
 use crate::mesh::Mesh;
 use crate::sprite::Sprite;
@@ -72,38 +72,43 @@ fn score(m: &Mesh, s: &Sprite, tex: Option<&Textured>) -> SpriteScore {
             }
         }
     } else {
-        // a larger sprite: a picture pixel is a cell of several sprite pixels, judged by area with the model's
-        // own coverage rule (covered = at least half). Body = at least half of the cell is body pixels; black
+        // a larger sprite: a picture pixel is a cell of several sprite pixels, judged with the model's own
+        // coverage rule at the model's own sub-sample points: each of the cell's 4 x 4 sub-samples reads the
+        // sprite pixel under it, and the cell is body when at least half of them are body pixels. Black
         // (outline, ignored) pixels count neither way, so a cell that reaches half only with them is not cared
-        // about; everything else is empty. One sampled pixel per cell (the rule above) calls a cell of a thin
-        // part body or outline by the luck of its middle pixel, so even the exact shape scored below 1.
-        let (mut nb, mut nk, mut nall) = (vec![0u32; cols * rows], vec![0u32; cols * rows], vec![0u32; cols * rows]);
-        for py in 0..s.h {
-            let r = (((py as f64 + 0.5) * sx).floor() as usize).min(rows - 1);
-            for px in 0..s.w {
-                let x = (((px as f64 + 0.5) * sx).floor() as usize).min(cols - 1);
-                let p = s.px[px + py * s.w];
+        // about; everything else is empty. Its colour is the mean of its body samples. At 128 px every sprite
+        // pixel is one sub-sample (the cell's pixel count by area); where a cell is not a whole number of
+        // sprite pixels (80 px: 2.5) the same points as the model's keep a straight edge from being judged by
+        // one rule on the model and another on the sprite. One sampled pixel per cell (the rule above) calls a
+        // cell of a thin part body or outline by the luck of its middle pixel.
+        let at = |c: usize, k: usize, n: usize| (((c as f64 + (k as f64 + 0.5) / SUB as f64) / sx).floor() as usize).min(n - 1);
+        for r in 0..rows {
+            for x in 0..cols {
+                let (mut nb, mut nk) = (0usize, 0usize);
                 let i = x + r * cols;
-                nall[i] += 1;
-                if p[3] == 0 {
-                    continue;
-                }
-                if p[0] as u32 + p[1] as u32 + p[2] as u32 == 0 {
-                    nk[i] += 1;
-                } else {
-                    nb[i] += 1;
-                    for c in 0..3 {
-                        sprite_rgb[i][c] += p[c] as f64;
+                for j in 0..SUB {
+                    let syp = at(r, j, s.h);
+                    for k in 0..SUB {
+                        let p = s.px[at(x, k, s.w) + syp * s.w];
+                        if p[3] == 0 {
+                            continue;
+                        }
+                        if p[0] as u32 + p[1] as u32 + p[2] as u32 == 0 {
+                            nk += 1;
+                        } else {
+                            nb += 1;
+                            for c in 0..3 {
+                                sprite_rgb[i][c] += p[c] as f64;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        for i in 0..cols * rows {
-            body[i] = nb[i] > 0 && nb[i] * 2 >= nall[i];
-            care[i] = body[i] || (nb[i] + nk[i]) * 2 < nall[i].max(1);
-            if nb[i] > 0 {
-                for c in 0..3 {
-                    sprite_rgb[i][c] /= nb[i] as f64;
+                body[i] = nb > 0 && nb * 2 >= SUB * SUB;
+                care[i] = body[i] || (nb + nk) * 2 < SUB * SUB;
+                if nb > 0 {
+                    for c in 0..3 {
+                        sprite_rgb[i][c] /= nb as f64;
+                    }
                 }
             }
         }
@@ -197,6 +202,24 @@ fn score(m: &Mesh, s: &Sprite, tex: Option<&Textured>) -> SpriteScore {
             if cov[k] && body[k] {
                 inter += 1;
             }
+        }
+    }
+    if std::env::var("VXDBG").is_ok() {
+        for r in 0..rows {
+            let line: String = (0..cols)
+                .map(|x| {
+                    let k = x + r * cols;
+                    match (care[k], cov[k], body[k]) {
+                        (false, true, _) => 'k',
+                        (false, false, _) => ',',
+                        (true, true, true) => '#',
+                        (true, true, false) => '+',
+                        (true, false, true) => '-',
+                        (true, false, false) => '.',
+                    }
+                })
+                .collect();
+            eprintln!("DBG {line}");
         }
     }
     let silhouette = inter as f64 / uni.max(1) as f64;

@@ -214,35 +214,113 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
         (0..6).map(|i| { let sg = if i < 3 { 1.0 } else { -1.0 }; (q[0] + sg * q[2 + 2 * (i % 3)], q[1] + sg * q[3 + 2 * (i % 3)]) }).collect()
     };
     // the hull sits up to a pixel outside the drawing: move the eight numbers in steps of 1, 1/2 and
-    // 1/4 px while that lowers the count of pixels on the wrong side of the outline
+    // 1/4 px while that lowers the area between the six-sided outline and the drawn pixels (the area
+    // the outline covers of each pixel, against the pixel being drawn or not). Counting pixel centres
+    // on the wrong side instead leaves every edge anywhere within a pixel of the drawn one, and the
+    // gate, which judges cells by area, then sees the cuboid stick out or fall short.
     let (u0, u1) = (pts.iter().map(|p| p.0).min().unwrap_or(0).max(1) as usize - 1, (pts.iter().map(|p| p.0).max().unwrap_or(0) as usize + 1).min(w));
-    let wrong = |q: &[f64; 8]| -> usize {
-        let c = corners(q);
-        let mut n = 0;
+    let wrong = |c: &[(f64, f64)]| -> f64 {
+        if c.len() != 6 {
+            return f64::INFINITY;
+        }
+        // per edge: inside where a . (u, v) + b <= 0, a of unit length (so the value is the distance)
+        let lines: Vec<(f64, f64, f64)> = (0..6)
+            .map(|i| {
+                let (a, b) = (c[i], c[(i + 1) % 6]);
+                let (nx, ny) = (b.1 - a.1, -(b.0 - a.0));
+                let l = (nx * nx + ny * ny).sqrt().max(1e-12);
+                (nx / l, ny / l, -(nx * a.0 + ny * a.1) / l)
+            })
+            .collect();
+        let out = |u: f64, v: f64| lines.iter().map(|&(x, y, k)| x * u + y * v + k).fold(f64::NEG_INFINITY, f64::max);
+        let mut n = 0.0;
         for py in 0..h {
             for px in u0..u1 {
                 let (u, v) = (px as f64 + 0.5, (h - py) as f64 - 0.5);
-                let inside = (0..6).all(|i| {
-                    let (a, b) = (c[i], c[(i + 1) % 6]);
-                    (b.0 - a.0) * (v - a.1) - (b.1 - a.1) * (u - a.0) >= 0.0
-                });
-                n += (inside != mask[px + py * w]) as usize;
+                let m = out(u, v);
+                // a pixel whose centre is over half a diagonal inside every edge is covered, over half a
+                // diagonal outside one edge not; the others are sampled 8 x 8
+                let cov = if m <= -0.7072 {
+                    1.0
+                } else if m >= 0.7072 {
+                    0.0
+                } else {
+                    let mut k = 0;
+                    for sy in 0..8 {
+                        for sx in 0..8 {
+                            k += (out(px as f64 + (sx as f64 + 0.5) / 8.0, (h - 1 - py) as f64 + (sy as f64 + 0.5) / 8.0) <= 0.0) as usize;
+                        }
+                    }
+                    k as f64 / 64.0
+                };
+                n += if mask[px + py * w] { 1.0 - cov } else { cov };
             }
         }
         n
     };
-    let mut best_wrong = wrong(&q);
-    for step in [1.0, 0.5, 0.25] {
+    // the outline as three slabs about one centre (point symmetric): p = centre (2), the outward normal
+    // angle of edges 0, 1, 2 (3) and their distances from the centre (3); edge i + 3 is edge i mirrored.
+    // Corner k is where edges k - 1 and k meet.
+    let c0 = corners(&q);
+    let mut p = [0.0f64; 8];
+    (p[0], p[1]) = (q[0], q[1]);
+    for i in 0..3 {
+        let (a, b) = (c0[i], c0[i + 1]);
+        let (nx, ny) = (b.1 - a.1, a.0 - b.0);
+        p[2 + i] = ny.atan2(nx);
+        p[5 + i] = (nx * (a.0 - q[0]) + ny * (a.1 - q[1])) / (nx * nx + ny * ny).sqrt().max(1e-12);
+    }
+    let slab_corners = |p: &[f64; 8]| -> Vec<(f64, f64)> {
+        let line = |m: usize| {
+            let sg = if m < 3 { 1.0 } else { -1.0 };
+            (sg * p[2 + m % 3].cos(), sg * p[2 + m % 3].sin(), p[5 + m % 3])
+        };
+        let mut c = Vec::with_capacity(6);
+        for k in 0..6 {
+            let ((ax, ay, ad), (bx, by, bd)) = (line((k + 5) % 6), line(k));
+            let det = ax * by - ay * bx;
+            if det.abs() < 1e-9 {
+                return Vec::new();
+            }
+            c.push((p[0] + (ad * by - bd * ay) / det, p[1] + (ax * bd - bx * ad) / det));
+        }
+        c
+    };
+    // moves: the centre, one edge in or out (its slab half as wide again, the centre after it), and an
+    // edge turned about the centre so its ends move about a step
+    let mut best_wrong = wrong(&slab_corners(&p));
+    for step in [1.0, 0.5, 0.25, 0.125] {
         loop {
             let mut moved = false;
-            for k in 0..8 {
+            let mut moves: Vec<[f64; 8]> = Vec::new();
+            for k in 0..2 {
                 for sg in [1.0, -1.0] {
-                    let mut t = q;
-                    t[k] += sg * step;
-                    let n = wrong(&t);
-                    if n < best_wrong {
-                        (q, best_wrong, moved) = (t, n, true);
-                    }
+                    let mut d = [0.0; 8];
+                    d[k] = sg * step;
+                    moves.push(d);
+                }
+            }
+            let c = slab_corners(&p);
+            for i in 0..3 {
+                let (nx, ny) = (p[2 + i].cos(), p[2 + i].sin());
+                for (side, sg) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                    let mut d = [0.0; 8];
+                    d[5 + i] = sg * step / 2.0;
+                    (d[0], d[1]) = (side * sg * step / 2.0 * nx, side * sg * step / 2.0 * ny);
+                    moves.push(d);
+                }
+                let len = if c.len() == 6 { ((c[i + 1].0 - c[i].0).powi(2) + (c[i + 1].1 - c[i].1).powi(2)).sqrt().max(1.0) } else { 1.0 };
+                for sg in [1.0, -1.0] {
+                    let mut d = [0.0; 8];
+                    d[2 + i] = sg * step / len;
+                    moves.push(d);
+                }
+            }
+            for d in moves {
+                let t: [f64; 8] = std::array::from_fn(|k| p[k] + d[k]);
+                let n = wrong(&slab_corners(&t));
+                if n < best_wrong {
+                    (p, best_wrong, moved) = (t, n, true);
                 }
             }
             if !moved {
@@ -250,7 +328,10 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
             }
         }
     }
-    let c = corners(&q);
+    let c = slab_corners(&p);
+    if c.len() != 6 {
+        return Err(err("its outline has fewer than six corners"));
+    }
     let sub = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0, a.1 - b.1);
     let add = |a: (f64, f64), b: (f64, f64)| (a.0 + b.0, a.1 + b.1);
     let neg = |a: (f64, f64)| (-a.0, -a.1);
@@ -1510,14 +1591,21 @@ pub fn to_vox(so: &Solid, s: &Sprite) -> Result<VoxModel, String> {
 /// (u, v, t) it was drawn from.
 #[cfg(test)]
 pub fn test_crate_sprite() -> (Sprite, (f64, f64), [[f64; 3]; 3]) {
-    let (th, ph) = (40f64.to_radians(), 35f64.to_radians());
+    test_crate_drawing(80, [28.0, 24.0, 20.0], 40.0, 35.0, (40.0, 44.0))
+}
+
+/// A `size` x `size` drawing of a box `dims` (width, depth, height) seen from `pitch` degrees above and
+/// turned `yaw` degrees, its near corner at `near`; faces coloured as `test_crate_sprite`.
+#[cfg(test)]
+pub fn test_crate_drawing(size: usize, dims: [f64; 3], yaw: f64, pitch: f64, near: (f64, f64)) -> (Sprite, (f64, f64), [[f64; 3]; 3]) {
+    let (th, ph) = (yaw.to_radians(), pitch.to_radians());
     let e = [
-        [28.0 * th.cos(), 28.0 * th.sin() * ph.sin(), 28.0 * th.sin() * ph.cos()],
-        [-24.0 * th.sin(), 24.0 * th.cos() * ph.sin(), 24.0 * th.cos() * ph.cos()],
-        [0.0, -20.0 * ph.cos(), 20.0 * ph.sin()],
+        [dims[0] * th.cos(), dims[0] * th.sin() * ph.sin(), dims[0] * th.sin() * ph.cos()],
+        [-dims[1] * th.sin(), dims[1] * th.cos() * ph.sin(), dims[1] * th.cos() * ph.cos()],
+        [0.0, -dims[2] * ph.cos(), dims[2] * ph.sin()],
     ];
-    let (near, d) = ((40.0, 44.0), e.map(|v| (v[0], v[1])));
-    let (w, h) = (80, 80);
+    let d = e.map(|v| (v[0], v[1]));
+    let (w, h) = (size, size);
     let mut px = vec![[0u8, 0, 0, 0]; w * h];
     for py in 0..h {
         for x in 0..w {

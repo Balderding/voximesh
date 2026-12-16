@@ -642,6 +642,30 @@ mod tests {
     }
 
     #[test]
+    fn crates_at_other_sizes_and_angles_pass_the_gate() {
+        // (picture size, box width x depth x height, yaw, pitch, near corner): cells of 1.5 and 4 sprite
+        // pixels, the other side turned to the camera, a flat wide box and a tall one
+        let cases = [
+            (48, [18.0, 12.0, 10.0], 25.0, 30.0, (22.0, 26.0)),
+            (48, [14.0, 16.0, 16.0], 62.0, 40.0, (25.0, 24.0)),
+            (128, [60.0, 40.0, 30.0], 55.0, 30.0, (60.0, 66.0)),
+            (128, [36.0, 36.0, 56.0], 20.0, 45.0, (68.0, 60.0)),
+        ];
+        for (size, dims, yaw, pitch, near) in cases {
+            let (s, _, _) = crate::stage0::test_crate_drawing(size, dims, yaw, pitch, near);
+            for cells in ["", r#","cells":4"#] {
+                let r = rc(1, "", &format!(r#"{{"name":"p","rest":true,"recipe":"crate"{cells}}}"#));
+                let so = build(&s, &r).unwrap_or_else(|e| panic!("{size} px yaw {yaw}: {e}"));
+                let c = convert(&so, &r, 4096);
+                assert_clean(&c.mesh);
+                let sc = crate::spritegate::sprite_match(&uwr_mesh(&c, &so), &s);
+                assert!(sc.silhouette >= 0.97 && sc.colour <= 20.0, "{size} px yaw {yaw} {cells}: {sc:?}");
+                assert!(crate::spritegate::gate(&sc).is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn crate_stands_up_level_after_the_gate() {
         let (s, _, _) = crate::stage0::test_crate_sprite();
         let r = rc(1, "", r#"{"name":"p","rest":true,"recipe":"crate","cells":4}"#);
