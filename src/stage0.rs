@@ -443,15 +443,23 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
     let cands = [(add(c[0], eb), [neg(eb), ea, ec]), (add(add(c[0], ea), ec), [neg(ec), eb, neg(ea)])];
     let mut best: Option<(f64, CrateFit)> = None;
     for (near, d) in cands {
-        // three edges of a corner seen from outside are more than 90 degrees apart
+        // The depths solve d_i . d_j + z_i z_j = 0 with every z above 0 exactly when the three
+        // pairwise dots are all negative (every projected angle obtuse) or two are positive and
+        // one negative: an extreme pose or a thin face turns one projected angle sharp and the
+        // drawing is still a true box (the depth equation keeps a real solution then). The old
+        // test demanded all three obtuse and refused those drawings. Dots within a hair of 0 are
+        // degenerate (the depth equation has no solution) and the candidate stays out.
         let len = |a: (f64, f64)| dot(a, a).sqrt();
-        let obtuse = (0..3).all(|i| {
-            let j = (i + 1) % 3;
-            dot(d[i], d[j]) < -0.02 * len(d[i]) * len(d[j])
-        });
-        if !obtuse {
+        let ll = [len(d[0]), len(d[1]), len(d[2])];
+        let nrm = [(0usize, 1usize), (1, 2), (0, 2)].map(|(i, j)| dot(d[i], d[j]) / (ll[i] * ll[j]).max(1e-12));
+        let pos = nrm.iter().filter(|&&x| x > 0.0).count();
+        let corner = nrm.iter().all(|&x| x.abs() >= 1e-9) && (pos == 0 || pos == 2);
+        if !corner {
             if dbg {
-                eprintln!("[VXDBG] crate {name}: cand near=({:.2},{:.2}) rejected: corner not obtuse", near.0, near.1);
+                eprintln!(
+                    "[VXDBG] crate {name}: cand near=({:.2},{:.2}) rejected: no box corner d01={:.4} d12={:.4} d02={:.4}",
+                    near.0, near.1, nrm[0], nrm[1], nrm[2]
+                );
             }
             continue;
         }
