@@ -683,6 +683,29 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[boo
             loops_of(&m, w, h, Some(&cells), k, soften).0
         })
         .collect();
+    // bounding box of each body's smoothed union: a column outside the box can never be inside
+    // the loops (the even-odd parity and the on-edge test both fail for a point beyond every
+    // segment), so the column loop's ray-cast only runs when the cheap box test passes
+    let bboxes: Vec<((f64, f64), (f64, f64))> = unions
+        .iter()
+        .map(|loops| {
+            let mut lo = (f64::INFINITY, f64::INFINITY);
+            let mut hi = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for lp in loops {
+                for &(u, v) in lp {
+                    lo.0 = lo.0.min(u);
+                    lo.1 = lo.1.min(v);
+                    hi.0 = hi.0.max(u);
+                    hi.1 = hi.1.max(v);
+                }
+            }
+            (lo, hi)
+        })
+        .collect();
+    let in_box = |b: usize, u: f64, v: f64| {
+        let ((lu, lv), (hu, hv)) = bboxes[b];
+        u >= lu && u <= hu && v >= lv && v <= hv
+    };
     // smoothed outline of each part within each body that holds more than one part
     let mut body_parts: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); nb];
     for (i, &l) in lab.iter().enumerate() {
@@ -738,15 +761,19 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[boo
             return None;
         }
         let (px, py) = ((i % w) as i64, (i / w) as i64);
-        let mut near: BTreeSet<u16> = BTreeSet::new();
+        // nearby parts in ascending order: a small sorted vec instead of a BTreeSet, which
+        // allocates a node per insert; the iteration order is the same, so the result is unchanged
+        let mut near: Vec<u16> = Vec::new();
         for y in (py - reach).max(0)..=(py + reach).min(h as i64 - 1) {
             for x in (px - reach).max(0)..=(px + reach).min(w as i64 - 1) {
                 let j = x as usize + y as usize * w;
                 if lab[j] == b {
-                    near.insert(px_part[j]);
+                    near.push(px_part[j]);
                 }
             }
         }
+        near.sort_unstable();
+        near.dedup();
         if near.len() < 2 {
             return None;
         }
@@ -768,9 +795,9 @@ fn smooth_owners(s: &Sprite, px_part: &[u16], dropped: &[bool], dark_line: &[boo
                 continue;
             }
             let c = lab[i];
-            let b = if c != 0 && inside(&unions[c as usize - 1], u, v) {
+            let b = if c != 0 && in_box((c - 1) as usize, u, v) && inside(&unions[c as usize - 1], u, v) {
                 c
-            } else if let Some(b) = (1..=nb as u32).find(|&b| b != c && inside(&unions[b as usize - 1], u, v)) {
+            } else if let Some(b) = (1..=nb as u32).find(|&b| b != c && in_box((b - 1) as usize, u, v) && inside(&unions[b as usize - 1], u, v)) {
                 b
             } else {
                 continue;
@@ -1135,8 +1162,12 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
         return Err("sprite is empty".to_string());
     }
     let (w, h, scale) = (s.w, s.h, r.scale);
-    let m = regions_of(s, r)?;
-    let reg_part = assign(r, &m)?;
+    let m = crate::perf!("s0-regions", {
+        let m = regions_of(s, r)?;
+        let reg_part = assign(r, &m)?;
+        (m, reg_part)
+    });
+    let (m, reg_part) = m;
     let mut px_part: Vec<u16> = m.id.iter().map(|&k| if k == 0 { 0 } else { reg_part[k as usize - 1] }).collect();
     let dropped: Vec<bool> = m.id.iter().map(|&k| k != 0 && reg_part[k as usize - 1] == 0).collect();
     // a dark (not pure black) outline counts like black: not scored, not a part colour
@@ -1148,31 +1179,37 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     }
     let (cw, ch) = (w * scale, h * scale);
     // smooth outlines work in the picture's pixel-art blocks (a 2x upscale smooths like its 1x)
-    let k = block_factor(w, h, |i, j| s.px[i] == s.px[j]);
-    let (lab, nb) = front_components(w, h, &px_part);
-    let mut col_px: Vec<u32> = if r.smooth {
-        smooth_owners(s, &px_part, &dropped, &dark_line, &lab, nb, scale, r.parts.len(), k, r.soften)
-    } else {
-        (0..cw * ch)
-            .map(|k| {
-                let i = (k % cw) / scale + (h - 1 - (k / cw) / scale) * w;
-                if px_part[i] != 0 { i as u32 } else { u32::MAX }
-            })
-            .collect()
-    };
-    let mut hh = vec![0.0f64; cw * ch];
-    for (pi, spec) in specs.iter().enumerate() {
-        if r.smooth {
-            part_geometry_smooth(&px_part, w, h, scale, k, r.soften, pi as u16 + 1, spec, &col_px, &mut hh);
+    let (lab, nb, mut col_px, hh) = crate::perf!("s0-geometry", {
+        let k = crate::perf!("s0-blockfactor", block_factor(w, h, |i, j| s.px[i] == s.px[j]));
+        let (lab, nb) = crate::perf!("s0-front", front_components(w, h, &px_part));
+        let col_px: Vec<u32> = crate::perf!("s0-colpx", if r.smooth {
+            smooth_owners(s, &px_part, &dropped, &dark_line, &lab, nb, scale, r.parts.len(), k, r.soften)
         } else {
-            part_geometry(&px_part, w, h, scale, pi as u16 + 1, spec, &mut hh);
-        }
-    }
+            (0..cw * ch)
+                .map(|k| {
+                    let i = (k % cw) / scale + (h - 1 - (k / cw) / scale) * w;
+                    if px_part[i] != 0 { i as u32 } else { u32::MAX }
+                })
+                .collect()
+        });
+        let hh = crate::perf!("s0-partgeo", {
+            let mut hh = vec![0.0f64; cw * ch];
+            for (pi, spec) in specs.iter().enumerate() {
+                if r.smooth {
+                    part_geometry_smooth(&px_part, w, h, scale, k, r.soften, pi as u16 + 1, spec, &col_px, &mut hh);
+                } else {
+                    part_geometry(&px_part, w, h, scale, pi as u16 + 1, spec, &mut hh);
+                }
+            }
+            hh
+        });
+        (lab, nb, col_px, hh)
+    });
     // crates: fit the drawn box, give each drawn face its own part, and take the part's columns back
     // (the cuboid fills them below)
     let bridge_at = (specs.len() > r.parts.len()).then_some(r.parts.len());
     let mut fits: Vec<(CrateFit, [u16; 3], u16, usize, u32, usize)> = Vec::new();
-    for pi in 0..r.parts.len() {
+    crate::perf!("s0-crate", for pi in 0..r.parts.len() {
         let Shape::Crate { cells } = specs[pi].shape else { continue };
         let pi1 = pi as u16 + 1;
         let name = specs[pi].name.clone();
@@ -1218,32 +1255,35 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
             }
         }
         fits.push((fit, ids, body as u16, cells, anchor as u32, top));
-    }
+    });
     let max_shift = specs.iter().map(|p| p.shift.abs()).fold(0.0, f64::max);
     let crate_half = fits.iter().map(|f| f.0.z.iter().sum::<f64>() / 2.0).fold(0.0, f64::max);
     let hmax = (hh.iter().cloned().fold(0.0, f64::max) + max_shift).max(crate_half);
     let d = 2 * (hmax * scale as f64).ceil() as usize + 2;
     let y_mid = (d / 2) as f64;
-    let mut part = vec![0u16; cw * d * ch];
-    for z in 0..ch {
-        for x in 0..cw {
-            let src = col_px[x + cw * z];
-            if src == u32::MAX {
-                continue;
-            }
-            let pi1 = px_part[src as usize];
-            let (hv, shift) = (hh[x + cw * z], specs[pi1 as usize - 1].shift);
-            for y in 0..d {
-                let c = ((y as f64 + 0.5) - y_mid) / scale as f64 - shift;
-                if c.abs() <= hv + 1e-9 {
-                    part[x + cw * (y + d * z)] = pi1;
+    let mut part = crate::perf!("s0-fill", {
+        let mut part = vec![0u16; cw * d * ch];
+        for z in 0..ch {
+            for x in 0..cw {
+                let src = col_px[x + cw * z];
+                if src == u32::MAX {
+                    continue;
+                }
+                let pi1 = px_part[src as usize];
+                let (hv, shift) = (hh[x + cw * z], specs[pi1 as usize - 1].shift);
+                for y in 0..d {
+                    let c = ((y as f64 + 0.5) - y_mid) / scale as f64 - shift;
+                    if c.abs() <= hv + 1e-9 {
+                        part[x + cw * (y + d * z)] = pi1;
+                    }
                 }
             }
         }
-    }
+        part
+    });
     // the cuboids, centred in depth on the sprite plane
     let mut crates: Vec<Crate> = Vec::new();
-    for (fit, ids, body, cells, anchor, lid) in fits {
+    crate::perf!("s0-cratefill", for (fit, ids, body, cells, anchor, lid) in fits {
         let near = [fit.near.0, fit.near.1, -fit.z.iter().sum::<f64>() / 2.0];
         let edge = [0, 1, 2].map(|i| [fit.d[i].0, fit.d[i].1, fit.z[i]]);
         let len = edge.map(|e| (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt());
@@ -1279,11 +1319,12 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
             }
         }
         crates.push(cr);
-    }
+    });
     // bodies
     let mut body = vec![0u16; part.len()];
     let mut body_px: Vec<(usize, Vec<u16>)> = Vec::new();
     let bodies;
+    crate::perf!("s0-body", {
     if r.pieces == Pieces::One {
         for (b, p) in body.iter_mut().zip(&part) {
             if *p != 0 {
@@ -1320,36 +1361,43 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
             }
         }
     }
-    let mut parts: Vec<PartInfo> = specs
-        .iter()
-        .enumerate()
-        .map(|(pi, sp)| part_info(s, &px_part, &dark_line, pi as u16 + 1, &sp.name, r.colour, bridge_at == Some(pi)))
-        .collect();
-    for cr in crates.iter_mut() {
-        crate_colours(s, &px_part, &ignore, cr, &mut parts);
-    }
-    let so = Solid {
-        w: cw,
-        d,
-        h: ch,
-        scale,
-        y_mid,
-        part,
-        body,
-        parts,
-        bodies,
-        px_part,
-        dropped,
-        ignore,
-        body_px,
-        smooth: r.smooth,
-        col_px,
-        crates,
-        soften: r.soften,
-    };
-    if r.pieces == Pieces::One && components(&so) != 1 {
-        return Err("parts do not touch in depth (check shift)".to_string());
-    }
+    });
+    let parts = crate::perf!("s0-info", {
+        let mut parts: Vec<PartInfo> = specs
+            .iter()
+            .enumerate()
+            .map(|(pi, sp)| part_info(s, &px_part, &dark_line, pi as u16 + 1, &sp.name, r.colour, bridge_at == Some(pi)))
+            .collect();
+        for cr in crates.iter_mut() {
+            crate_colours(s, &px_part, &ignore, cr, &mut parts);
+        }
+        parts
+    });
+    let so = crate::perf!("s0-solid", {
+        let so = Solid {
+            w: cw,
+            d,
+            h: ch,
+            scale,
+            y_mid,
+            part,
+            body,
+            parts,
+            bodies,
+            px_part,
+            dropped,
+            ignore,
+            body_px,
+            smooth: r.smooth,
+            col_px,
+            crates,
+            soften: r.soften,
+        };
+        if r.pieces == Pieces::One && components(&so) != 1 {
+            return Err("parts do not touch in depth (check shift)".to_string());
+        }
+        so
+    });
     Ok(so)
 }
 
