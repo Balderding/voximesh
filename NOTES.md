@@ -1,0 +1,249 @@
+# imp-prop — crate fit property tests: harness design + "before" measurements
+
+Branch `imp-prop` @ `f45274b` (the pre-polish state of `imp-g`). 2026-12-15/16 night round.
+This is the **before** picture for the parent's `crate_fit` polish on `imp-g`; the harness in
+`tests/crate_props.rs` is the regression suite to re-run after the polish lands.
+
+Run it:
+
+```
+cmd /c "call X:\voximesh-wt\imp-prop\local-env.cmd && cargo test --release crate_props"          # silent, asserts floors
+VXPROP=1 cargo test --release crate_props -- --nocapture                                        # per-case detail + summary lines
+VXPROP_N=20 cargo test --release crate_props -- --nocapture                                      # quick exploration (asserts nothing)
+```
+
+---
+
+## 1. Harness design (`tests/crate_props.rs`, 388 lines, std-only)
+
+- **Access.** voximesh is binary-only (no `src/lib.rs`), and editing `src/` is forbidden, so the
+  modules under test are included into the test crate with `#[path = "../src/....rs"]`
+  (stage0, convert, spritegate, sprite, recipe, and their dependency closure + `tests/common/mod.rs`).
+  Side effect: those modules' own `#[cfg(test)]` tests compile into this binary too, so a bare
+  `cargo test` runs them twice and the known `crate_is_twelve_triangles_posed_as_drawn` failure
+  appears twice (once in the unit-test binary, once here) until the parent's polish lands.
+  Filtered runs (`cargo test crate_props`) are unaffected. Verified: this binary = 187 passed,
+  1 failed (the known one), 1 ignored, plus the 3 harness tests green.
+- **PRNG.** Hand-rolled splitmix64 (no rand crate), fixed seeds `0xC0FFEE00_00000032/64/128`.
+  Determinism verified: two full runs produced byte-identical per-case lines.
+- **Case generation** (200 cases per size). Integer dims 8..=64 per axis; yaw and pitch uniform in
+  [10, 80) degrees (at 0/90 a face vanishes and the silhouette is no longer a hexagon by
+  construction, so the drawing contract does not apply); near corner uniform in the range that
+  keeps the whole hexagon inside a 1 px canvas margin. Draws whose projected hexagon does not fit
+  the canvas are rejected — the rejection rate is itself a finding (below).
+- **Pipeline** (exactly the crate tests' calls in `src/convert.rs`):
+  `stage0::test_crate_drawing(size, dims, yaw, pitch, near)` → `stage0::build` (crate recipe,
+  `cells: 1`) → `convert::convert` → `convert::uwr_mesh` → `spritegate::sprite_match`.
+- **Metrics.** `sil` = gate silhouette rule (32-row grid, 8-of-16 sub-samples, black = outline
+  excluded both ways). `col` = gate colour: mean over 8×8 blocks of the per-channel |model mean −
+  sprite mean| summed over RGB — i.e. a **sub-pixel face-boundary alignment** signal, not a
+  coarse fit signal. Geometry error vs the true values from `test_crate_drawing`: near-corner
+  distance in px (`near_err`), max relative edge-length error (`len_err`), depth error (`z_err`).
+- **Two bars.** "bar" = the 80 px unit-test criterion `sil >= 0.97 && col <= 20`. "gate" = the
+  product gate constants `SIL_MIN 0.95 / COL_MAX 90`. Both are reported per case.
+- **Committed assertions.** Per size: `bar_count >= floor` with floors **70 / 88 / 110**, chosen
+  after seeing the data at ≈ two-thirds of the observed counts (106 / 132 / 165). Loose on
+  purpose: the suite must pass now, stay green as the polish improves things, and still trip if a
+  change regresses a whole batch. Tests are silent by default; `VXPROP=1` prints `case ...` lines
+  plus a per-size `summary ...` line (medians/percentiles/min/max); `VXPROP_N` overrides the case
+  count for exploration and asserts nothing.
+
+---
+
+## 2. Results (200 cases per size, pre-polish fit)
+
+| metric | 32 px | 64 px | 128 px |
+|---|---|---|---|
+| generator rejects (hexagon does not fit canvas) | 4884 draws (96%) | 156 (44%) | 0 |
+| build refusals | 18 (9.0%) | 16 (8.0%) | 7 (3.5%) |
+| **bar passes** (sil≥0.97 ∧ col≤20) | **106 / 200 (53%)** | **132 / 200 (66%)** | **165 / 200 (82.5%)** |
+| gate passes (sil≥0.95 ∧ col≤90) | 175 / 200 (87.5%) | 176 / 200 (88%) | 190 / 200 (95%) |
+| sil min / p5 / med / max | 0.9441 / 0.9697 / 0.9870 / 1.0 | 0.9175 / 0.9630 / 0.9841 / 1.0 | 0.9375 / 0.9766 / 1.0 / 1.0 |
+| col med / max | 17.4 / 256.4 | 10.3 / 206.0 | 6.1 / 202.6 |
+
+Bar-failure decomposition (of built cases):
+
+| size | bar failures | sil < 0.97 | colour-only (sil ≥ 0.97, col > 20) |
+|---|---|---|---|
+| 32 | 76 | 10 | **66** |
+| 64 | 52 | 22 | **30** |
+| 128 | 28 | 5 | **23** |
+
+Colour is the dominant bar-failure mode at every size. Of those colour-only failures, most
+co-occur with geometry outliers (`near_err >= 1 px` or `len_err >= 10%`): 53/66 at 32 px, 28/30
+at 64 px, 17/23 at 128 px. A wrong corner or wrong box misassigns the face colours, and the
+block-mean colour error explodes (up to 256).
+
+---
+
+## 3. Worst failures (exact parameters)
+
+**Silhouette**
+
+| size | dims | yaw | pitch | sil | col | near_err | len_err | drawn |
+|---|---|---|---|---|---|---|---|---|
+| 64 | (8,37,10) | 78 | 80 | 0.9175 | 129.2 | **33.6 px** | 28.5% | 360 |
+| 64 | (27,15,8) | 76 | 15 | 0.9306 | 8.7 | 0.58 | 12.9% | 270 |
+| 32 | (8,8,32) | 54 | 77 | 0.9441 | 30.7 | 1.71 | **57.3%** | 139 |
+| 128 | (14,11,11) | 77 | 34 | 0.9375 | 12.7 | 1.06 | 7.6% | 214 |
+| 64 | (53,11,10) | 76 | 54 | 0.9509 | 4.2 | 0.33 | 9.0% | 608 |
+
+The 64 px (8,37,10) case is the worst fit overall: the near corner lands 33 px away — a completely
+different box. The (27,15,8) and (53,11,10) cases have *good* geometry but still miss on silhouette:
+thin box + extreme yaw (+ low pitch) → the side faces are 1–2 px slivers and quantisation alone
+costs ~5–7% of the gate cells.
+
+**Colour (gate failures with col > 90; silhouette mostly fine)**
+
+| size | dims | yaw | pitch | col | sil | near_err | note |
+|---|---|---|---|---|---|---|---|
+| 32 | (21,13,22) | 11 | 64 | 256.4 | 0.9747 | 9.3 px | wrong corner |
+| 32 | (18,16,8) | 14 | 45 | 194.0 | 0.9788 | — | |
+| 64 | (10,50,28) | 67 | 61 | 206.0 | 0.9424 | 6.9 px | |
+| 64 | (54,9,22) | 30 | 69 | 195.2 | 0.9733 | — | |
+| 128 | (25,26,9) | 71 | 37 | 202.6 | 0.9750 | — | |
+| 128 | (43,8,54) | 10 | 56 | 101.9 | **1.0000** | 5.8 px | **perfect silhouette, wrong box** |
+
+The last row is the dangerous class: silhouette is flawless, geometry is 5.8 px off with 44% edge
+error, and only the colour channel catches it (col 101.9 > 90 → gate fails, but only because of
+colour). Any polish that optimises silhouette alone would walk straight into this.
+
+---
+
+## 4. Build refusals (41 of 600 cases, 6.8%)
+
+- 38× `part p: crate needs a box drawn in 3/4 view (no six-sided outline with three faces meeting
+  at a corner fits it)`.
+- 3× `parts do not touch in depth (check shift)` — 32 px (8,18,9) yaw=16 pitch=78; 32 px (12,28,9)
+  yaw=50 pitch=46; 64 px (33,22,12) yaw=47 pitch=51. (For a single-crate recipe this looks like a
+  degenerate-depth false positive worth a look.)
+- Where: 30/41 have a min dimension ≤ 12 px; 24/41 have pitch ≥ 63° (top-down compresses the side
+  faces until the outline loses a corner); a smaller cluster sits at pitch ≤ 15° with thin dims
+  (e.g. (39,10,13) yaw=66 pitch=10, (24,21,8) yaw=76 pitch=12). High yaw (≥ 63°) appears in 14.
+
+---
+
+## 5. Patterns
+
+1. **Thin boxes dominate everything.** Bar pass rate by minimum dimension: dims 8–12 → 53% / 54% /
+   56% (32/64/128 px); 13–20 → 77% / 76% / 91%; 21+ → — / 88% / **97%**. At 128 px, thick boxes
+   are essentially perfect; the fit's weakness is sliver faces, not canvas size.
+2. **The 32 px population is biased small.** 96% of random 8–64 draws are rejected because the
+   hexagon does not fit a 32 px canvas; no 32 px case has a min dim ≥ 21. The 32 px bar rate is
+   therefore a *small-box* rate, and is not directly comparable to 128 px.
+3. **High pitch is the hardest pose at ≤ 64 px.** Bar rate by pitch bucket: 32 px → [10,20): 0.69,
+   [20,40): 0.82, [40,60): 0.51, [60,80): **0.41**; 64 px → 0.83 / 0.82 / 0.66 / **0.60**; 128 px
+   is flat (0.90 / 0.81 / 0.85 / 0.88). Top-down views compress the side faces; the area objective
+   is then dominated by the top face.
+4. **Low yaw is second-worst at small sizes.** Yaw [10,20) → 0.47 (32 px), 0.48 (64 px), 0.77
+   (128 px), vs 0.63–0.95 in the mid buckets (64 px peaks at 0.90 for yaw [40,60)). The depth face
+   becomes a near-vertical sliver.
+5. **Colour failures track geometry failures.** ~80% of pure-colour bar failures have `near_err`
+   or `len_err` outliers. The remaining good-geometry colour tail (13 cases at 32 px, col 24–51
+   with sil ≥ 0.99) is sub-pixel boundary misalignment averaged over only ~16 blocks, amplified by
+   pure R/G/B face colours — at 32 px the `col ≤ 20` bar is effectively a sub-pixel alignment test.
+6. **Geometry outliers almost never pass the bar** (near_err > 1.5 px or len_err > 15%: 51 cases at
+   32 px → 12 pass; 40 at 64 px → 7; 19 at 128 px → 9) — **but the silhouette channel alone often
+   still scores ≥ 0.95**. Silhouette is blind to a wrong-but-similar-shaped box; colour catches
+   some of it (11 gate failures are colour-driven with decent sil).
+7. **Depth is the least-constrained direction.** `z_err` medians are tight (0.14 / 0.08 / 0.05) but
+   the tail is fat (p90 0.58 / 0.50 / 0.18; max 3.1 / 5.7 / 1.8), worst on thin boxes.
+8. **Drawn area, not canvas size, sets difficulty at 128 px:** drawn < 500 px → bar 22% (2/9);
+   500–1500 → 76%; ≥ 1500 → **96%**. Pixel quantisation is the whole story at large canvases.
+
+---
+
+## 6. Suggestions for the parent's polish work
+
+1. **The gate-metric polish (mismatch count, area tie-break) is aimed at exactly the right
+   failure class.** ~75% of bar failures are colour/block mismatches rather than outline misses,
+   where the area objective is nearly flat. Headroom if wrong-corner fits were fixed: bar could go
+   from 106 → ~159 (32 px), 132 → ~182 (64 px), 165 → ~187 (128 px) — upper bounds assuming
+   geometry outliers stop producing bar failures.
+2. **Use the drawn face colours as a corner/pose signal.** Each face is drawn in a distinct pure
+   colour (green/blue/red), and `cell_colour` is already read from the sprite (stage0.rs:1129).
+   A candidate fit whose face regions land on drawn pixels *of that face's colour* is disambiguated
+   even when the geometry ties — this directly attacks the wrong-corner class (near_err up to
+   33.6 px, col up to 256). Cheaper than more geometry search: score the 2–3 existing candidates
+   by colour-region agreement.
+3. **Build refusals on thin faces (38/41 are the six-corner outline test).** At pitch ≥ 63° or
+   extreme yaw with a ≤ 12 px dimension, a face collapses to a sliver and the outline loses a
+   corner. Consider tolerating a 5-corner outline when the missing corner is within ~1 px of an
+   existing edge/vertex, or fitting the 5 visible corners and solving the 6th from the box
+   constraint. These are legitimate drawings the game will produce; today they are hard errors.
+4. **Check the `parts do not touch in depth` path for single-crate recipes** (3 refusals, all thin
+   boxes at medium/high pitch) — possibly a degenerate-depth false positive.
+5. **Low-yaw slivers (yaw < 20°):** the depth face is 1–2 px wide at 32/64 px. Seeding the fit from
+   the outline's dominant edge directions (or adding a yaw prior from edge slopes) would cover the
+   0.47–0.48 bucket without touching the mid-yaw behaviour that already works.
+6. **Do not let the polish optimise silhouette alone.** The 128 px (43,8,54) yaw=10 pitch=56 case
+   scores sil 1.0000 with a 5.8 px wrong corner; only colour catches it. Keep colour in the
+   objective (the planned mismatch count does).
+7. **32 px `col ≤ 20` is a sub-pixel alignment bar.** If after the polish some good-geometry 32 px
+   cases still sit at col 24–51, that is boundary-block mixing over ~16 blocks, not a fit bug —
+   the mismatch-count polish should push these down because face-boundary alignment is exactly
+   what the gate sees. (The product gate at COL_MAX 90 already passes 87.5–95%.)
+8. **Depth tail:** a depth term or aspect plausibility prior in the polish objective would address
+   the `z_err` p90/max outliers (worst on thin boxes).
+
+**Re-run after the polish:** `VXPROP=1 cargo test --release crate_props -- --nocapture --test-threads=3`
+(~18 s), diff the `summary` lines against
+`L:/tmp/voximesh/imp-prop/full-run-200.txt` (this branch's baseline capture; analysis scripts
+`analyze.py` / `analyze2.py` / `analyze3.py` live next to it). The floors (70/88/110) should rise;
+the interesting deltas are the thin-box + high-pitch + low-yaw buckets and the 41 build refusals
+(each refusal fixed is +1 bar case if it then fits the bar).
+
+---
+
+## 7. Suite status on this branch (verified with `--no-fail-fast`)
+
+`t.cmd` runs `cargo test --release -j 3` WITHOUT `--no-fail-fast`, and cargo stops at the first
+failing target: the unit-test binary fails on the known
+`crate_is_twelve_triangles_posed_as_drawn`, so **the cli/docs/golden binaries never run under
+t.cmd** — pre-existing failures there stay invisible. With `--no-fail-fast` (verified 2026-12-16,
+`L:/tmp/voximesh/imp-prop/full-suite-nff.txt`):
+
+| target | result |
+|---|---|
+| unittests src/main.rs | 209 passed, **1 failed** (known, parent's), 1 ignored |
+| tests/cli.rs | 73 passed, 0 failed |
+| tests/crate_props.rs (new) | 187 passed, **1 failed** (the known one, duplicated by the `#[path]` includes), 1 ignored + the 3 harness tests green |
+| tests/docs.rs | 1 passed, **1 failed**: `readme_lists_every_option` |
+| tests/golden.rs | 2 passed, **1 failed**: `golden_flat` |
+
+The two non-known failures are **pre-existing at f45274b and unrelated to this harness** (neither
+test reads any file this branch adds; `src/` is untouched):
+
+1. `readme_lists_every_option` (tests/docs.rs:53): `--texture-square` is in `src/main.rs` USAGE
+   (added by 7c5f460) but has never been in README.md (`git log -S "texture-square" -- README.md`
+   is empty; the docs test predates 7c5f460, so it passed when written and broke when the option
+   landed). Fix = one README table row + usage line — the parent's call, README is out of this
+   branch's scope.
+2. `golden_flat` (tests/golden.rs:236): the `040-crate` OBJ hash drifted — stored
+   `0xb99de2c2e07f86ea` (set in e0910f3, never updated) vs current `0xa769172e33580b89`, stable
+   across runs. All other fields match (426 tris, pieces/bodies/tries, sil 1.000, colour 1.750),
+   so it is a byte-level OBJ change, not a behaviour change. Crate-output code changed since the
+   golden was set: d502478/25a6689 (imp-d: recipe shape crate), 0194dde (decimator sliver fix),
+   0342637 (imp-c merge), f45274b (the parent's gate/fit wip — crate_fit moves the mesh). Which
+   commit is responsible needs a bisect; updating the golden is the parent's call (it is an
+   existing test file, and "which output is right" is a judgement the brief reserves).
+
+Neither failure is fixable from this branch under the hard rules (no edits to existing test
+files; README out of scope), so both are reported here instead.
+
+## 8. Decisions log (user asleep; documented per brief)
+
+- **Floors 70/88/110** ≈ two-thirds of observed bar counts (106/132/165): passes now, survives
+  polish improvements, trips on batch regressions. Chosen after seeing the data, per brief.
+- **`col ≤ 20` in the bar** matches the 80 px unit-test criterion; the product gate constants
+  (0.95/90) are reported separately per the brief's dual requirement.
+- **Yaw/pitch range [10, 80):** at 0/90 a face vanishes and the silhouette is not a hexagon — the
+  crate drawing contract does not apply there, so testing it would measure the wrong thing.
+- **1 px canvas margin:** pixel centres outside the canvas are not drawn; a clipped box is not a
+  recoverable drawing. Generator rejects over-size draws instead of testing unrecoverable inputs.
+- **200 cases/size** (brief says ~200+): keeps the committed run at ~18 s with `--test-threads=3`
+  and the per-case output reviewable; `VXPROP_N` allows larger exploration runs.
+- **`#[path]` includes instead of a lib target:** no `src/lib.rs` exists and `src/` edits are
+  forbidden. The duplicate-test side effect is documented in the file header and here.
+- **Analysis scratch** (captures + python) lives in `L:/tmp/voximesh/imp-prop/` per the brief
+  (scratch off C:, off-repo); the repo gains exactly two files: `tests/crate_props.rs`, `NOTES.md`.
