@@ -1995,6 +1995,107 @@ mod tests {
         }
     }
 
+    /// Task B diagnostic: scan every harness case of every size and print the ones crate_fit
+    /// refuses, with the VXDBG detail crate_fit emits (hull corner count, outline, per-candidate
+    /// rejection reason). Reproduces the harness generation exactly (MARGIN = 1.0).
+    #[test]
+    fn crate_fit_dbg_refusals() {
+        if std::env::var_os("VXDBG").is_none() {
+            return;
+        }
+        struct Drng(u64);
+        impl Drng {
+            fn new(seed: u64) -> Drng {
+                Drng(seed ^ 0xA555_5555_5555_5555)
+            }
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn int(&mut self, lo: i64, hi: i64) -> i64 {
+                lo + (self.next() % (hi - lo + 1) as u64) as i64
+            }
+            fn float(&mut self, lo: f64, hi: f64) -> f64 {
+                lo + (hi - lo) * (self.next() as f64 / (u64::MAX as f64))
+            }
+        }
+        let edges2d = |dims: [f64; 3], yaw: f64, pitch: f64| -> [[f64; 2]; 3] {
+            let (th, ph) = (yaw.to_radians(), pitch.to_radians());
+            [
+                [dims[0] * th.cos(), dims[0] * th.sin() * ph.sin()],
+                [-dims[1] * th.sin(), dims[1] * th.cos() * ph.sin()],
+                [0.0, -dims[2] * ph.cos()],
+            ]
+        };
+        let extent = |dims: [f64; 3], yaw: f64, pitch: f64| -> ([f64; 2], [f64; 2]) {
+            let e = edges2d(dims, yaw, pitch);
+            let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for a in 0..2 {
+                for b in 0..2 {
+                    for c in 0..2 {
+                        let p = [
+                            a as f64 * e[0][0] + b as f64 * e[1][0] + c as f64 * e[2][0],
+                            a as f64 * e[0][1] + b as f64 * e[1][1] + c as f64 * e[2][1],
+                        ];
+                        for k in 0..2 {
+                            lo[k] = lo[k].min(p[k]);
+                            hi[k] = hi[k].max(p[k]);
+                        }
+                    }
+                }
+            }
+            (lo, hi)
+        };
+        let sizes = [
+            (32usize, 0xC0FF_EE00_0000_0032u64),
+            (64, 0xC0FF_EE00_0000_0064),
+            (128, 0xC0FF_EE00_0000_0128),
+        ];
+        for (size, seed) in sizes {
+            let mut rng = Drng::new(seed);
+            let room = size as f64 - 2.0;
+            let mut accepted = 0;
+            let mut refused = 0;
+            for _ in 0..12000 {
+                if accepted == 200 {
+                    break;
+                }
+                let dims = [rng.int(8, 64) as f64, rng.int(8, 64) as f64, rng.int(8, 64) as f64];
+                let yaw = rng.float(10.0, 80.0);
+                let pitch = rng.float(10.0, 80.0);
+                let (lo, hi) = extent(dims, yaw, pitch);
+                if hi[0] - lo[0] > room || hi[1] - lo[1] > room {
+                    continue;
+                }
+                let near = [
+                    rng.float(1.0 - lo[0], size as f64 - 1.0 - hi[0]),
+                    rng.float(1.0 - lo[1], size as f64 - 1.0 - hi[1]),
+                ];
+                accepted += 1;
+                let (s, true_near, true_e) = test_crate_drawing(size, dims, yaw, pitch, (near[0], near[1]));
+                let mask: Vec<bool> = s.px.iter().map(|p| p[3] > 0).collect();
+                let skip = vec![false; s.w * s.h];
+                match crate_fit(&s, &mask, &skip, "p") {
+                    Ok(f) => {
+                        let err_near = ((f.near.0 - true_near.0).powi(2) + (f.near.1 - true_near.1).powi(2)).sqrt();
+                        let _ = err_near;
+                    }
+                    Err(e) => {
+                        refused += 1;
+                        eprintln!(
+                            "[VXDBG] REFUSAL {size}px dims={:?} yaw={yaw:.6} pitch={pitch:.6} near={:.6},{:.6} err={e}",
+                            dims, near[0], near[1]
+                        );
+                    }
+                }
+            }
+            eprintln!("[VXDBG] === size {size}px: {accepted} cases, {refused} refused");
+        }
+    }
+
     #[test]
     fn puff_is_round() {
         // a 9 px disc as a puff: about as deep as wide in the middle, thin at the edge
