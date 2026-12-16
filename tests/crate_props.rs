@@ -49,6 +49,10 @@ mod check;
 mod convert;
 #[path = "../src/spritegate.rs"]
 mod spritegate;
+// the perf module is needed by the src modules above once they carry VXPERF timers
+// (macro_export'd `perf!` resolves `$crate::perf::...` against THIS test crate's root)
+#[path = "../src/perf.rs"]
+mod perf;
 #[path = "../tests/common/mod.rs"]
 mod testutil;
 
