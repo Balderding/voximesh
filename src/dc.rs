@@ -618,7 +618,7 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
     let mut crossings: Vec<Crossing> = Vec::new();
     // per voxel: index of its first crossing (its crossings follow in direction order)
     let mut first_cross: Vec<u32> = vec![0; o.label.len()];
-    for z in 0..o.h as i32 {
+    crate::perf!("dc-cross", for z in 0..o.h as i32 {
         for y in 0..o.d as i32 {
             for x in 0..o.w as i32 {
                 let l = o.get(x, y, z);
@@ -633,7 +633,7 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
                 }
             }
         }
-    }
+    });
 
     assert!(crossings.len() < u32::MAX as usize / 4, "grid surface too large");
     let is_crossing = |a: [i32; 3], dir: usize| -> bool {
@@ -659,7 +659,7 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
     let mut vert_slot: Vec<u32> = Vec::new();
     let mut vert_cross: Vec<Vec<usize>> = Vec::new();
     let mut quads: Vec<[u32; 4]> = Vec::with_capacity(crossings.len());
-    for (ci, c) in crossings.iter().enumerate() {
+    crate::perf!("dc-quads", for (ci, c) in crossings.iter().enumerate() {
         let k = c.axis();
         let (u, v) = ((k + 1) % 3, (k + 2) % 3);
         let d = DIRS[c.dir];
@@ -705,47 +705,51 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
             q.reverse();
         }
         quads.push(q);
-    }
+    });
 
     // adjacency: crossings whose quads share an edge
-    let mut edge_quads: Vec<((u32, u32), u32)> = Vec::with_capacity(4 * quads.len());
-    for (ci, q) in quads.iter().enumerate() {
-        for n in 0..4 {
-            let (a, b) = (q[n], q[(n + 1) % 4]);
-            edge_quads.push(((a.min(b), a.max(b)), ci as u32));
-        }
-    }
-    edge_quads.sort_unstable();
-    // (crossing, neighbour) pairs, sorted; adj_from[f]..adj_from[f + 1] are f's neighbours
-    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(edge_quads.len());
-    let mut from = 0;
-    while from < edge_quads.len() {
-        let to = from + edge_quads[from..].iter().take_while(|e| e.0 == edge_quads[from].0).count();
-        let list = &edge_quads[from..to];
-        for x in list {
-            for y in list {
-                if x.1 != y.1 {
-                    pairs.push((x.1, y.1));
-                }
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(4 * quads.len());
+    let mut adj_from: Vec<usize>;
+    crate::perf!("dc-adj", {
+        let mut edge_quads: Vec<((u32, u32), u32)> = Vec::with_capacity(4 * quads.len());
+        for (ci, q) in quads.iter().enumerate() {
+            for n in 0..4 {
+                let (a, b) = (q[n], q[(n + 1) % 4]);
+                edge_quads.push(((a.min(b), a.max(b)), ci as u32));
             }
         }
-        from = to;
-    }
-    drop(edge_quads);
-    pairs.sort_unstable();
-    pairs.dedup();
-    let mut adj_from: Vec<usize> = vec![0; crossings.len() + 1];
-    for &(f, _) in &pairs {
-        adj_from[f as usize + 1] += 1;
-    }
-    for f in 0..crossings.len() {
-        adj_from[f + 1] += adj_from[f];
-    }
+        edge_quads.sort_unstable();
+        // (crossing, neighbour) pairs, sorted; adj_from[f]..adj_from[f + 1] are f's neighbours
+        let mut from = 0;
+        while from < edge_quads.len() {
+            let to = from + edge_quads[from..].iter().take_while(|e| e.0 == edge_quads[from].0).count();
+            let list = &edge_quads[from..to];
+            for x in list {
+                for y in list {
+                    if x.1 != y.1 {
+                        pairs.push((x.1, y.1));
+                    }
+                }
+            }
+            from = to;
+        }
+        drop(edge_quads);
+        pairs.sort_unstable();
+        pairs.dedup();
+        adj_from = vec![0; crossings.len() + 1];
+        for &(f, _) in &pairs {
+            adj_from[f as usize + 1] += 1;
+        }
+        for f in 0..crossings.len() {
+            adj_from[f + 1] += adj_from[f];
+        }
+    });
     let adj = |f: usize| pairs[adj_from[f]..adj_from[f + 1]].iter().map(|p| p.1 as usize);
 
     // runs and creases; runs[f][t] = length of the line of same-direction crossings through f
     // along axis t, found once per line from its first crossing
     let mut runs: Vec<[usize; 3]> = vec![[0; 3]; crossings.len()];
+    crate::perf!("dc-runs", {
     let mut line: Vec<usize> = Vec::new();
     for t in 0..3 {
         for f in 0..crossings.len() {
@@ -773,6 +777,7 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
             }
         }
     }
+    });
     let crease = |f: usize, g: usize| -> bool {
         let (kf, kg) = (crossings[f].axis(), crossings[g].axis());
         kf != kg && runs[f][kg] >= sp.crease_run && runs[g][kf] >= sp.crease_run
@@ -780,60 +785,118 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
 
     // normals
     let mut normals: Vec<[f64; 3]> = Vec::with_capacity(crossings.len());
-    let mut stamp = vec![usize::MAX; crossings.len()];
-    let mut reached: Vec<usize> = Vec::new();
-    for f in 0..crossings.len() {
-        // breadth first; reached[frontier..] is the last ring found
-        reached.clear();
-        reached.push(f);
-        stamp[f] = f;
-        let mut frontier = 0;
-        for _ in 0..sp.normal_radius {
-            let end = reached.len();
-            for i in frontier..end {
-                let x = reached[i];
-                for y in adj(x) {
-                    if stamp[y] != f && !crease(x, y) {
-                        stamp[y] = f;
-                        reached.push(y);
+    crate::perf!("dc-normals", {
+        // One flood per crossing; each flood writes only its own slot and reads shared state, so
+        // the crossings split across worker threads and the normals are identical for any thread
+        // count. A flood can reach crossings outside the chunk it started from, so every worker
+        // keeps a full-size stamp buffer (marked with the global crossing index); the reached
+        // list is private to the worker. Workers are spawned only when there is enough flood to
+        // amortise the spawn; note the dc-eig timer sums across workers, so it over-counts here.
+        let body = |lo: usize, hi: usize, stamp: &mut Vec<usize>, reached: &mut Vec<usize>| -> Vec<[f64; 3]> {
+            let mut out = vec![[0.0; 3]; hi - lo];
+            for f in lo..hi {
+                // breadth first; reached[frontier..] is the last ring found
+                reached.clear();
+                reached.push(f);
+                stamp[f] = f;
+                let mut frontier = 0;
+                // mixed tracks, during the flood, whether any reached crossing has a different dir: the
+                // same answer as the old post-flood scan of reached, without rescanning it afterwards
+                let dir_f = crossings[f].dir;
+                let mut mixed = false;
+                for _ in 0..sp.normal_radius {
+                    let end = reached.len();
+                    for i in frontier..end {
+                        let x = reached[i];
+                        for y in adj(x) {
+                            if stamp[y] != f && !crease(x, y) {
+                                stamp[y] = f;
+                                if crossings[y].dir != dir_f {
+                                    mixed = true;
+                                }
+                                reached.push(y);
+                            }
+                        }
+                    }
+                    if reached.len() == end {
+                        break;
+                    }
+                    frontier = end;
+                }
+                let n0 = crossings[f].n0();
+                if !mixed {
+                    out[f - lo] = n0;
+                    continue;
+                }
+                crate::perf!("dc-eig", {
+                let cnt = reached.len() as f64;
+                let mut mean = [0.0; 3];
+                for &g in reached.iter() {
+                    let p = crossings[g].p();
+                    for k in 0..3 {
+                        mean[k] += p[k] / cnt;
                     }
                 }
-            }
-            if reached.len() == end {
-                break;
-            }
-            frontier = end;
-        }
-        let n0 = crossings[f].n0();
-        if reached.iter().all(|&g| crossings[g].dir == crossings[f].dir) {
-            normals.push(n0);
-            continue;
-        }
-        let cnt = reached.len() as f64;
-        let mut mean = [0.0; 3];
-        for &g in &reached {
-            let p = crossings[g].p();
-            for k in 0..3 {
-                mean[k] += p[k] / cnt;
-            }
-        }
-        let mut cov = [[0.0; 3]; 3];
-        for &g in &reached {
-            let p = sub(crossings[g].p(), mean);
-            for r in 0..3 {
-                for c in 0..3 {
-                    cov[r][c] += p[r] * p[c];
+                let mut cov = [[0.0; 3]; 3];
+                for &g in reached.iter() {
+                    let p = sub(crossings[g].p(), mean);
+                    // symmetric outer product: six multiplies instead of nine, the same value
+                    // accumulated in the same order per cell, so the bits are unchanged
+                    for r in 0..3 {
+                        cov[r][r] += p[r] * p[r];
+                        for c in (r + 1)..3 {
+                            let x = p[r] * p[c];
+                            cov[r][c] += x;
+                            cov[c][r] += x;
+                        }
+                    }
                 }
+                let mut n = smallest_eigvec(cov);
+                if dot(n, n0) < 0.0 {
+                    n = [-n[0], -n[1], -n[2]];
+                }
+                out[f - lo] = if dot(n, n0) < 0.3 { n0 } else { n };
+                });
             }
+            out
+        };
+        let n_cross = crossings.len();
+        let workers = if n_cross >= 1024 { 3 } else { 1 };
+        if workers == 1 {
+            let mut stamp = vec![usize::MAX; n_cross];
+            let mut reached: Vec<usize> = Vec::new();
+            normals = body(0, n_cross, &mut stamp, &mut reached);
+        } else {
+            let chunk = (n_cross + workers - 1) / workers;
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for t in 1..workers {
+                    let (lo, hi) = (t * chunk, ((t + 1) * chunk).min(n_cross));
+                    let b = &body;
+                    handles.push(s.spawn(move || {
+                        let mut stamp = vec![usize::MAX; n_cross];
+                        let mut reached: Vec<usize> = Vec::new();
+                        b(lo, hi, &mut stamp, &mut reached)
+                    }));
+                }
+                let mut stamp = vec![usize::MAX; n_cross];
+                let mut reached: Vec<usize> = Vec::new();
+                let first = body(0, chunk.min(n_cross), &mut stamp, &mut reached);
+                let mut parts = vec![first];
+                for h in handles {
+                    parts.push(h.join().expect("dc normals worker panicked"));
+                }
+                let mut all = Vec::with_capacity(n_cross);
+                for p in parts {
+                    all.extend_from_slice(&p);
+                }
+                normals = all;
+            });
         }
-        let mut n = smallest_eigvec(cov);
-        if dot(n, n0) < 0.0 {
-            n = [-n[0], -n[1], -n[2]];
-        }
-        normals.push(if dot(n, n0) < 0.3 { n0 } else { n });
-    }
+    });
 
     // vertices
+    let verts = crate::perf!("dc-solve", {
     // Cells holding more than one vertex (pinch splits, flipped faces).
     let shared: Vec<bool> = vert_slot.iter().map(|&s| cells[s as usize].count > 1).collect();
     // Separation direction of a vertex in a multi-vertex cell: its patch mean (mean of its
@@ -995,18 +1058,20 @@ fn run_dc(o: &Occ, sp: &SmoothParams) -> Dc {
         }
         unfold(&mut verts, &mut at_fallback);
     }
+    verts
+    });
 
     let mut mesh = LabeledMesh { verts, tris: Vec::new(), label: Vec::new() };
     #[cfg(test)]
     let mut tri_crossing = Vec::new();
-    for (ci, q) in quads.iter().enumerate() {
+    crate::perf!("dc-extract", for (ci, q) in quads.iter().enumerate() {
         for t in split_quad(*q, &mesh.verts) {
             mesh.tris.push(t);
             mesh.label.push(crossings[ci].label);
             #[cfg(test)]
             tri_crossing.push(ci);
         }
-    }
+    });
     Dc {
         mesh,
         #[cfg(test)]
