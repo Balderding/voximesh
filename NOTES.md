@@ -403,3 +403,71 @@ final merge to main is a morning call, same bucket as the VXDBG eprintln cleanup
 sliver-case refusals (pos==1 dots) still need sign-flip reconstruction; Task C single-
 crate depth false positives untouched; the 16-row real-art batch remains approval-
 blocked.
+
+## 12. Morning items, 2026-12-16 (user-approved: batch run, texture eyeball, decisions)
+
+### 12.1 The 16-row real-art batch — RUN, 8/8 ok
+
+User consented (the former approval block is lifted). Merged imp-g binary,
+`--batch list16.txt --recipes recipes/uwr --target uwr`, jobs 16 (the default):
+
+    004-shortsword    56/56   sil 0.957  col 47   tries 2
+    060-wooden-shield 80/80   sil 0.973  col 35   tries 1
+    132-box          138/138  sil 1.000  col 42   tries 1
+    183-popcorn       48/48   sil 1.000  col  0   tries 3
+    198-pile-of-bones 272/272 sil 0.968  col 41   tries 4
+    204-piece-of-wood 84/84   sil 0.958  col 14   tries 3
+    298-campfire     176/176  sil 0.970  col 29   tries 2
+    312-scroll        68/68   sil 0.952  col 47   tries 1
+
+Every silhouette clears the game gate (0.95) and every colour count is far
+under COL_MAX. The earlier failures were all upscaled-input artifacts; the
+real 16 px originals convert cleanly through `recipes/uwr`. Output:
+`L:\tmp\voximesh\imp-g\batch16\`.
+
+### 12.2 Crate-texture visual check — done programmatically (no vision on the local model)
+
+The local model serves without image input, so "eyeball" became a measured
+audit plus an offline viewer page for the user's own eyes.
+
+Inputs: golden `040-crate` replica (crate_box() redrawn pixel-exact + the
+CRATE recipe) and real art `132-box.png` (recipes/uwr), both converted with
+`--crate-texture`. Atlas outputs: 040 → 64x32 RGB, 132 → 32x16 RGB.
+
+Per-face-direction UV audit (centroid sampling of the atlas per triangle,
+faces classified by world normal):
+
+- 132-box (real art): EVERY face-centroid colour is inside the source
+  sprite's 12-colour opaque palette — zero off-palette samples. Faces carry
+  real drawn pixels; +y/-y share one uv range (mirrored sector), +z/-z take
+  separate bands, ±x thin strips (u width 0.03-0.04).
+- 040-crate (replica): faces sample only the drawn lid (200,140,70) and body
+  (160,100,45) colours. +y/-y identical uv range (mirror pair confirmed);
+  ±x mirror around the sector centre (u 0.59 vs 0.91); +z band sits over the
+  lid-strip region of the sector, as it should.
+- FINDING (worth a ticket, not a blocker): the 040 replica's ±x side faces
+  map to a CONSTANT u=0.906 column — a zero-width uv mapping, so the sides
+  render as vertical stripes of one atlas column. 132's sides at least get
+  thin real strips. Plausibly intentional (a flat front-view sprite has no
+  drawn side content to map), but nobody decided it explicitly.
+
+Viewer page (offline software rasteriser, no CDN, sprites beside renders,
+3 views each: front iso / opposite side / underside):
+`X:\showme\2026-12-16-crate-texture.html`. Scripts: scratch
+`crate_tex_check.py`, `verify_crate_uv.py`, `build_crate_viewer.py`.
+
+### 12.3 Decisions (user: "if it makes sense do it")
+
+- VXDBG prints: KEEP, recorded decision. Env-gated (batch ran clean without
+  VXDBG set), zero cost when off, and the remaining open items (13 sliver
+  refusals at pos==1, Task C depth false positives) are diagnosed with
+  exactly these lines; the crate_fit_dbg_refusals scan test parses them.
+  Removal would be throwing away the tools the next round needs. Revisit
+  only if a clean diff before the main merge is required.
+- `--jobs` default: NO CHANGE. The default is already one thread per CPU
+  capped at 16 (the batch report line reads "jobs 16"); the agent's scaling
+  curve measured explicit values for comparison, the default already
+  saturates this machine. The brief's 3-thread cap was per-item worker
+  spawns, not the batch default.
+- Gateway restart: DONE (separate process tree from the CLI session; the
+  webapp build had been waiting since last night).
