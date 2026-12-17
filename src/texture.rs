@@ -122,11 +122,18 @@ impl Layout {
         }
     }
 
-    /// The OBJ header line that says what the texture file is.
-    pub fn describe(&self, name: &str) -> String {
+    /// The OBJ header line that says what the texture file is. `crated`: with the crate texture
+    /// on, crate faces take their UV from the sprite region drawn for them, so the line must not
+    /// claim the whole surface is the planar projection from the front.
+    pub fn describe(&self, name: &str, crated: bool) -> String {
+        let map = if crated {
+            "crate faces to their drawn sectors, the rest planar from the front"
+        } else {
+            "planar from the front"
+        };
         if self.square {
             format!(
-                "texture: {name} {}x{} RGBA = sprite pixels x{}, planar from the front, nearest; atlas {}x{} in the top left (left half front and back, right half sides)",
+                "texture: {name} {}x{} RGBA = sprite pixels x{}, {map}, nearest; atlas {}x{} in the top left (left half front and back, right half sides)",
                 self.tex_w,
                 self.tex_h,
                 self.k,
@@ -134,7 +141,7 @@ impl Layout {
                 self.sprite_h * self.k
             )
         } else {
-            format!("texture: {name} = sprite pixels, planar from the front, nearest")
+            format!("texture: {name} = sprite pixels, {map}, nearest")
         }
     }
 }
@@ -577,8 +584,11 @@ mod tests {
         let im = crate::png::png_decode(&l.png(&a)).unwrap();
         assert_eq!((im.w, im.h), (32, 32));
         assert!(im.px.iter().zip(&px).all(|(q, p)| q[3] == 255 && q[..3] == p[..]));
-        assert_eq!(l.describe("7.png"), "texture: 7.png 32x32 RGBA = sprite pixels x2, planar from the front, nearest; atlas 28x6 in the top left (left half front and back, right half sides)");
-        assert_eq!(bare.describe("7.png"), "texture: 7.png = sprite pixels, planar from the front, nearest");
+        // the header line names the mapping the file actually carries, crate rule included
+        assert_eq!(l.describe("7.png", false), "texture: 7.png 32x32 RGBA = sprite pixels x2, planar from the front, nearest; atlas 28x6 in the top left (left half front and back, right half sides)");
+        assert_eq!(l.describe("7.png", true), "texture: 7.png 32x32 RGBA = sprite pixels x2, crate faces to their drawn sectors, the rest planar from the front, nearest; atlas 28x6 in the top left (left half front and back, right half sides)");
+        assert_eq!(bare.describe("7.png", false), "texture: 7.png = sprite pixels, planar from the front, nearest");
+        assert_eq!(bare.describe("7.png", true), "texture: 7.png = sprite pixels, crate faces to their drawn sectors, the rest planar from the front, nearest");
     }
 
     #[test]

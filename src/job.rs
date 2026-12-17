@@ -602,6 +602,26 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         return r;
     }
     let mut outputs: Vec<String> = Vec::new();
+    // A face corner's UV from a written vertex: a crate face takes its UV from the drawn sector
+    // of its face; everything else the planar projection from the sprite camera. `undo` maps the
+    // vertex back to the mesh's own voxel space first (the uwr space map, or the Blender move).
+    fn uv_at(
+        p: [f64; 3],
+        n: [f64; 3],
+        undo: impl Fn([f64; 3]) -> [f64; 3],
+        crate_uv: &Option<CrateUV>,
+        layout: &Layout,
+        sw: f64,
+        sh: f64,
+    ) -> [f64; 2] {
+        let q = undo(p);
+        if let Some(cu) = crate_uv {
+            if let Some(uv) = cu.uv(q, n) {
+                return layout.uv(uv, false);
+            }
+        }
+        layout.uv(planar_uv([q[0], 0.0, q[2]], sw, sh), is_side(n))
+    }
     // Texture: the sprite's pixels, planar from the front (u = x / so.w, v = z / so.h in the mesh's own
     // voxel space; the written vertices are mapped back to that space first), into the atlas half for
     // front/back faces or for side faces (normals are kept by both space transforms).
@@ -630,15 +650,8 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
         // the textured model as a reader shows it (uwr space, the texture file's own pixels and UVs)
         let s = 32.0 / sh;
         let uv = |p: [f64; 3], n: [f64; 3]| {
-            // a crate face takes its UV from the drawn sector of its face; everything else the
-            // planar projection from the sprite camera. Undo the uwr space map first:
-            // x' = s*x - 16, y' = s*(y - y_mid), z' = s*z.
-            if let Some(cu) = &crate_uv {
-                if let Some(uv) = cu.uv([(p[0] + 16.0) / s, p[1] / s + so.y_mid, p[2] / s], n) {
-                    return layout.uv(uv, false);
-                }
-            }
-            layout.uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n))
+            // undo the uwr space map: x' = s*x - 16, y' = s*(y - y_mid), z' = s*z
+            uv_at(p, n, |q| [(q[0] + 16.0) / s, q[1] / s + so.y_mid, q[2] / s], &crate_uv, &layout, sw, sh)
         };
         let px = layout.pixels(t);
         let tex = Textured { uv: &uv, w: layout.tex_w, h: layout.tex_h, px: &px };
@@ -651,19 +664,19 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
             match &texture {
                 None => write_obj(out_dir, &stem, &um, true, &header),
                 Some(_) => {
-                    header.push(layout.describe(&png_name));
+                    header.push(layout.describe(&png_name, crate_uv.is_some()));
                     let s = 32.0 / sh;
-                    let uv = |p: [f64; 3], n: [f64; 3]| {
-                        // a crate face takes its UV from the drawn sector of its face; everything
-                        // else the planar projection. Undo the uwr space map first.
-                        if let Some(cu) = &crate_uv {
-                            if let Some(uv) = cu.uv([(p[0] + 16.0) / s, p[1] / s + so.y_mid, p[2] / s], n) {
-                                return layout.uv(uv, false);
-                            }
-                        }
-                        layout.uv(planar_uv([(p[0] + 16.0) / s, 0.0, p[2] / s], sw, sh), is_side(n))
-                    };
-                    write_obj_textured(out_dir, &stem, &um, true, &header, uv, &png_name)
+                    // undo the uwr space map: x' = s*x - 16, y' = s*(y - y_mid), z' = s*z
+                    let undo = |q: [f64; 3]| [(q[0] + 16.0) / s, q[1] / s + so.y_mid, q[2] / s];
+                    write_obj_textured(
+                        out_dir,
+                        &stem,
+                        &um,
+                        true,
+                        &header,
+                        |p: [f64; 3], n: [f64; 3]| uv_at(p, n, undo, &crate_uv, &layout, sw, sh),
+                        &png_name,
+                    )
                 }
             }
         }
@@ -678,12 +691,7 @@ fn work_converted(input: &Path, rp: &Path, out_dir: &Path, target: Target, budge
                     let uv = |p: [f64; 3], n: [f64; 3]| {
                         // a crate face takes its UV from the drawn sector of its face; everything
                         // else the planar projection. Undo the translation first.
-                        if let Some(cu) = &crate_uv {
-                            if let Some(uv) = cu.uv([p[0] + cx, p[1] + cy, p[2] + lz], n) {
-                                return layout.uv(uv, false);
-                            }
-                        }
-                        layout.uv(planar_uv([p[0] + cx, 0.0, p[2] + lz], sw, sh), is_side(n))
+                        uv_at(p, n, |q| [q[0] + cx, q[1] + cy, q[2] + lz], &crate_uv, &layout, sw, sh)
                     };
                     let png = layout.png(t);
                     write_obj_textured(out_dir, &stem, &m, false, &[], uv, &png_name)
