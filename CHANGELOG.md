@@ -18,10 +18,11 @@ Everything since 0.2.0.
   part from the sprite region drawn for it. The near corner splits the drawn hexagon into three sectors, one
   per visible face, and the face's UVs map its corners onto its sector's drawn pixels, so the drawing's own
   shading shows on the face. The three hidden faces sit opposite the visible ones: each reuses its visible
-  face's sector, mirrored, so the picture reads the same from outside either face of a pair; crate faces
-  sample the atlas's front (left) half. Faces are matched from the face normal against the crate's drawn
-  edges, so a solid with crates and other parts textures every face to its own crate. Default off: every
-  output byte-identical.
+  face's sector, flipped along its more horizontal drawn edge, so the mirror axis stays vertical and the
+  picture reads the same from outside either face of a pair and stays right way up whatever the pose and
+  edge order; crate faces sample the atlas's front (left) half. Faces are matched from the face normal
+  against the crate's drawn edges, so a solid with crates and other parts textures every face to its own
+  crate. Default off: every output byte-identical.
 - `--texture-square N` (merged with imp-e, undocumented until now): the texture is a square `N x N` picture
   (N a power of two from 16 to 4096), the atlas enlarged by the largest whole factor that fits; implies
   `--texture`.

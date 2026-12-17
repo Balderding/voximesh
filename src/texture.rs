@@ -252,10 +252,11 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// `stage0`'s `crate_sector` splits the hexagon with.
 ///
 /// The three hidden faces (far side of a pair, edge coordinate near 1) reuse their visible face's
-/// drawn sector with the lower of the pair's two other edge coordinates mirrored (1 - s[j]): seen
-/// from outside, a pair's two faces are mirror images of each other, so mirroring makes the
-/// drawing read the same way from either side. Which of the two edges is mirrored is arbitrary
-/// but deterministic. Crate faces always take the atlas's front (left) half (`is_side` is not
+/// drawn sector mirrored: seen from outside, a pair's two faces are mirror images of each other,
+/// so mirroring makes the drawing read the same way from either side. The mirrored coordinate is
+/// the more horizontal of the pair's two other drawn edges (the smaller |v|), which keeps the
+/// mirror axis vertical: the drawing flips left-right and stays the right way up whatever the
+/// pose and edge order. Crate faces always take the atlas's front (left) half (`is_side` is not
 /// consulted): a face sampling its own compact sector has no streaking, and the drawn edge
 /// definition is kept.
 pub struct CrateUV {
@@ -312,8 +313,10 @@ impl CrateUV {
                     [cr.edge[1][0], cr.edge[1][1]],
                     [cr.edge[2][0], cr.edge[2][1]],
                 ],
-                w: so.w as f64,
-                h: so.h as f64,
+                // so.w/so.h are the voxel grid (the drawing times the scale) while near2/d2 are
+                // sprite pixels: the fractions must divide by the picture's own size
+                w: (so.w as f64) / scale,
+                h: (so.h as f64) / scale,
             });
         }
         CrateUV { crates }
@@ -356,13 +359,25 @@ impl CrateUV {
             if !(s[a].abs() < 1e-6 || hidden) || !(0.0 - 1e-6..=1.0 + 1e-6).contains(&s[j]) || !(0.0 - 1e-6..=1.0 + 1e-6).contains(&s[k]) {
                 continue;
             }
-            // the hidden face of the pair mirrors the lower of the two other edges, so the drawn
-            // picture reads the same way from outside either face of the pair
-            let sj = if hidden { 1.0 - s[j] } else { s[j] };
-            let sk = s[k];
+            // the hidden face of the pair mirrors one of its two other drawn edges, so the drawn
+            // picture reads the same way from outside either face of the pair. The mirror axis is
+            // the other edge: keep it the more vertical one (the larger |v|) and the flip is
+            // left-right, so the drawing stays the right way up whatever the pose and edge order.
+            // A drawn edge of zero length (an axis-aligned drawing seen face on) has no
+            // direction to mirror along, so the other edge takes the mirror.
+            let degenerate = |e: [f64; 2]| e[0] * e[0] + e[1] * e[1] < 1e-12;
+            let mirror_j = match (degenerate(f.d2[j]), degenerate(f.d2[k])) {
+                (true, _) => false,
+                (false, true) => true,
+                _ => f.d2[j][1].abs() <= f.d2[k][1].abs(),
+            };
+            let (jm, km) = if mirror_j { (j, k) } else { (k, j) };
+            let sj = s[jm];
+            let sk = s[km];
+            let sj = if hidden { 1.0 - sj } else { sj };
             let uv = [
-                f.near2[0] + sj * f.d2[j][0] + sk * f.d2[k][0],
-                f.near2[1] + sj * f.d2[j][1] + sk * f.d2[k][1],
+                f.near2[0] + sj * f.d2[jm][0] + sk * f.d2[km][0],
+                f.near2[1] + sj * f.d2[jm][1] + sk * f.d2[km][1],
             ];
             return Some([(uv[0] / f.w).clamp(0.0, 1.0), (uv[1] / f.h).clamp(0.0, 1.0)]);
         }
@@ -592,10 +607,14 @@ mod tests {
             [p[0], p[2] + so.y_mid, p[1]]
         };
         // the drawn corner a face corner at edge coordinates (sj, sk) on pair a maps to, as
-        // fractions of the picture: the drawn near corner plus those times the drawn edges
-        let expect = |a: usize, sj: f64, sk: f64, mirror: bool| {
+        // fractions of the picture: the drawn near corner plus those times the drawn edges.
+        // The hidden face mirrors its more horizontal other edge, so the mirror axis stays
+        // vertical and the picture reads the same way from outside either face of the pair.
+        let expect = |a: usize, sj: f64, sk: f64, hidden: bool| {
             let (j, k) = Crate::others(a);
-            let sj = if mirror { 1.0 - sj } else { sj };
+            let mirror_j = cr.edge[j][1].abs() <= cr.edge[k][1].abs();
+            let sj = if hidden && mirror_j { 1.0 - sj } else { sj };
+            let sk = if hidden && !mirror_j { 1.0 - sk } else { sk };
             let (u, v) = (
                 cr.near[0] + sj * cr.edge[j][0] + sk * cr.edge[k][0],
                 cr.near[1] + sj * cr.edge[j][1] + sk * cr.edge[k][1],
@@ -618,7 +637,7 @@ mod tests {
         for a in 0..3 {
             // visible face: pair coordinate 0, normal -edge; the drawn sector as it is
             assert!(close(cu.uv(pt(corner(a, false)), ve(a).map(|x| -x)), expect(a, 0.3, 0.7, false)));
-            // hidden face: pair coordinate 1, normal +edge; the lower other edge mirrored
+            // hidden face: pair coordinate 1, normal +edge; the more horizontal other edge mirrored
             assert!(close(cu.uv(pt(corner(a, true)), ve(a)), expect(a, 0.3, 0.7, true)));
             // a corner off the sector is not on the face: the caller falls back
             let mut off = corner(a, false);
@@ -640,6 +659,126 @@ mod tests {
             let s = corner(a, false);
             let uv = cu.uv(pt(s), n);
             assert!(close(cu2.uv(pose(pt(s)), spin(n)), uv.expect("the same corner")));
+        }
+    }
+
+    #[test]
+    fn crate_uv_fractions_are_the_picture_size_at_every_scale() {
+        // so.w/so.h are the voxel grid (the drawing times the scale) while the drawn sector
+        // coordinates are sprite pixels: at scale > 1 the fractions must divide by the
+        // picture's own size, or every face samples a shrunken box in the atlas's bottom left
+        // (the 132 box at 32 px, recipe scale 2)
+        let (s, _, _) = crate::stage0::test_crate_sprite();
+        let recipe = |scale: usize| {
+            crate::recipe::parse_recipe(&format!(
+                r#"{{"voximesh_recipe":1,"scale":{scale},"parts":[{{"name":"p","rest":true,"recipe":"crate"}}]}}"#
+            ))
+            .unwrap()
+        };
+        let so1 = crate::stage0::build(&s, &recipe(1)).unwrap();
+        let so2 = crate::stage0::build(&s, &recipe(2)).unwrap();
+        assert_eq!((so2.w, so2.h), (s.w * 2, s.h * 2));
+        let cu1 = CrateUV::new(&so1, None);
+        let cu2 = CrateUV::new(&so2, None);
+        let cr = &so2.crates[0];
+        // the mesh-space image of a drawn edge (to_vox: x right, y depth, z up)
+        let ve = |a: usize| [cr.edge[a][0], cr.edge[a][2], cr.edge[a][1]];
+        // a point at edge coordinates s, in the space uv() expects at the solid's scale
+        let pt = |so: &Solid, p: [f64; 3]| {
+            let k = so.scale as f64;
+            [p[0] * k, p[2] * k + so.y_mid, p[1] * k]
+        };
+        let corner = |a: usize, hi: bool| {
+            let (j, k) = Crate::others(a);
+            let mut s = [0.0; 3];
+            s[a] = if hi { 1.0 } else { 0.0 };
+            s[j] = 0.3;
+            s[k] = 0.7;
+            s
+        };
+        let close = |a: Option<[f64; 2]>, b: Option<[f64; 2]>| match (a, b) {
+            (Some(p), Some(q)) => (p[0] - q[0]).abs() < 1e-9 && (p[1] - q[1]).abs() < 1e-9,
+            _ => false,
+        };
+        for a in 0..3 {
+            for hi in [false, true] {
+                let c = corner(a, hi);
+                let n = if hi { ve(a) } else { ve(a).map(|x| -x) };
+                // the same drawn corner gives the same fractions of the picture at either scale
+                let uv1 = cu1.uv(pt(&so1, cr.point(c)), n);
+                let uv2 = cu2.uv(pt(&so2, cr.point(c)), n);
+                assert!(close(uv2, uv1), "pair {a}, hidden {hi}: {uv2:?} vs {uv1:?}");
+            }
+        }
+        // and the fractions are of the picture, not the grid: the drawn near corner maps onto
+        // its own pixel over the drawing's size
+        let uv = cu2
+            .uv(pt(&so2, cr.point([0.0, 0.0, 0.0])), ve(0).map(|x| -x))
+            .expect("on a face");
+        assert!(close(Some(uv), Some([cr.near[0] / s.w as f64, cr.near[1] / s.h as f64])));
+    }
+
+    #[test]
+    fn hidden_face_mirrors_the_more_horizontal_drawn_edge() {
+        // a pose that turns the width edge near-vertical and the depth edge near-horizontal in
+        // the drawing (yaw 80, pitch 60): for the pair spanning both, the old fixed "lower
+        // index" rule mirrored the near-vertical edge, flipping across a near-horizontal axis
+        // and turning the picture upside down on the bottom face (the 128 px lock). The mirror
+        // must keep its axis vertical: the hidden face always mirrors the more horizontal of
+        // its two other drawn edges.
+        let (s, _, _) = crate::stage0::test_crate_drawing(80, [18.0, 12.0, 10.0], 80.0, 60.0, (40.0, 44.0));
+        let r = crate::recipe::parse_recipe(
+            r#"{"voximesh_recipe":1,"scale":1,"parts":[{"name":"p","rest":true,"recipe":"crate"}]}"#,
+        )
+        .unwrap();
+        let so = crate::stage0::build(&s, &r).unwrap();
+        let cu = CrateUV::new(&so, None);
+        let cr = &so.crates[0];
+        // the drawn (2D) edges of the fitted crate, in sprite pixels
+        let d2: [[f64; 2]; 3] = [0, 1, 2].map(|i| [cr.edge[i][0], cr.edge[i][1]]);
+        let degenerate = |e: [f64; 2]| e[0] * e[0] + e[1] * e[1] < 1e-12;
+        let ve = |a: usize| [cr.edge[a][0], cr.edge[a][2], cr.edge[a][1]];
+        let pt = |p: [f64; 3]| [p[0], p[2] + so.y_mid, p[1]];
+        // the drawn corner a face corner at edge coordinates (sj, sk) on pair a maps to, as
+        // fractions of the picture: the drawn near corner plus those times the drawn edges
+        let drawn = |sj: f64, sk: f64, jm: usize, km: usize| {
+            [
+                (cr.near[0] + sj * d2[jm][0] + sk * d2[km][0]) / so.w as f64,
+                (cr.near[1] + sj * d2[jm][1] + sk * d2[km][1]) / so.h as f64,
+            ]
+        };
+        for a in 0..3 {
+            let (j, k) = Crate::others(a);
+            if degenerate(d2[j]) && degenerate(d2[k]) {
+                continue; // nothing drawn along either edge: the mirror is a no-op
+            }
+            // the more horizontal of the face's two other drawn edges takes the mirror
+            let (jm, km) = if degenerate(d2[k]) || d2[j][1].abs() <= d2[k][1].abs() {
+                (j, k)
+            } else {
+                (k, j)
+            };
+            let mut sc = [0.0; 3];
+            sc[a] = 1.0; // the hidden face of the pair
+            sc[jm] = 0.3;
+            sc[km] = 0.7;
+            let uv = cu.uv(pt(cr.point(sc)), ve(a)).expect("on a face");
+            // the horizontal coordinate mirrored (1 - 0.3), the vertical one as it is
+            let want = drawn(0.7, 0.7, jm, km);
+            assert!(
+                (uv[0] - want[0]).abs() < 1e-9 && (uv[1] - want[1]).abs() < 1e-9,
+                "pair {a}: hidden face {uv:?} != {want:?}"
+            );
+            // and the other choice -- mirroring the vertical edge instead -- lands elsewhere,
+            // so the test pins the choice, not just that some mirror happened
+            let spread = (d2[jm][0] + d2[km][0]).abs().max((d2[jm][1] + d2[km][1]).abs());
+            if spread > 1e-6 {
+                let alt = drawn(0.3, 0.3, jm, km);
+                assert!(
+                    (uv[0] - alt[0]).abs() > 1e-6 || (uv[1] - alt[1]).abs() > 1e-6,
+                    "pair {a}: the two mirror choices are indistinguishable"
+                );
+            }
         }
     }
 }
