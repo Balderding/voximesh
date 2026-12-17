@@ -382,6 +382,36 @@ fn crate_props_128_px() {
     props(128, 0xC0FF_EE00_0000_0128, FLOOR_128);
 }
 
+/// Regression for the 32 px drawing of a 41x18x12 box at yaw 79.3 / pitch 14.6 (near corner
+/// 20.59, 16.20): two outline edges came out nearly perpendicular, the depth solve divides by
+/// their dot product, and the near-zero denominator blew one depth up to ~4364 px on a 32 px
+/// canvas - len_err > 100 - yet the fabricated solid still passed the sprite gate on silhouette.
+/// The fit must now either refuse the drawing or produce sane geometry; this case is refused by
+/// the depth bound (|z| > 8 * canvas rejects the degenerate corner solve). Legitimate fits in
+/// these suites top out near len_err 0.93, so the sanity bar below sits between the two classes.
+#[test]
+fn crate_fit_rejects_degenerate_corner_depth() {
+    let gen = gen(32, CASES, 0xC0FF_EE00_0000_0032);
+    let case = gen
+        .cases
+        .iter()
+        .find(|c| {
+            c.dims == [41.0, 18.0, 12.0]
+                && (c.yaw - 79.3).abs() < 0.05
+                && (c.pitch - 14.6).abs() < 0.05
+        })
+        .expect("the 32 px suite contains the degenerate-corner repro case");
+    let o = run(case);
+    if o.err.is_none() {
+        assert!(
+            o.len_err < 2.0 && o.z_err < 2.0,
+            "repro case built with len_err {:.2} / z_err {:.2}: degenerate depths leaked through",
+            o.len_err,
+            o.z_err
+        );
+    }
+}
+
 // Calibrated on the polished fit (cde3976 + merge, 200 cases/size, seeds above). Observed bar
 // passes (silhouette >= 0.97 and colour <= 20): 32 px = 106, 64 px = 139, 128 px = 169. The
 // pre-polish fit (f45274b) gave 106 / 132 / 165: the gate-cell polish lifts 64 and 128 px and

@@ -439,21 +439,38 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
     let add = |a: (f64, f64), b: (f64, f64)| (a.0 + b.0, a.1 + b.1);
     let neg = |a: (f64, f64)| (-a.0, -a.1);
     let dot = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
+    // A box drawn in 3/4 view projects to a convex hexagon, so the fitted outline must be
+    // convex too. A reflex corner means the fit did not land on a box drawing: the corner
+    // test below reads the three directions meeting at a candidate as box edges, and on a
+    // non-convex outline their angles can come out in a pattern no box ever produces. Refuse
+    // such outlines here instead of letting a sharp angle fabricate depths.
+    let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+    let turn = (0..6)
+        .map(|i| {
+            let (a, b) = (sub(c[(i + 1) % 6], c[i]), sub(c[(i + 2) % 6], c[(i + 1) % 6]));
+            cross(a, b) / (dot(a, a).sqrt() * dot(b, b).sqrt()).max(1e-12)
+        })
+        .collect::<Vec<f64>>();
+    let cw = turn.iter().filter(|&&x| x < -1e-9).count();
+    let ccw = turn.iter().filter(|&&x| x > 1e-9).count();
+    if cw != 0 && ccw != 0 {
+        return Err(err("its outline is not convex"));
+    }
     let (ea, eb, ec) = (sub(c[1], c[0]), sub(c[2], c[1]), sub(c[3], c[2]));
     let cands = [(add(c[0], eb), [neg(eb), ea, ec]), (add(add(c[0], ea), ec), [neg(ec), eb, neg(ea)])];
     let mut best: Option<(f64, CrateFit)> = None;
     for (near, d) in cands {
         // The depths solve d_i . d_j + z_i z_j = 0 with every z above 0 exactly when the three
-        // pairwise dots are all negative (every projected angle obtuse) or two are positive and
-        // one negative: an extreme pose or a thin face turns one projected angle sharp and the
-        // drawing is still a true box (the depth equation keeps a real solution then). The old
-        // test demanded all three obtuse and refused those drawings. Dots within a hair of 0 are
-        // degenerate (the depth equation has no solution) and the candidate stays out.
+        // pairwise dots are all negative (every projected angle obtuse): then z_i z_j = -d_i . d_j
+        // is positive for every pair and the depths agree in sign. Two positive dots would force
+        // one depth negative, which no box corner of a convex outline produces - at the near
+        // corner all three edges run away from the viewer, at the far corner all three run toward
+        // it. Dots within a hair of 0 are degenerate and the candidate stays out.
         let len = |a: (f64, f64)| dot(a, a).sqrt();
         let ll = [len(d[0]), len(d[1]), len(d[2])];
         let nrm = [(0usize, 1usize), (1, 2), (0, 2)].map(|(i, j)| dot(d[i], d[j]) / (ll[i] * ll[j]).max(1e-12));
         let pos = nrm.iter().filter(|&&x| x > 0.0).count();
-        let corner = nrm.iter().all(|&x| x.abs() >= 1e-9) && (pos == 0 || pos == 2);
+        let corner = nrm.iter().all(|&x| x.abs() >= 1e-9) && pos == 0;
         if !corner {
             if dbg {
                 eprintln!(
@@ -467,6 +484,23 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
             let (j, k) = Crate::others(i);
             (-dot(d[i], d[j]) * dot(d[i], d[k]) / dot(d[j], d[k])).sqrt()
         });
+        // Scale sanity: the solve above divides by d_j . d_k, so an edge pair that comes out
+        // nearly perpendicular - their dot a hair below zero, which the corner test allows -
+        // blows one depth up without bound, and the fitted "box" runs thousands of pixels deep
+        // on a canvas only `size` wide. No drawn box does that: with yaw and pitch inside the
+        // drawing code's 3/4-view range each depth is at most about four edge lengths long and
+        // an edge is at most a canvas diagonal, so |z| stays under 6 * size. Past 8 * size the
+        // candidate is a degenerate solve, not a crate.
+        let zmax = 8.0 * w.max(h) as f64;
+        if z.iter().any(|&v| v > zmax) {
+            if dbg {
+                eprintln!(
+                    "[VXDBG] crate {name}: cand near=({:.2},{:.2}) rejected: depth ({:.1},{:.1},{:.1}) exceeds {zmax:.0} (degenerate corner)",
+                    near.0, near.1, z[0], z[1], z[2]
+                );
+            }
+            continue;
+        }
         // colour evenness of the three drawn faces, and how well the six-sided fit covers the part
         let mut sum = [([0.0f64; 3], [0.0f64; 3], 0usize); 3];
         // colour agreement: histogram of the colours inside each face's sector parallelogram
