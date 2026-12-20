@@ -464,18 +464,19 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str, upright: bool
     // A box drawn in 3/4 view projects to a convex hexagon, so the fitted outline must be
     // convex too. A reflex corner means the fit did not land on a box drawing: the corner
     // test below reads the three directions meeting at a candidate as box edges, and on a
-    // non-convex outline their angles can come out in a pattern no box ever produces. Refuse
-    // such outlines here instead of letting a sharp angle fabricate depths.
+    // non-convex outline their angles can come out in a pattern no box ever produces.
     let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
-    let turn = (0..6)
-        .map(|i| {
+    let convex = |c: &[(f64, f64)]| -> bool {
+        if c.len() != 6 { return false; }
+        let turn = (0..6).map(|i| {
             let (a, b) = (sub(c[(i + 1) % 6], c[i]), sub(c[(i + 2) % 6], c[(i + 1) % 6]));
             cross(a, b) / (dot(a, a).sqrt() * dot(b, b).sqrt()).max(1e-12)
-        })
-        .collect::<Vec<f64>>();
-    let cw = turn.iter().filter(|&&x| x < -1e-9).count();
-    let ccw = turn.iter().filter(|&&x| x > 1e-9).count();
-    if cw != 0 && ccw != 0 {
+        }).collect::<Vec<f64>>();
+        let cw = turn.iter().filter(|&&x| x < -1e-9).count();
+        let ccw = turn.iter().filter(|&&x| x > 1e-9).count();
+        cw == 0 || ccw == 0
+    };
+    if !convex(&c) {
         return Err(err("its outline is not convex"));
     }
     // Corner validity (the test below): at least one candidate must have all three pairwise
