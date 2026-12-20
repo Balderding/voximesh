@@ -447,7 +447,7 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str, upright: bool
             }
         }
     }
-    let c = slab_corners(&p);
+    let mut c = slab_corners(&p);
     if c.len() != 6 {
         return Err(err("its outline has fewer than six corners"));
     }
@@ -478,8 +478,57 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str, upright: bool
     if cw != 0 && ccw != 0 {
         return Err(err("its outline is not convex"));
     }
-    let (ea, eb, ec) = (sub(c[1], c[0]), sub(c[2], c[1]), sub(c[3], c[2]));
-    let cands = [(add(c[0], eb), [neg(eb), ea, ec]), (add(add(c[0], ea), ec), [neg(ec), eb, neg(ea)])];
+    // Corner validity (the test below): at least one candidate must have all three pairwise
+    // dots negative and none degenerate. The area polish steers by coverage alone, so a sliver
+    // face -- one projected angle a hair past 90 degrees -- can land a dot a few thousandths
+    // above zero and refuse a genuine box. Nudge the outline by a fraction of a pixel until a
+    // candidate is valid, keeping coverage within a couple of pixels of the polished fit, so
+    // the depths come from a valid corner instead of a sign-flipped dot. Only a sliver (a hair
+    // above zero) is worth nudging; a substantial positive dot is no box corner.
+    let corner_dots = |d: &[(f64, f64); 3]| -> [f64; 3] {
+        let len = |a: (f64, f64)| dot(a, a).sqrt();
+        let ll = [len(d[0]), len(d[1]), len(d[2])];
+        [(0usize, 1usize), (1, 2), (0, 2)].map(|(i, j)| dot(d[i], d[j]) / (ll[i] * ll[j]).max(1e-12))
+    };
+    let candidates = |c: &[(f64, f64)]| -> [((f64, f64), [(f64, f64); 3]); 2] {
+        let (ea, eb, ec) = (sub(c[1], c[0]), sub(c[2], c[1]), sub(c[3], c[2]));
+        [(add(c[0], eb), [neg(eb), ea, ec]), (add(add(c[0], ea), ec), [neg(ec), eb, neg(ea)])]
+    };
+    let corner_valid = |c: &[(f64, f64)]| -> bool {
+        candidates(c).iter().any(|(_, d)| {
+            let nrm = corner_dots(d);
+            nrm.iter().all(|&x| x.abs() >= 1e-9) && nrm.iter().all(|&x| x < 0.0)
+        })
+    };
+    if !corner_valid(&c) {
+        // smallest positive-dot excess over the two candidates; a sliver (one projected angle
+        // a few degrees acute) is worth nudging, a substantial positive dot is no box corner
+        let excess: f64 = candidates(&c).iter().map(|(_, d)| {
+            corner_dots(d).iter().filter(|&&x| x > 0.0).sum::<f64>()
+        }).fold(f64::INFINITY, f64::min);
+        if excess <= 0.12 {
+            // take the valid nudge with the best coverage; the candidate loop's own gates
+            // (coverage, colour, depth cap) still decide whether it is a crate
+            let base_wrong = wrong(&c);
+            let mut best: Option<(f64, Vec<(f64, f64)>)> = None;
+            for step in [1.0, 0.5, 0.25, 0.125] {
+                for d in moves_at(&p, step) {
+                    let t: [f64; 8] = std::array::from_fn(|k| p[k] + d[k]);
+                    let tc = slab_corners(&t);
+                    if tc.len() == 6 && corner_valid(&tc) {
+                        let w = wrong(&tc);
+                        if w <= base_wrong + 5.0 && best.as_ref().map_or(true, |(bw, _)| w < *bw) {
+                            best = Some((w, tc));
+                        }
+                    }
+                }
+            }
+            if let Some((_, tc)) = best {
+                c = tc;
+            }
+        }
+    }
+    let cands = candidates(&c);
     let mut best: Option<(f64, CrateFit)> = None;
     for (near, d) in cands {
         // A front hint describes a chest seen from above: the two lid edges
@@ -2164,6 +2213,21 @@ mod tests {
                 Err(e) => eprintln!("[VXDBG]   fit refused: {e}"),
             }
         }
+    }
+
+    /// Regression for the sliver-corner refusal: a 32 px drawing of a 12x23x9 box at yaw 18.66 /
+    /// pitch 75.37, where the two horizontal edges project nearly perpendicular (one pairwise
+    /// dot a few thousandths above zero) and the area polish lands a hair past a valid corner.
+    /// The fit must now nudge the outline into a valid corner instead of refusing the box.
+    #[test]
+    fn crate_fit_recovers_sliver_corner() {
+        let (s, true_near, _) = test_crate_drawing(32, [12.0, 23.0, 9.0], 18.664475, 75.366687, (14.243598, 4.108111));
+        let mask: Vec<bool> = s.px.iter().map(|p| p[3] > 0).collect();
+        let skip = vec![false; s.w * s.h];
+        let f = crate_fit(&s, &mask, &skip, "p", false)
+            .expect("sliver corner should be recovered by a nudge, not refused");
+        let err = ((f.near.0 - true_near.0).powi(2) + (f.near.1 - true_near.1).powi(2)).sqrt();
+        assert!(err < 2.0, "sliver fit near error {err:.3} px, expected under 2 px");
     }
 
     /// Task B diagnostic: scan every harness case of every size and print the ones crate_fit
