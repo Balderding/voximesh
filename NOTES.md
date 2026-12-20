@@ -305,16 +305,23 @@ Zero regressions at any size; floors 95/125/150 hold. Full suite green
 
 ### Remaining work (morning)
 
-1. 13 sliver-case corner refusals left: pos == 1 patterns with a positive dot up to
-   +0.089 (median +0.015, min +0.001). Recovering them needs sign-flip reconstruction
-   (solve the sixth corner from the box constraint instead of the noisy fit) — a deeper
-   change than tonight's sign criterion. Tolerance analysis: tol=0.02 covers 32/52,
-   tol=0.05 covers 40/52 candidate lines (scripts in
-   `O:/appsnotonc/hermes/cache/scratch/parse_refusals*.py`).
-2. Task C — depth false positives ("parts do not touch in depth (check shift)", a few
-   cases at 32/64 px): not started.
-3. Real-art verification (the 16-row `recipes/uwr` batch) was blocked at the approval
-   gate overnight — see the morning checklist in `HANDOFF-2026-12-15-resume.md`.
+1. Sliver-case corner refusals: the sign criterion (`ad56c91`) was tightened back to
+   `pos == 0` by `48e9842` (pos == 2 corners inflate a depth ~3x; the `zmax` guard catches the
+   near-perpendicular blowups). The 13 `pos == 1` slivers were then recovered by steering the
+   outline, not the dot (`d08d11b`): when no candidate has all-negative dots but the smallest
+   positive-dot excess is <= 0.12, `crate_fit` nudges the outline by a fraction of a pixel and
+   takes the valid outline with the best coverage. Harness refusals fell 13 -> 6 (the 2
+   non-convex outlines need a multi-move repair; a coordinate-descent attempt traded coverage
+   for validity and regressed). Regression test: `crate_fit_recovers_sliver_corner`.
+2. Task C — depth false positives ("parts do not touch in depth (check shift)", 3 cases at
+   32/64 px): investigated, left as is. The check is `components(&so) != 1` for `Pieces::One`
+   recipes and `components` counts 6-connected (face-adjacent) voxels; a thin high-pitch cuboid
+   voxelized by centre sampling can touch only diagonally, splitting a geometrically single
+   solid. Diagonal-only contact is not a solid connection, so the check stands.
+3. Real-art verification done (2026-12-19): `132-box` converts with the crate + `front: "right"`
+   recipe (12/12 tris, sil 0.975, col 42; the no-hint control turns the tall face forward, so the
+   hint demonstrably drives orientation), and the full 162-sprite `newart-2x` batch through the
+   UI proto's worker (`--batch-test`, fresh binary) came back 162/162 with report + mesh.
 
 ## 10. imp-tex report (session 3/4, merged as `773d436`)
 
