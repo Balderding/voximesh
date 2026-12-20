@@ -482,7 +482,8 @@ pub fn stand_up(mut c: Converted, so: &Solid) -> Converted {
     let (j, k) = Crate::others(cr.lid);
     // the side face more turned to the camera: its near face's outward normal is -edge, t toward +
     let tilt = |a: usize| cr.edge[a][2] / dot3(cr.edge[a], cr.edge[a]).sqrt();
-    let (front, third) = if tilt(j) >= tilt(k) { (j, k) } else { (k, j) };
+    let front = cr.front.unwrap_or_else(|| if tilt(j) >= tilt(k) { j } else { k });
+    let third = 3 - cr.lid - front;
     let b = [unit(cr.edge[front]), unit(cr.edge[cr.lid]), unit(cr.edge[third])];
     // targets: front edge leads away from the camera (+y), the lid's edge down (-z), the third
     // edge along +-x, whichever keeps the turn a rotation (no mirror)
@@ -526,7 +527,8 @@ pub fn stand_up_turn(so: &Solid) -> Option<([[f64; 3]; 3], [f64; 3])> {
     let (j, k) = Crate::others(cr.lid);
     // the side face more turned to the camera: its near face's outward normal is -edge, t toward +
     let tilt = |a: usize| cr.edge[a][2] / dot3(cr.edge[a], cr.edge[a]).sqrt();
-    let (front, third) = if tilt(j) >= tilt(k) { (j, k) } else { (k, j) };
+    let front = cr.front.unwrap_or_else(|| if tilt(j) >= tilt(k) { j } else { k });
+    let third = 3 - cr.lid - front;
     let b = [unit(cr.edge[front]), unit(cr.edge[cr.lid]), unit(cr.edge[third])];
     // targets: front edge leads away from the camera (+y), the lid's edge down (-z), the third
     // edge along +-x, whichever keeps the turn a rotation (no mirror)

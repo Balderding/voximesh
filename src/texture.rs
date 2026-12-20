@@ -258,7 +258,8 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// drawn near corner's pixel plus those coordinates times the drawn edges, the same basis
 /// `stage0`'s `crate_sector` splits the hexagon with.
 ///
-/// The three hidden faces (far side of a pair, edge coordinate near 1) reuse their visible face's
+/// With a front hint, the rear uses the plain side (see `Crate::chest_coords`).
+/// By default, the three hidden faces (far side of a pair, edge coordinate near 1) reuse their visible face's
 /// drawn sector mirrored: seen from outside, a pair's two faces are mirror images of each other,
 /// so mirroring makes the drawing read the same way from either side. The mirrored coordinate is
 /// the more horizontal of the pair's two other drawn edges (the smaller |v|), which keeps the
@@ -272,6 +273,8 @@ pub struct CrateUV {
 }
 
 struct CrateFace {
+    front: Option<usize>,
+    lid: usize,
     /// Voxel-space near corner (edge coordinates 0, 0, 0) and the voxel images of the three drawn
     /// edges, after the `stand_up` turn when one was applied.
     near: [f64; 3],
@@ -312,6 +315,8 @@ impl CrateUV {
                 };
             }
             crates.push(CrateFace {
+                front: cr.front,
+                lid: cr.lid,
                 near,
                 edge,
                 near2: [cr.near[0], cr.near[1]],
@@ -366,6 +371,11 @@ impl CrateUV {
             if !(s[a].abs() < 1e-6 || hidden) || !(0.0 - 1e-6..=1.0 + 1e-6).contains(&s[j]) || !(0.0 - 1e-6..=1.0 + 1e-6).contains(&s[k]) {
                 continue;
             }
+            if let Some(front) = f.front {
+                let c = Crate::chest_coords(front, f.lid, f.d2, a, s);
+                let uv = [0, 1].map(|i| f.near2[i] + (0..3).map(|k| c[k] * f.d2[k][i]).sum::<f64>());
+                return Some([(uv[0] / f.w).clamp(0.0, 1.0), (uv[1] / f.h).clamp(0.0, 1.0)]);
+            }
             // the hidden face of the pair mirrors one of its two other drawn edges, so the drawn
             // picture reads the same way from outside either face of the pair. The mirror axis is
             // the other edge: keep it the more vertical one (the larger |v|) and the flip is
@@ -395,6 +405,38 @@ impl CrateUV {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chest_hint_orients_the_latch_and_keeps_it_off_the_rear() {
+        let (s, _, _) = crate::stage0::test_crate_sprite();
+        for side in ["left", "right"] {
+            let recipe = crate::recipe::parse_recipe(&format!(
+                r#"{{"voximesh_recipe":1,"scale":1,"parts":[{{"name":"box","rest":true,"recipe":"crate","front":"{side}"}}]}}"#
+            )).unwrap();
+            let so = crate::stage0::build(&s, &recipe).unwrap();
+            let cr = &so.crates[0];
+            let front = cr.front.unwrap();
+            let other = 3 - front - cr.lid;
+            assert!(cr.edge[cr.lid][1] < 0.0);
+            assert_eq!(cr.edge[other][0] > 0.0, side == "right");
+            let turn = crate::convert::stand_up_turn(&so);
+            let cu = CrateUV::new(&so, turn);
+            let frame = &cu.crates[0];
+            assert!(frame.edge[front][1] > 0.0);
+            assert!(frame.edge[cr.lid][2] < 0.0);
+            let centre = |axis: usize, far: bool| {
+                let point = [0, 1, 2].map(|i| frame.near[i] + (0..3).map(|j| {
+                    let t = if j != axis { 0.5 } else if far { 1.0 } else { 0.0 };
+                    frame.edge[j][i] * t
+                }).sum::<f64>());
+                cu.uv(point, frame.edge[axis]).unwrap()
+            };
+            let rear = centre(front, true);
+            let wood = centre(other, false);
+            assert!((rear[0] - wood[0]).abs() < 1e-6 && (rear[1] - wood[1]).abs() < 1e-6);
+            assert!((rear[0] - centre(front, false)[0]).abs() > 0.05);
+        }
+    }
 
     /// `.` transparent, `k` black, `r` red, `b` blue, `d` dark grey (20, 20, 20).
     fn sp(rows: &[&str]) -> Sprite {

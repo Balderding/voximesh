@@ -137,7 +137,7 @@ pixels, above 0 and up to 128 (`falloff` and `axis` aside):
 | `blade` (`taper`) | `spine`, `edge`, `axis` (default `auto`) | depth along the middle line (spine) and at the cutting edges, tapering across the part |
 | `ball` (`sphere`) | `radius` (optional) | a sphere-like bulge; radius defaults to fit the part |
 | `rim` (`extrude-rim`) | `width`, `rim`, `inner` | depth `rim` within `width` pixels of the part's edge, `inner` further in |
-| `crate` | `cells` (1 to 16, optional) | a box drawn in 3/4 view (front, top and side face visible) becomes a true cuboid: the three drawn faces give width, height and depth; each face takes its colours from its own part of the picture in `cells` x `cells` colour cells, hidden faces copy the opposite face. Gated posed as drawn, then written standing level (a pure rotation) |
+| `crate` | `cells` (1 to 16, optional), `front` (optional) | a box drawn in 3/4 view (front, top and side face visible) becomes a true cuboid: the three drawn faces give width, height and depth; each face takes its colours from its own part of the picture in `cells` x `cells` colour cells, hidden faces copy the opposite face by default. For a chest seen from above, set `"front": "left"` or `"front": "right"` to identify the drawn face with the latch. The exporter turns that face toward the viewer. With `crate_texture` or voxel export, the rear borrows wood from the side and the lid samples inside the front seam. Gated posed as drawn, then written standing level (a pure rotation) |
 | `puff` | `depth` (optional) | a round bulge whose depth follows the distance to the outline (round kernels, grips); `depth` is the total depth in sprite pixels |
 
 ### Multi-piece items

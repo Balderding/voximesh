@@ -68,6 +68,8 @@ pub struct Crate {
     pub body: u16,
     /// The face pair drawn highest (the lid and the bottom).
     pub lid: usize,
+    /// Explicit front face. Its opposite uses the plain side instead of duplicating hardware.
+    pub front: Option<usize>,
     /// The corner nearest to the camera.
     pub near: [f64; 3],
     /// The three edges from `near`: at right angles to each other, every t above 0.
@@ -80,6 +82,26 @@ pub struct Crate {
 }
 
 impl Crate {
+    /// Map an upright chest to the three painted faces. The rear borrows
+    /// the unadorned side. Inset the lid by one sprite pixel along the
+    /// front seam so hardware touching that seam cannot bleed onto the lid.
+    pub fn chest_coords(front: usize, lid: usize, d: [[f64; 2]; 3], a: usize, mut c: [f64; 3]) -> [f64; 3] {
+        let side = 3 - front - lid;
+        let hidden = c[a] > 0.5;
+        c[a] = 0.0;
+        if hidden && a == front {
+            c.swap(front, side);
+        } else if a == lid {
+            let [x, y] = d[side];
+            let [u, v] = d[front];
+            let inset = (x.hypot(y) / (x * v - y * u).abs().max(1e-9)).min(0.25);
+            c[front] = inset + (1.0 - inset) * c[front];
+        } else if hidden {
+            c[front] = 1.0 - c[front];
+        }
+        c
+    }
+
     /// The other two edges of face pair `a`, ascending.
     pub fn others(a: usize) -> (usize, usize) {
         [(1, 2), (0, 2), (0, 1)][a]
@@ -177,7 +199,7 @@ const CRATE_FIT_MIN: f64 = 0.9;
 /// the outline where the three visible faces meet is one of two points, and the one whose three
 /// faces are more even in colour wins (`skip` pixels are not counted). The depths follow from the
 /// edges being at right angles in space: d_i . d_j + z_i z_j = 0.
-fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<CrateFit, String> {
+fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str, upright: bool) -> Result<CrateFit, String> {
     let (w, h) = (s.w, s.h);
     let dbg = std::env::var_os("VXDBG").is_some();
     let err = |why: &str| format!("part {name}: crate needs a box drawn in 3/4 view ({why})");
@@ -460,6 +482,11 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str) -> Result<Cra
     let cands = [(add(c[0], eb), [neg(eb), ea, ec]), (add(add(c[0], ea), ec), [neg(ec), eb, neg(ea)])];
     let mut best: Option<(f64, CrateFit)> = None;
     for (near, d) in cands {
+        // A front hint describes a chest seen from above: the two lid edges
+        // recede upwards from the near corner and the height goes down.
+        if upright && d.iter().filter(|e| e.1 > 0.0).count() != 2 {
+            continue;
+        }
         // The depths solve d_i . d_j + z_i z_j = 0 with every z above 0 exactly when the three
         // pairwise dots are all negative (every projected angle obtuse): then z_i z_j = -d_i . d_j
         // is positive for every pair and the depths agree in sign. Two positive dots would force
@@ -1435,9 +1462,9 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     // crates: fit the drawn box, give each drawn face its own part, and take the part's columns back
     // (the cuboid fills them below)
     let bridge_at = (specs.len() > r.parts.len()).then_some(r.parts.len());
-    let mut fits: Vec<(CrateFit, [u16; 3], u16, usize, u32, usize)> = Vec::new();
+    let mut fits: Vec<(CrateFit, [u16; 3], u16, usize, u32, usize, Option<usize>)> = Vec::new();
     crate::perf!("s0-crate", for pi in 0..r.parts.len() {
-        let Shape::Crate { cells } = specs[pi].shape else { continue };
+        let Shape::Crate { cells, front } = specs[pi].shape else { continue };
         let pi1 = pi as u16 + 1;
         let name = specs[pi].name.clone();
         let mask: Vec<bool> = px_part.iter().map(|&p| p == pi1).collect();
@@ -1447,7 +1474,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
             return Err(format!("part {name}: a crate must be one connected piece and the only part of its body"));
         }
         let skip: Vec<bool> = (0..w * h).map(|i| dark_line[i] || s.px[i][0] as u32 + s.px[i][1] as u32 + s.px[i][2] as u32 == 0).collect();
-        let fit = crate_fit(s, &mask, &skip, &name)?;
+        let fit = crate_fit(s, &mask, &skip, &name, front.is_some())?;
         // face pair a shows between the other two edges: name it by where it is drawn
         let mid: Vec<(f64, f64)> = (0..3)
             .map(|a| {
@@ -1481,7 +1508,11 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
                 }
             }
         }
-        fits.push((fit, ids, body as u16, cells, anchor as u32, top));
+        let front = front.map(|side| match side {
+            crate::recipe::Front::Left => left,
+            crate::recipe::Front::Right => 3 - top - left,
+        });
+        fits.push((fit, ids, body as u16, cells, anchor as u32, top, front));
     });
     let max_shift = specs.iter().map(|p| p.shift.abs()).fold(0.0, f64::max);
     let crate_half = fits.iter().map(|f| f.0.z.iter().sum::<f64>() / 2.0).fold(0.0, f64::max);
@@ -1510,7 +1541,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
     });
     // the cuboids, centred in depth on the sprite plane
     let mut crates: Vec<Crate> = Vec::new();
-    crate::perf!("s0-cratefill", for (fit, ids, body, cells, anchor, lid) in fits {
+    crate::perf!("s0-cratefill", for (fit, ids, body, cells, anchor, lid, front) in fits {
         let near = [fit.near.0, fit.near.1, -fit.z.iter().sum::<f64>() / 2.0];
         let edge = [0, 1, 2].map(|i| [fit.d[i].0, fit.d[i].1, fit.z[i]]);
         let len = edge.map(|e| (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt());
@@ -1519,6 +1550,7 @@ pub fn build(s: &Sprite, r: &Recipe) -> Result<Solid, String> {
             parts: ids,
             body,
             lid,
+            front,
             near,
             edge,
             cells: len.map(|l| ((cells as f64 * l / longest).round() as usize).max(1)),
@@ -1815,9 +1847,22 @@ pub fn to_vox(so: &Solid, s: &Sprite) -> Result<VoxModel, String> {
     // face opposite to it), or the face colour where that pixel is not a counted crate pixel
     let voxel_colour = |x: usize, y: usize, z: usize| -> [u8; 3] {
         let Some((cr, a)) = Crate::of_part(&so.crates, so.part[x + so.w * (y + so.d * z)]) else { return colour_at(x, z) };
+        // The exposed voxel already projects onto the correct source texel.
+        // Reprojecting its centre onto a slanted plane can skip one-pixel lines.
+        if cr.front.is_some() && (y == 0 || so.part[x + so.w * (y - 1 + so.d * z)] == 0) {
+            let i = x / so.scale + (s.h - 1 - z / so.scale) * s.w;
+            if cr.parts.contains(&so.px_part[i]) && !so.ignore[i] && s.px[i][3] > 0 {
+                let [r, g, b, _] = s.px[i];
+                return [r, g, b];
+            }
+        }
         let sc = so.scale as f64;
         let mut c = cr.coords([(x as f64 + 0.5) / sc, (z as f64 + 0.5) / sc, ((y as f64 + 0.5) - so.y_mid) / sc]);
-        c[a] = 0.0;
+        if let Some(front) = cr.front {
+            c = Crate::chest_coords(front, cr.lid, cr.edge.map(|e| [e[0], e[1]]), a, c);
+        } else {
+            c[a] = 0.0;
+        }
         let p = cr.point(c);
         let (pu, pv) = (p[0].floor(), p[1].floor());
         if pu >= 0.0 && pv >= 0.0 && pu < s.w as f64 && pv < s.h as f64 {
@@ -2107,7 +2152,7 @@ mod tests {
             );
             let mask: Vec<bool> = s.px.iter().map(|p| p[3] > 0).collect();
             let skip = vec![false; s.w * s.h];
-            match crate_fit(&s, &mask, &skip, "p") {
+            match crate_fit(&s, &mask, &skip, "p", false) {
                 Ok(f) => {
                     let err_near = ((f.near.0 - true_near.0).powi(2) + (f.near.1 - true_near.1).powi(2)).sqrt();
                     let fl = [0, 1, 2].map(|i| (f.d[i].0.powi(2) + f.d[i].1.powi(2)).sqrt());
@@ -2204,7 +2249,7 @@ mod tests {
                 let (s, true_near, true_e) = test_crate_drawing(size, dims, yaw, pitch, (near[0], near[1]));
                 let mask: Vec<bool> = s.px.iter().map(|p| p[3] > 0).collect();
                 let skip = vec![false; s.w * s.h];
-                match crate_fit(&s, &mask, &skip, "p") {
+                match crate_fit(&s, &mask, &skip, "p", false) {
                     Ok(f) => {
                         let err_near = ((f.near.0 - true_near.0).powi(2) + (f.near.1 - true_near.1).powi(2)).sqrt();
                         let _ = err_near;

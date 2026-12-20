@@ -1,7 +1,8 @@
 {
   "voximesh_recipe": 1,
-  "item": "box (depth = 0.8 x front width of 13 px)",
+  "item": "box, original 16 px sprite",
+  "crate_texture": true,
   "parts": [
-    {"name": "box", "rest": true, "recipe": "box", "depth": 10.4}
+    {"name": "box", "rest": true, "recipe": "crate", "front": "right"}
   ]
 }

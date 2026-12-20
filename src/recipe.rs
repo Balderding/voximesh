@@ -5,6 +5,9 @@ use crate::sprite::{Outline, RegionMap};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Front { Left, Right }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Axis {
     Auto,
     X,
@@ -22,7 +25,7 @@ pub enum Shape {
     Rim { width: f64, rim: f64, inner: f64 },
     /// A box drawn in 3/4 view (three faces visible), rebuilt as a true cuboid posed as drawn;
     /// `cells` > 1 splits the longest edge into that many colour cells (the others in proportion).
-    Crate { cells: usize },
+    Crate { cells: usize, front: Option<Front> },
     /// A round puff: the depth follows the distance to the part's outline (a circle arc from the
     /// edge to the middle); `depth` is the full depth at the middle (default: the part's width there).
     Puff { depth: Option<f64> },
@@ -86,7 +89,7 @@ const TOP_KEYS: [&str; 16] = [
 ];
 const PART_KEYS: [&str; 6] = ["name", "regions", "colours", "rest", "recipe", "shift"];
 /// Every key some shape takes, and every shape name with its aliases (for guesses at a misspelt word).
-const SHAPE_KEYS: [&str; 12] = ["thickness", "depth", "axis", "radius", "centre", "rim", "falloff", "spine", "edge", "width", "inner", "cells"];
+const SHAPE_KEYS: [&str; 13] = ["thickness", "depth", "axis", "radius", "centre", "rim", "falloff", "spine", "edge", "width", "inner", "cells", "front"];
 const KINDS: [&str; 13] = ["slab", "box", "roll", "cylinder", "dome", "blade", "taper", "ball", "sphere", "rim", "extrude-rim", "crate", "puff"];
 
 /// A value as an error message shows it: scalars as written (long strings cut), lists and objects by kind.
@@ -242,7 +245,7 @@ fn part_body(o: &[(String, Json)], name: String) -> Result<PartSpec, String> {
         "blade" | "taper" => &["spine", "edge", "axis"],
         "ball" | "sphere" => &["radius"],
         "rim" | "extrude-rim" => &["width", "rim", "inner"],
-        "crate" => &["cells"],
+        "crate" => &["cells", "front"],
         "puff" => &["depth"],
         o => {
             return Err(format!(
@@ -277,6 +280,12 @@ fn part_body(o: &[(String, Json)], name: String) -> Result<PartSpec, String> {
         "blade" | "taper" => Shape::Blade { spine: need("spine")?, edge: need("edge")?, axis: ax(Axis::Auto)? },
         "ball" | "sphere" => Shape::Ball { radius: opt_len("radius")? },
         "crate" => Shape::Crate {
+            front: match get("front").map(|v| text("front", v)).transpose()? {
+                None => None,
+                Some("left") => Some(Front::Left),
+                Some("right") => Some(Front::Right),
+                Some(_) => return Err("recipe: crate front must be left or right".into()),
+            },
             cells: match get("cells") {
                 None => 1,
                 Some(v) => {
@@ -553,8 +562,8 @@ mod tests {
         assert!(matches!(shape_of("sphere", ""), Shape::Ball { radius: None }));
         assert!(matches!(shape_of("extrude-rim", r#","width":1,"rim":1,"inner":1"#), Shape::Rim { .. }));
         assert!(matches!(shape_of("dome", r#","centre":2,"rim":1"#), Shape::Dome { falloff, .. } if falloff == 2.0));
-        assert_eq!(shape_of("crate", ""), Shape::Crate { cells: 1 });
-        assert_eq!(shape_of("crate", r#","cells":8"#), Shape::Crate { cells: 8 });
+        assert_eq!(shape_of("crate", ""), Shape::Crate { cells: 1, front: None });
+        assert_eq!(shape_of("crate", r#","cells":8"#), Shape::Crate { cells: 8, front: None });
         assert_eq!(shape_of("puff", ""), Shape::Puff { depth: None });
         assert_eq!(shape_of("puff", r#","depth":6"#), Shape::Puff { depth: Some(6.0) });
     }

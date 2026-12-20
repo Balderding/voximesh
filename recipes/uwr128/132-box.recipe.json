@@ -4,7 +4,8 @@
   "scale": 1,
   "outline_dark": 28,
   "merge": 50,
+  "crate_texture": true,
   "parts": [
-    {"name": "box", "rest": true, "recipe": "crate", "cells": 12}
+    {"name": "box", "rest": true, "recipe": "crate", "front": "right"}
   ]
 }
