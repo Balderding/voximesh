@@ -307,12 +307,13 @@ Zero regressions at any size; floors 95/125/150 hold. Full suite green
 
 1. Sliver-case corner refusals: the sign criterion (`ad56c91`) was tightened back to
    `pos == 0` by `48e9842` (pos == 2 corners inflate a depth ~3x; the `zmax` guard catches the
-   near-perpendicular blowups). The 13 `pos == 1` slivers were then recovered by steering the
-   outline, not the dot (`d08d11b`): when no candidate has all-negative dots but the smallest
-   positive-dot excess is <= 0.12, `crate_fit` nudges the outline by a fraction of a pixel and
-   takes the valid outline with the best coverage. Harness refusals fell 13 -> 6 (the 2
-   non-convex outlines need a multi-move repair; a coordinate-descent attempt traded coverage
-   for validity and regressed). Regression test: `crate_fit_recovers_sliver_corner`.
+   near-perpendicular blowups). The `pos == 1` slivers are recovered by steering the outline,
+   not the dot (`d08d11b`, then the beam-search repair `84b4d11`): a one-shot best-coverage
+   nudge first, then a width-4 beam search over the polish's moves descending on a defect
+   (minority-sign turn mass plus positive-dot excess, with a degenerate-dot penalty) within a
+   coverage budget of the polished fit. Harness `crate_fit` refusals fell 13 -> 2; the two left
+   are the non-convex [11,26,13] and the degenerate-depth [41,18,12]. Regression test:
+   `crate_fit_recovers_sliver_corner`.
 2. Task C — depth false positives ("parts do not touch in depth (check shift)", 3 cases at
    32/64 px): investigated, left as is. The check is `components(&so) != 1` for `Pieces::One`
    recipes and `components` counts 6-connected (face-adjacent) voxels; a thin high-pitch cuboid
