@@ -476,16 +476,15 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str, upright: bool
         let ccw = turn.iter().filter(|&&x| x > 1e-9).count();
         cw == 0 || ccw == 0
     };
-    if !convex(&c) {
-        return Err(err("its outline is not convex"));
-    }
     // Corner validity (the test below): at least one candidate must have all three pairwise
     // dots negative and none degenerate. The area polish steers by coverage alone, so a sliver
-    // face -- one projected angle a hair past 90 degrees -- can land a dot a few thousandths
-    // above zero and refuse a genuine box. Nudge the outline by a fraction of a pixel until a
-    // candidate is valid, keeping coverage within a couple of pixels of the polished fit, so
-    // the depths come from a valid corner instead of a sign-flipped dot. Only a sliver (a hair
-    // above zero) is worth nudging; a substantial positive dot is no box corner.
+    // face -- one projected angle a hair past 90 degrees, or a ~1 px edge whose turn flips --
+    // can land a dot a few thousandths above zero or a reflex corner, and refuse a genuine box.
+    // Repair the outline by descending on a defect (convexity plus corner validity) with the
+    // same moves the polish uses, but only ever within a coverage budget of the polished fit,
+    // and only swap the repaired outline in if it is both convex and corner-valid. The
+    // candidate loop's own gates (coverage, colour, depth cap) still decide whether it is a
+    // crate. Only a sliver is worth repairing; a substantial positive dot is no box corner.
     let corner_dots = |d: &[(f64, f64); 3]| -> [f64; 3] {
         let len = |a: (f64, f64)| dot(a, a).sqrt();
         let ll = [len(d[0]), len(d[1]), len(d[2])];
@@ -501,33 +500,100 @@ fn crate_fit(s: &Sprite, mask: &[bool], skip: &[bool], name: &str, upright: bool
             nrm.iter().all(|&x| x.abs() >= 1e-9) && nrm.iter().all(|&x| x < 0.0)
         })
     };
-    if !corner_valid(&c) {
-        // smallest positive-dot excess over the two candidates; a sliver (one projected angle
-        // a few degrees acute) is worth nudging, a substantial positive dot is no box corner
+    // Defect of an outline: zero exactly when it is convex and some candidate has all three
+    // pairwise dots negative. Convexity contributes the minority-sign turn mass; corner
+    // validity contributes the smallest positive-dot excess over the two candidates.
+    let defect = |c: &[(f64, f64)]| -> f64 {
+        if c.len() != 6 { return f64::INFINITY; }
+        let turn = (0..6).map(|i| {
+            let (a, b) = (sub(c[(i + 1) % 6], c[i]), sub(c[(i + 2) % 6], c[(i + 1) % 6]));
+            cross(a, b) / (dot(a, a).sqrt() * dot(b, b).sqrt()).max(1e-12)
+        }).collect::<Vec<f64>>();
+        let neg: f64 = turn.iter().filter(|&&x| x < -1e-9).map(|x| x.abs()).sum();
+        let pos: f64 = turn.iter().filter(|&&x| x > 1e-9).map(|x| x.abs()).sum();
+        let conv = if neg == 0.0 || pos == 0.0 { 0.0 } else { neg.min(pos) };
+        // positive-dot excess, plus a penalty per degenerate dot (within a hair of zero): a
+        // degenerate dot makes the depth solve divide by ~0, so the descent must be steered
+        // off it even though it is not a positive excess
+        let corner: f64 = candidates(c).iter().map(|(_, d)| {
+            corner_dots(d).iter().map(|&x| {
+                if x > 0.0 { x } else if x.abs() < 1e-9 { 0.5 } else { 0.0 }
+            }).sum::<f64>()
+        }).fold(f64::INFINITY, f64::min);
+        conv + corner
+    };
+    let mut repaired_any = false;
+    if !convex(&c) || !corner_valid(&c) {
+        // smallest positive-dot excess; a substantial one is no box corner at all
         let excess: f64 = candidates(&c).iter().map(|(_, d)| {
             corner_dots(d).iter().filter(|&&x| x > 0.0).sum::<f64>()
         }).fold(f64::INFINITY, f64::min);
         if excess <= 0.12 {
-            // take the valid nudge with the best coverage; the candidate loop's own gates
-            // (coverage, colour, depth cap) still decide whether it is a crate
             let base_wrong = wrong(&c);
-            let mut best: Option<(f64, Vec<(f64, f64)>)> = None;
+            // One-shot: the best-coverage single move that is corner-valid. (Convexity is
+            // checked on the polished outline below only when no repair lands; a nudge may
+            // land a corner-valid non-convex outline, as the candidate loop then decides.)
+            let mut repaired: Option<Vec<(f64, f64)>> = None;
             for step in [1.0, 0.5, 0.25, 0.125] {
                 for d in moves_at(&p, step) {
                     let t: [f64; 8] = std::array::from_fn(|k| p[k] + d[k]);
                     let tc = slab_corners(&t);
                     if tc.len() == 6 && corner_valid(&tc) {
                         let w = wrong(&tc);
-                        if w <= base_wrong + 5.0 && best.as_ref().map_or(true, |(bw, _)| w < *bw) {
-                            best = Some((w, tc));
+                        if w <= base_wrong + 5.0 && repaired.as_ref().map_or(true, |r| w < wrong(r)) {
+                            repaired = Some(tc);
                         }
                     }
                 }
             }
-            if let Some((_, tc)) = best {
+            // Multi-move fallback, only when one move cannot reach a usable corner: a small
+            // beam search over the polish's moves, descending on the defect within a coverage
+            // budget of the polished fit. A single greedy path is myopic about which first
+            // move to take (a larger budget can steer it into a worse basin), so keep the
+            // best few partial outlines by defect and expand all of them. It runs only where
+            // the one-shot already failed, so a case it "fixes" with a worse outline cannot
+            // lose a fit the one-shot would have kept.
+            if repaired.is_none() {
+                let mut beam: Vec<([f64; 8], Vec<(f64, f64)>, f64)> = vec![(p, c.clone(), defect(&c))];
+                'outer: for step in [1.0, 0.5, 0.25, 0.125] {
+                    loop {
+                        let mut next: Vec<([f64; 8], Vec<(f64, f64)>, f64)> = Vec::new();
+                        for (cur_p, _, cur_defect) in &beam {
+                            for d in moves_at(cur_p, step) {
+                                let t: [f64; 8] = std::array::from_fn(|k| cur_p[k] + d[k]);
+                                let tc = slab_corners(&t);
+                                if tc.len() != 6 { continue; }
+                                if wrong(&tc) > base_wrong + 8.0 { continue; }
+                                let def = defect(&tc);
+                                if def < *cur_defect {
+                                    next.push((t, tc, def));
+                                }
+                            }
+                        }
+                        if next.is_empty() { break; }
+                        next.sort_by(|a, b| {
+                            a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| wrong(&a.1).partial_cmp(&wrong(&b.1)).unwrap_or(std::cmp::Ordering::Equal))
+                        });
+                        next.truncate(4);
+                        if next.iter().any(|(_, tc, _)| corner_valid(tc)) {
+                            if let Some((_, tc, _)) = next.into_iter().find(|(_, tc, _)| corner_valid(tc)) {
+                                repaired = Some(tc);
+                            }
+                            break 'outer;
+                        }
+                        beam = next;
+                    }
+                }
+            }
+            if let Some(tc) = repaired {
                 c = tc;
+                repaired_any = true;
             }
         }
+    }
+    if !convex(&c) && !repaired_any {
+        return Err(err("its outline is not convex"));
     }
     let cands = candidates(&c);
     let mut best: Option<(f64, CrateFit)> = None;
